@@ -578,6 +578,7 @@ pub fn parse_duration_literal(input: &str) -> Result<Duration> {
     let bytes = text.as_bytes();
     let mut i = 0;
     let mut millis = 0i64;
+    let mut clock_millis = 0i64;
     let mut months = 0i64;
     let mut years = 0i64;
     let mut matched = false;
@@ -629,7 +630,11 @@ pub fn parse_duration_literal(input: &str) -> Result<Duration> {
                 "Unrecognised duration unit \"{unit}\" in \"{input}\""
             )));
         };
-        millis = millis.saturating_add((n * *mult as f64) as i64);
+        let span = (n * *mult as f64) as i64;
+        millis = millis.saturating_add(span);
+        if *mult < 86_400_000 {
+            clock_millis = clock_millis.saturating_add(span);
+        }
         matched = true;
     }
 
@@ -640,6 +645,7 @@ pub fn parse_duration_literal(input: &str) -> Result<Duration> {
     }
     Ok(Duration {
         millis,
+        clock_millis,
         months,
         years,
     })
@@ -1037,23 +1043,57 @@ fn g_number(args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
         BasesValue::Duration(d) => BasesValue::Number(d.millis as f64),
         BasesValue::Bool(b) => BasesValue::Number(if *b { 1.0 } else { 0.0 }),
         BasesValue::Number(n) => BasesValue::Number(*n),
-        BasesValue::String(s) => {
-            let trimmed = s.trim();
-            match trimmed.parse::<f64>() {
-                Ok(n) if !trimmed.is_empty() => BasesValue::Number(n),
-                _ => {
-                    return Err(
-                        BasesError::new(format!("number() could not convert \"{s}\""))
-                            .with_construct("number"),
-                    );
-                }
+        BasesValue::String(s) => match parse_float(s) {
+            Some(n) => BasesValue::Number(n),
+            None => {
+                return Err(
+                    BasesError::new(format!("number() could not convert \"{s}\""))
+                        .with_construct("number"),
+                );
             }
-        }
+        },
         BasesValue::List(_) => {
             return Err(BasesError::new("number() does not accept a List").with_construct("number"));
         }
         _ => BasesValue::Number(0.0),
     })
+}
+
+/// JavaScript's `parseFloat`, which is what `number()` reads a string with.
+///
+/// The longest numeric PREFIX counts, so `"12abc"` is 12 and `"1,000"` is 1.
+/// Rust's own parser is no stand-in: it refuses both, and reads `"nan"` and
+/// `"inf"`, which are not numbers here. Measured on 1.16.2.
+fn parse_float(text: &str) -> Option<f64> {
+    let text = text.trim_start();
+    let bytes = text.as_bytes();
+    let digits = |from: usize| {
+        let run = bytes[from..].iter().take_while(|b| b.is_ascii_digit());
+        from + run.count()
+    };
+    let start = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    if text[start..].starts_with("Infinity") {
+        return text[..start + "Infinity".len()].parse().ok();
+    }
+    let whole = digits(start);
+    let mut end = whole;
+    let mut any = whole > start;
+    if bytes.get(end) == Some(&b'.') {
+        let fraction = digits(end + 1);
+        any |= fraction > end + 1;
+        end = fraction;
+    }
+    if !any {
+        return None;
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(end + 1 + sign);
+        if exponent > end + 1 + sign {
+            end = exponent;
+        }
+    }
+    text[..end].parse().ok()
 }
 
 fn g_string(args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
@@ -1504,18 +1544,22 @@ fn m_str_split(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
         return Ok(BasesValue::Null);
     };
     let limit = optional_arg(args, 1).and_then(to_number_loose);
-    let mut parts: Vec<BasesValue> = match sep {
+    // Truncated toward zero, and a negative count is none.
+    let wanted = limit.map_or(usize::MAX, |n| n.max(0.0) as usize);
+    // One past the cap is enough to know the list was too long.
+    let take = wanted.min(MAX_LIST_ELEMENTS + 1);
+    let owned = |part: &str| BasesValue::String(part.to_string());
+    let parts: Vec<BasesValue> = match sep {
         BasesValue::String(sep) if sep.is_empty() => s
             .chars()
+            .take(take)
             .map(|c| BasesValue::String(c.to_string()))
             .collect(),
-        BasesValue::String(sep) => s
-            .split(sep.as_str())
-            .map(|p| BasesValue::String(p.to_string()))
-            .collect(),
+        BasesValue::String(sep) => s.split(sep.as_str()).take(take).map(owned).collect(),
         BasesValue::Regex(sep) => compile_regex(sep)?
             .split(&s)
-            .map(|p| BasesValue::String(p.to_string()))
+            .take(take)
+            .map(owned)
             .collect(),
         other => {
             return Err(BasesError::new(format!(
@@ -1525,8 +1569,8 @@ fn m_str_split(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
             .with_construct("split"));
         }
     };
-    if let Some(n) = limit {
-        parts.truncate(n.max(0.0) as usize);
+    if parts.len() > MAX_LIST_ELEMENTS {
+        return Err(too_many_elements("split"));
     }
     Ok(BasesValue::List(parts))
 }
@@ -1603,9 +1647,7 @@ fn replace_regex(text: &str, pattern: &RegexLiteral, replacement: &str) -> Resul
     for found in compiled.captures_iter(text).take(limit) {
         let whole = found.get(0).expect("group 0 is the match");
         out.push_str(&text[tail..whole.start()]);
-        let before = out.len();
-        expand_replacement(replacement, &found, &mut out);
-        budget.spend_units(out.len() - before)?;
+        expand_replacement(replacement, &found, &mut out, &mut budget)?;
         tail = whole.end();
     }
     out.push_str(&text[tail..]);
@@ -1616,7 +1658,19 @@ fn replace_regex(text: &str, pattern: &RegexLiteral, replacement: &str) -> Resul
 ///
 /// Not `Captures::expand`: the `regex` crate reads `$1st` as a group NAMED
 /// `1st` and drops it, where JavaScript reads group 1 followed by `st`.
-fn expand_replacement(template: &str, found: &regex::Captures<'_>, out: &mut String) {
+fn expand_replacement(
+    template: &str,
+    found: &regex::Captures<'_>,
+    out: &mut String,
+    budget: &mut ValueBudget,
+) -> Result<()> {
+    // Spent before each push: `$&` repeated in the template multiplies a long
+    // match, so one expansion alone can outgrow the limit.
+    let mut push = |text: &str| -> Result<()> {
+        budget.spend_units(text.len())?;
+        out.push_str(text);
+        Ok(())
+    };
     let group = |digits: &str| {
         digits
             .parse::<usize>()
@@ -1625,7 +1679,7 @@ fn expand_replacement(template: &str, found: &regex::Captures<'_>, out: &mut Str
     };
     let mut rest = template;
     while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
+        push(&rest[..at])?;
         let after = &rest[at + 1..];
         let digits = after.bytes().take(2).take_while(u8::is_ascii_digit).count();
         // Two digits when that group exists, one otherwise.
@@ -1633,20 +1687,20 @@ fn expand_replacement(template: &str, found: &regex::Captures<'_>, out: &mut Str
             .rev()
             .find_map(|len| group(&after[..len]).map(|n| (n, len)));
         rest = if let Some(after) = after.strip_prefix('$') {
-            out.push('$');
+            push("$")?;
             after
         } else if let Some(after) = after.strip_prefix('&') {
-            out.push_str(&found[0]);
+            push(&found[0])?;
             after
         } else if let Some((n, len)) = numbered {
-            out.push_str(found.get(n).map_or("", |m| m.as_str()));
+            push(found.get(n).map_or("", |m| m.as_str()))?;
             &after[len..]
         } else {
-            out.push('$');
+            push("$")?;
             after
         };
     }
-    out.push_str(rest);
+    push(rest)
 }
 
 fn m_regex_matches(
@@ -1868,13 +1922,18 @@ fn m_list_join(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
         None | Some(BasesValue::Null) => String::new(),
         Some(v) => v.to_display_string(),
     };
-    Ok(BasesValue::String(
-        items
-            .iter()
-            .map(|i| i.to_display_string())
-            .collect::<Vec<_>>()
-            .join(&sep),
-    ))
+    let mut budget = ValueBudget::new("join");
+    budget.spend_units(sep.len().saturating_mul(items.len()))?;
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        budget.spend(item)?;
+        let text = item.to_display_string();
+        if i > 0 {
+            out.push_str(&sep);
+        }
+        out.push_str(&text);
+    }
+    Ok(BasesValue::String(out))
 }
 
 fn m_list_unique(
@@ -2388,7 +2447,12 @@ fn too_many_elements(construct: &str) -> BasesError {
     .with_construct(construct)
 }
 
-/// How much one formula result may weigh: a unit per element and per text byte.
+/// How much one formula result may weigh, in bytes: the size of every value in it
+/// plus the text each holds.
+///
+/// Close to what it really occupies, on purpose. Text rendered from a value is
+/// never much longer than its weight, so weighing the operands of a `+` or a
+/// `join` bounds the string they make.
 ///
 /// Counting elements alone is not enough. `reduce(acc + acc, "x")` doubles a
 /// string per element and `reduce([acc, acc], 1)` doubles a tree, so forty
@@ -2412,13 +2476,37 @@ impl ValueBudget {
     }
 
     pub fn spend(&mut self, value: &BasesValue) -> Result<()> {
+        self.spend_within(value, &crate::depth::Depth::new())
+    }
+
+    /// Depth is weighed as well as size. `reduce([acc], 0)` adds one level per
+    /// element and almost no weight, and every walk over the result -- this one,
+    /// `Clone`, `Drop` -- recurses, so a deep value ends the process.
+    fn spend_within(&mut self, value: &BasesValue, depth: &crate::depth::Depth) -> Result<()> {
+        let _level = depth.enter("List")?;
+        self.spend_units(std::mem::size_of::<BasesValue>())?;
         match value {
-            BasesValue::String(s) | BasesValue::Tag(s) => self.spend_units(s.len() + 1),
-            BasesValue::List(items) => {
-                self.spend_units(1)?;
-                items.iter().try_for_each(|item| self.spend(item))
+            BasesValue::String(s) | BasesValue::Tag(s) | BasesValue::Url { text: s } => {
+                self.spend_units(s.len())
             }
-            _ => self.spend_units(1),
+            BasesValue::Link {
+                target, display, ..
+            } => self.spend_units(target.len() + display.as_ref().map_or(0, String::len)),
+            BasesValue::File(file) => self.spend_units(file.path.len()),
+            BasesValue::Regex(literal) => self.spend_units(literal.to_pattern().len()),
+            BasesValue::List(items) => items
+                .iter()
+                .try_for_each(|item| self.spend_within(item, depth)),
+            // A record behind an `Arc` is cheap to hold and not to render.
+            BasesValue::Namespace(map) => map.iter().try_for_each(|(key, item)| {
+                self.spend_units(key.len())?;
+                self.spend_within(item, depth)
+            }),
+            BasesValue::Null
+            | BasesValue::Bool(_)
+            | BasesValue::Number(_)
+            | BasesValue::Date(_)
+            | BasesValue::Duration(_) => Ok(()),
         }
     }
 
@@ -2590,6 +2678,7 @@ fn define_any(m: &mut MethodMap, name: &'static str, f: MethodFn) {
         ReceiverType::Link,
         ReceiverType::File,
         ReceiverType::Object,
+        ReceiverType::Regex,
         ReceiverType::Null,
     ] {
         define_method(m, r, name, f);

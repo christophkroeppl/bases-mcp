@@ -121,8 +121,13 @@ fn evaluate_within(node: &Node, ctx: &EvalContext, depth: &Depth) -> Result<Base
         NodeKind::Literal(l) => Ok(l.clone().into()),
         NodeKind::List(items) => {
             let mut out = Vec::with_capacity(items.len());
+            // Spent as each element arrives: `[acc, acc, …]` in a `reduce` holds
+            // that many copies before anything downstream could weigh them.
+            let mut budget = ValueBudget::new("[]");
             for item in items {
-                out.push(evaluate_within(item, ctx, depth)?);
+                let value = evaluate_within(item, ctx, depth)?;
+                budget.spend(&value)?;
+                out.push(value);
             }
             Ok(BasesValue::List(out))
         }
@@ -550,23 +555,26 @@ fn add(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
         return shift_date(date, span, Sign::Forward);
     }
     if matches!(a, BasesValue::String(_)) || matches!(b, BasesValue::String(_)) {
-        let joined = BasesValue::String(format!(
+        // Both sides are weighed before the result is allocated.
+        let mut budget = ValueBudget::new("+");
+        budget.spend(a)?;
+        budget.spend(b)?;
+        return Ok(BasesValue::String(format!(
             "{}{}",
             a.to_display_string(),
             b.to_display_string()
-        ));
-        ValueBudget::new("+").spend(&joined)?;
-        return Ok(joined);
+        )));
     }
     if matches!(a, BasesValue::Duration(_)) || matches!(b, BasesValue::Duration(_)) {
         return combine_durations(a, b, i64::checked_add);
     }
     if matches!(a, BasesValue::List(_)) || matches!(b, BasesValue::List(_)) {
+        let mut budget = ValueBudget::new("+");
+        budget.spend(a)?;
+        budget.spend(b)?;
         let mut out = a.to_list();
         out.extend(b.to_list());
-        let joined = BasesValue::List(out);
-        ValueBudget::new("+").spend(&joined)?;
-        return Ok(joined);
+        return Ok(BasesValue::List(out));
     }
     Ok(BasesValue::Number(to_number(a, "+")? + to_number(b, "+")?))
 }
@@ -577,8 +585,9 @@ fn subtract(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
         // milliseconds. We return a Duration AND make `number()` work on it, so
         // both the documented `((a-b)/86400000).round()` and the real-world
         // `(a-b).days.round(0)` idioms work. See docs/divergences.md.
+        let span = x.millis().checked_sub(y.millis());
         return Ok(BasesValue::Duration(Duration::from_millis(
-            x.millis() - y.millis(),
+            span.ok_or_else(out_of_range)?,
         )));
     }
     if matches!(a, BasesValue::Date(_)) {
@@ -616,6 +625,7 @@ fn divide(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
     if let BasesValue::Duration(d) = a {
         return Ok(BasesValue::Duration(Duration {
             millis: (d.millis as f64 / divisor) as i64,
+            clock_millis: (d.clock_millis as f64 / divisor) as i64,
             months: (d.months as f64 / divisor) as i64,
             years: (d.years as f64 / divisor) as i64,
         }));
@@ -634,6 +644,7 @@ fn modulo(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
 fn scale_duration(d: Duration, n: f64) -> Duration {
     Duration {
         millis: (d.millis as f64 * n) as i64,
+        clock_millis: (d.clock_millis as f64 * n) as i64,
         months: (d.months as f64 * n) as i64,
         years: (d.years as f64 * n) as i64,
     }
@@ -661,6 +672,7 @@ fn combine_durations(
     let combined = (|| {
         Some(Duration {
             millis: f(da.millis, db.millis)?,
+            clock_millis: f(da.clock_millis, db.clock_millis)?,
             months: f(da.months, db.months)?,
             years: f(da.years, db.years)?,
         })
@@ -711,10 +723,13 @@ fn shift_date(date: &BasesValue, span: &BasesValue, sign: Sign) -> Result<BasesV
     } else {
         crate::stdlib::add_months(&d, months)?
     };
-    shifted
-        .shifted_by_millis(millis)
-        .map(BasesValue::Date)
-        .ok_or_else(out_of_range)
+    let moved = shifted.shifted_by_millis(millis).ok_or_else(out_of_range)?;
+    // A day moved by hours is a time on a day, even when they add up to midnight.
+    Ok(BasesValue::Date(if span.clock_millis == 0 {
+        moved
+    } else {
+        moved.with_time_of_day()
+    }))
 }
 
 /// The lambda body and the context it runs in, passed together.
