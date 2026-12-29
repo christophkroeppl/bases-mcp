@@ -32,7 +32,7 @@ use crate::note::{parse_note_with_embeds, serialise};
 use crate::render::markdown::{RenderStyle, render_markdown, render_markdown_in};
 use crate::render::project::{
     BaseRegionRef, FenceProvenance, ReconcileResult, RefusedRegion, RenderedRegion, base_regions,
-    project, reconcile_note, refuse_reconciled, wrap_in_fence,
+    project, reconcile_note, refuse_reconciled, report_lost_text, wrap_in_fence,
 };
 use crate::value::{BasesValue, strip_extension};
 use crate::vault::fs::content_hash;
@@ -510,14 +510,18 @@ impl Resolver {
         // An agent whose editor writes CRLF would otherwise turn every line of the
         // note into a change. See D8.
         let content = normalise_line_endings(content);
-        let result = reconcile_note(&resolved, &original, &content);
+        let mut result = reconcile_note(&resolved, &original, &content);
         if let Some(why) = refuse_reconciled(&original, &content, &result) {
-            return Err(BasesError::new(format!(
-                "Nothing was written to {resolved}. {why} Read the note with raw=true, edit that, \
-                 and write it back."
-            ))
-            .with_note(&resolved)
-            .with_construct("base-rendered"));
+            return Err(
+                BasesError::new(format!("Nothing was written to {resolved}. {why}"))
+                    .with_note(&resolved)
+                    .with_construct("base-rendered"),
+            );
+        }
+
+        if !result.among_rows.is_empty() {
+            let read = self.read_note(&resolved, NoteOptions::projection()).await?;
+            report_lost_text(&mut result, &original, &read.content);
         }
 
         // Verify the result still parses, so we never write a broken note. The

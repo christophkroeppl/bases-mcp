@@ -872,10 +872,12 @@ fn a_changed_inline_base_takes_no_text_with_it() {
         "Intro\n\n```base\nviews:\n  - type: table\n    name: V\n```\n\nImportant\n\nend\n";
     let plain = "Intro\n\nImportant\n\nend\n";
     let block = "\n```\ncode\n```\n";
+    let open_quote = "~~~\n```base-rendered path=\"T.base\"\n~~~\n\nImportant\n\nend\n";
     for (text, edited) in [
         (inline, inline.replace("V\n```\n", "V\n")),
         (inline, inline.replace("V\n```\n", "V\n") + block),
         (inline, inline.replace("name: V", "name: W")),
+        (open_quote, open_quote.replacen("~~~\n", "", 1)),
         (
             plain,
             plain.replace("Intro\n", "Intro\n\n```base\nviews: []\n"),
@@ -886,6 +888,31 @@ fn a_changed_inline_base_takes_no_text_with_it() {
         assert_eq!(error.construct(), Some("base-rendered"));
         assert_eq!(on_disk(&dir, "N.md"), text);
     }
+}
+
+#[test]
+fn text_after_an_inline_base_without_a_closing_line_is_refused_with_the_reason() {
+    let text = "Intro\n\n```base\nviews:\n  - type: table\n    name: V\n";
+    let (dir, resolver) = vault(&[("N.md", text)]);
+    for options in [NoteOptions::projection(), NoteOptions::raw()] {
+        let read = run(resolver.read_note("N.md", options)).expect("reads");
+        let edited = format!("{}\nMore\n", read.content);
+        let error = run(resolver.write_note("N.md", &edited, None)).expect_err("refuses");
+        assert!(error.to_string().contains("Close the fence"), "{error}");
+        assert_eq!(on_disk(&dir, "N.md"), text);
+    }
+}
+
+#[test]
+fn a_changed_line_that_equals_a_row_is_not_reported_as_lost() {
+    let own = "| file name |\n| --------- |\n| N         |\n";
+    let text = format!("![[T.base]]\n\n{own}\nend\n");
+    let (dir, resolver) = vault(&[("T.base", TABLE), ("N.md", &text)]);
+    let read = run(resolver.read_note("N.md", NoteOptions::projection())).expect("reads");
+    let edited = read.content.replacen(&format!("\n{own}\nend"), "\nend", 1);
+    let written = run(resolver.write_note("N.md", &edited, None)).expect("writes");
+    assert_eq!(on_disk(&dir, "N.md"), "![[T.base]]\n\nend\n");
+    assert_eq!(written.refused, Vec::new());
 }
 
 #[test]
