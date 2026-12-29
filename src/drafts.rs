@@ -1339,7 +1339,9 @@ fn seed_columns(view: &BaseView, taken: &mut Vec<String>) -> Vec<Entry> {
         let Some(key) = canonical(id).strip_prefix("note.").map(str::to_string) else {
             continue;
         };
-        if key.is_empty() || taken.contains(&key) {
+        // A dotted ID may reach INTO a value, as `note.tags.length` does, and a
+        // key of that whole name would then hide the value it reads.
+        if key.is_empty() || key.contains('.') || taken.contains(&key) {
             continue;
         }
         taken.push(key.clone());

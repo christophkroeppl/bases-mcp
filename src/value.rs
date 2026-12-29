@@ -94,28 +94,24 @@ impl BasesDate {
         self.at.timestamp_millis()
     }
 
-    /// The same value moved by `millis`, keeping its offset and its day flag.
+    /// The same value moved by `millis` of wall clock, keeping its day flag.
     ///
     /// [`Self::from_millis`] cannot do this: it rebuilds from a timestamp, and
     /// `DateTime::from_timestamp_millis` is always UTC, so a local date shifts
     /// into another frame and `today() + "1d"` stays "today" for part of every
     /// day outside UTC. Moving the wall clock keeps the frame the backend
-    /// reported, and a whole number of days stays at the same time of day across
-    /// a clock change.
+    /// reported. Hours move it too, not only days: measured on 1.16.2, 01:30 plus
+    /// "2h" is 03:30 on the days the clocks change in either direction.
     ///
     /// `None` when the result is outside the representable range.
     pub fn shifted_by_millis(&self, millis: i64) -> Option<Self> {
         let span = chrono::Duration::try_milliseconds(millis)?;
-        if self.date_only || millis % DAY_MILLIS == 0 {
-            return self.at_wall_clock(self.at.naive_local().checked_add_signed(span)?);
-        }
-        let at = self.at.checked_add_signed(span)?;
-        let at = if self.is_local() {
-            at.with_timezone(&Local).fixed_offset()
-        } else {
-            at
-        };
-        Some(Self::new(at, self.date_only))
+        self.at_wall_clock(self.at.naive_local().checked_add_signed(span)?)
+    }
+
+    /// The same instant as a datetime, so it displays its time of day.
+    pub fn with_time_of_day(self) -> Self {
+        Self::new(self.at, false)
     }
 
     /// This value with its wall clock replaced, in the same frame.
@@ -217,18 +213,44 @@ impl fmt::Display for BasesDate {
 /// Both `.days` and `number()` are supported, so `((number(date(due)) -
 /// number(today())) / 86400000).floor()` and `(now() - file.mtime).days` both
 /// work. See the module docs of `lib.rs` and `docs/divergences.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Duration {
+    /// The fixed span, whole days included.
     pub millis: i64,
+    /// The part of `millis` that was given in hours or smaller units.
+    ///
+    /// Obsidian keeps the two apart, and it shows: a day plus "1d" is a day, and
+    /// a day plus "24h" is a datetime at midnight.
+    pub clock_millis: i64,
     /// Calendar months, kept separately because a month is not a fixed span.
     pub months: i64,
     /// Calendar years, likewise.
     pub years: i64,
 }
 
+/// By length alone: "24h" and "1d" are equal however differently they move a day.
+impl PartialEq for Duration {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Duration {}
+impl PartialOrd for Duration {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Duration {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |d: &Self| (d.millis, d.months, d.years);
+        key(self).cmp(&key(other))
+    }
+}
+
 impl Duration {
     pub const ZERO: Duration = Duration {
         millis: 0,
+        clock_millis: 0,
         months: 0,
         years: 0,
     };
@@ -236,6 +258,7 @@ impl Duration {
     pub fn from_millis(millis: i64) -> Self {
         Self {
             millis,
+            clock_millis: millis,
             months: 0,
             years: 0,
         }
