@@ -353,7 +353,7 @@ fn render_as_table(
     // Parsed once for the whole render, then evaluated per table: a grouped
     // view summarises group by group, and neither the parsing nor the clock
     // may be redone for each group.
-    let prepared = prepare_summaries(base, &result.view, &columns, file)?;
+    let prepared = prepare_summaries(base, &result.view, &columns, file, &result.clock)?;
 
     // A grouped view with no rows has no groups, and still has columns: it falls
     // through to the empty table an ungrouped view gets rather than to nothing.

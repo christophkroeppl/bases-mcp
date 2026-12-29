@@ -804,6 +804,31 @@ fn the_unedited_draft_commits_and_the_base_then_returns_the_row() {
 }
 
 #[test]
+fn of_two_commits_of_one_draft_exactly_one_lands() {
+    for _ in 0..20 {
+        let (dir, resolver) = sandbox();
+        let proposed = draft_for(&resolver, SCRATCH, Some(HOST), None);
+        let landed: Vec<String> = std::thread::scope(|scope| {
+            let commits: Vec<_> = ["one", "two"]
+                .into_iter()
+                .map(|line| {
+                    let text = format!("{}\n{line}\n", proposed.content);
+                    let (resolver, id) = (&resolver, &proposed.draft_id);
+                    scope.spawn(move || commit(resolver, id, &text).is_ok().then_some(text))
+                })
+                .collect();
+            commits
+                .into_iter()
+                .filter_map(|commit| commit.join().expect("no commit panics"))
+                .collect()
+        });
+        assert_eq!(landed.len(), 1);
+        let on_disk = std::fs::read_to_string(dir.path().join(SCRATCH)).expect("the note");
+        assert_eq!(on_disk, landed[0]);
+    }
+}
+
+#[test]
 fn the_second_call_sends_only_a_draft_id_and_content() {
     // Regression: `base` and `path` are optional because the agent does not
     // resend them, so the commit path must never read them off `options`.

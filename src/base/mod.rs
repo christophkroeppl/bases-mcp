@@ -21,6 +21,7 @@ pub use parse::{
     BaseFile, BaseView, Direction, FilterNode, GroupBy, PropertyConfig, SortEntry,
     normalise_filters, parse_base, select_view,
 };
+pub(crate) use query::filter_holds;
 pub use query::{
     QueryGroup, QueryOptions, QueryResult, ResolvedRow, canonical, order_formulas, query_base,
     resolve_host_note, resolve_property,

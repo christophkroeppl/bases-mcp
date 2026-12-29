@@ -997,7 +997,7 @@ of work.
 | | |
 |---|---|
 | **Construct** | Any expression that reads the clock: `today()`, `now()`, and a method built on it (`relative()`) |
-| **Ours** | The query pipeline samples the wall clock ONCE, at the start of resolving a view, and hands that one instant to every row. `today()` is local midnight of that instant; `now()` is the instant itself. A draft's formula pass samples its own clock once. |
+| **Ours** | The query pipeline samples the wall clock ONCE, at the start of resolving a view, and hands that one instant to every row and to the summaries under them. `today()` is local midnight of that instant; `now()` is the instant itself. A draft's formula pass samples its own clock once. |
 | **Obsidian** | `today()` and `now()` read the wall clock when the expression is evaluated, so a view that took long enough could in principle see the clock advance between rows. |
 | **Evidence** | Not a rendering difference and not measured against the CLI: it is a property of the harness, observable only for a query that straddles local midnight. Pinned by `tests/expr.rs` (`the_clock_is_the_query_not_the_note_mtime`, `now_is_the_query_clock_with_its_own_offset`) and `tests/base.rs` (`one_query_clock_even_when_notes_were_edited_on_different_days`). |
 | **verify-in-obsidian** | no — the difference is when the clock is read, not what a construct renders |

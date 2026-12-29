@@ -131,6 +131,7 @@ fn grouped(view_type: &str, groups: Option<Vec<QueryGroup>>) -> QueryResult {
         total: all.len(),
         groups,
         context: None,
+        clock: bases_mcp::evaluator::query_clock(),
         warnings: Vec::new(),
     }
 }

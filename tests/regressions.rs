@@ -12,7 +12,9 @@ use std::fs;
 use std::sync::Arc;
 
 use bases_mcp::base::{QueryOptions, QueryResult};
+use bases_mcp::drafts::{AddNoteOptions, AddNoteToBaseResult};
 use bases_mcp::error::Result;
+use bases_mcp::render::markdown::{RenderStyle, render_markdown};
 use bases_mcp::service::{NoteOptions, Resolver};
 use common::futures_block_on as run;
 use tempfile::TempDir;
@@ -509,7 +511,7 @@ fn an_unreadable_directory_is_not_reported_as_a_symlink() {
 fn a_draft_does_not_seed_a_column_that_reaches_into_a_value() {
     let base = "views:\n  - type: table\n    name: V\n    order: [note.tags.length, status]\n";
     let (_dir, resolver) = vault(&[("T.base", base)]);
-    let options = bases_mcp::drafts::AddNoteOptions {
+    let options = AddNoteOptions {
         base: Some("T.base".to_string()),
         path: Some("New.md".to_string()),
         ..Default::default()
@@ -570,4 +572,63 @@ fn to_fixed_rounds_an_exact_half_away_from_zero() {
         let answer = value(expression).expect("a string");
         assert_eq!(answer.as_deref(), Some(fixed), "{expression}");
     }
+}
+
+#[test]
+fn a_draft_is_refused_when_a_filter_group_throws_as_the_query_does() {
+    for group in ["not", "or"] {
+        let base = format!(
+            "filters:\n  {group}:\n    - number(\"bad\")\nviews:\n  - type: table\n    name: V\n"
+        );
+        let (dir, resolver) = vault(&[("T.base", &base), ("N.md", "")]);
+        let propose = AddNoteOptions {
+            base: Some("T.base".to_string()),
+            path: Some("Draft.md".to_string()),
+            ..Default::default()
+        };
+        let AddNoteToBaseResult::Proposal(proposal) =
+            run(resolver.add_note_to_base(&propose)).expect("a draft")
+        else {
+            panic!("the first call proposes");
+        };
+        let commit = AddNoteOptions {
+            draft_id: Some(proposal.draft_id),
+            content: Some(proposal.content),
+            ..Default::default()
+        };
+        let refusal = run(resolver.add_note_to_base(&commit)).expect_err("the filter throws");
+        assert!(refusal.to_string().contains("threw:"), "{refusal}");
+        assert!(!dir.path().join("Draft.md").exists());
+        assert!(query(&resolver, None).is_err(), "{group}");
+    }
+}
+
+#[test]
+fn a_summary_reads_the_clock_its_rows_were_evaluated_at() {
+    let base = "formulas:\n  t: now()\nsummaries:\n  Same: now() == values[0]\nviews:\n  - type: table\n    name: V\n    order: [formula.t]\n    summaries:\n      formula.t: Same\n";
+    let (_dir, resolver) = vault(&[("T.base", base), ("N.md", "")]);
+    let result = query(&resolver, None).expect("queries");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let base = run(resolver.load_base("T.base")).expect("the base");
+    let table = render_markdown(&base, &result, RenderStyle::Structured).expect("renders");
+    assert!(table.contains("true"), "{table}");
+}
+
+#[test]
+fn unique_resolves_each_link_once() {
+    let links: String = (0..20_000)
+        .map(|index| format!("  - \"[[Missing {index}]]\"\n"))
+        .collect();
+    let note = format!("---\nlinks:\n{links}  - \"[[N]]\"\n  - \"[[N.md]]\"\n---\n");
+    let base = "formulas:\n  x: links.unique().length\nviews:\n  - type: table\n    name: V\n    order: [formula.x]\n";
+    let (_dir, resolver) = vault(&[("T.base", base), ("N.md", &note)]);
+    let started = std::time::Instant::now();
+    let result = query(&resolver, None).expect("queries");
+    let count = bases_mcp::service::stringified(result.rows[0].values.get("formula.x"));
+    assert_eq!(count.as_deref(), Some("20001"));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
 }

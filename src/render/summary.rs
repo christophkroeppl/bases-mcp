@@ -21,10 +21,10 @@ use std::sync::Arc;
 use crate::ast::Node;
 use crate::base::{BaseFile, BaseView, ResolvedRow, canonical};
 use crate::error::{BasesError, Result};
-use crate::evaluator::{EvalContext, evaluate, query_clock};
+use crate::evaluator::{EvalContext, evaluate};
 use crate::parser::parse;
 use crate::render::markdown::RenderColumn;
-use crate::value::{BasesValue, FileAccessors, FileValue};
+use crate::value::{BasesDate, BasesValue, FileAccessors, FileValue};
 
 /// Which built-in expression set a column's first non-null value selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,8 +56,8 @@ enum Plan {
 /// A render's summaries, parsed and carrying the one context they evaluate in.
 ///
 /// The file (when a vault supplied one) rides on the template context so link
-/// comparisons inside a summary resolve through it, and the clock is sampled
-/// once so `today()`/`now()` cannot straddle midnight between groups.
+/// comparisons inside a summary resolve through it, and the clock is the one the
+/// rows were evaluated at, so `now()` in a footer is the `now()` of its column.
 pub struct PreparedSummaries {
     template: EvalContext,
     plans: Vec<Option<Plan>>,
@@ -75,11 +75,12 @@ pub fn prepare(
     view: &BaseView,
     columns: &[RenderColumn],
     file: Option<&FileValue>,
+    clock: &BasesDate,
 ) -> Result<Option<PreparedSummaries>> {
     let Some(summaries) = &view.summaries else {
         return Ok(None);
     };
-    let template = EvalContext::new(file.cloned().unwrap_or_else(stub_file), query_clock());
+    let template = EvalContext::new(file.cloned().unwrap_or_else(stub_file), clock.clone());
     let mut plans = Vec::with_capacity(columns.len());
     for column in columns {
         // Keyed on the canonical ID, so a view may summarise `status` or

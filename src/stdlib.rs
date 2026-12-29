@@ -9,7 +9,7 @@
 //! `List`, and `String` before the generic `Object` case, because a value can
 //! satisfy more than one structural test.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -2154,16 +2154,75 @@ fn m_list_unique(
     ctx: &EvalContext,
 ) -> Result<BasesValue> {
     let items = as_list(target, "unique")?;
-    let mut out: Vec<BasesValue> = Vec::new();
-    for item in items {
-        if !out
+    let mut seen = Seen::default();
+    Ok(BasesValue::List(
+        items
             .iter()
-            .any(|existing| strict_equals(existing, item, ctx))
-        {
-            out.push(item.clone());
+            .filter(|item| seen.is_new(item, ctx))
+            .cloned()
+            .collect(),
+    ))
+}
+
+/// The elements `unique` has met, found by hash where a value has one, so that a
+/// column of links is resolved once per link and not once per pair.
+/// [`strict_equals`] is the rule this answers for.
+#[derive(Default)]
+struct Seen<'a> {
+    scalars: HashSet<(std::mem::Discriminant<BasesValue>, String)>,
+    places: HashSet<(String, String)>,
+    resolved_targets: HashSet<&'a str>,
+    unresolved_targets: HashSet<&'a str>,
+    others: Vec<&'a BasesValue>,
+}
+
+impl<'a> Seen<'a> {
+    fn is_new(&mut self, item: &'a BasesValue, ctx: &EvalContext) -> bool {
+        let scalar = match item {
+            BasesValue::Link {
+                target, resolved, ..
+            } => return self.is_new_link(target, resolved, ctx),
+            BasesValue::Null => String::new(),
+            BasesValue::Bool(flag) => flag.to_string(),
+            BasesValue::Number(number) if !number.is_nan() => format_number(*number),
+            BasesValue::String(text) | BasesValue::Tag(text) | BasesValue::Url { text } => {
+                text.clone()
+            }
+            BasesValue::File(file) => file.path.clone(),
+            other => {
+                let is_new = !self
+                    .others
+                    .iter()
+                    .any(|existing| strict_equals(existing, other, ctx));
+                if is_new {
+                    self.others.push(other);
+                }
+                return is_new;
+            }
+        };
+        self.scalars.insert((std::mem::discriminant(item), scalar))
+    }
+
+    fn is_new_link(
+        &mut self,
+        target: &'a str,
+        resolved: &Option<String>,
+        ctx: &EvalContext,
+    ) -> bool {
+        match link_resolved_path(target, resolved, &ctx_resolve(ctx)) {
+            Some(path) => {
+                let is_new = !self.unresolved_targets.contains(target)
+                    && self.places.insert((path, link_subpath(target)));
+                if is_new {
+                    self.resolved_targets.insert(target);
+                }
+                is_new
+            }
+            None => {
+                !self.resolved_targets.contains(target) && self.unresolved_targets.insert(target)
+            }
         }
     }
-    Ok(BasesValue::List(out))
 }
 
 fn m_list_flat(

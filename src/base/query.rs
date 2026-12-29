@@ -58,6 +58,8 @@ pub struct QueryResult {
     pub total: usize,
     /// The Host note bound to `this`, when one was supplied.
     pub context: Option<String>,
+    /// The instant every row was evaluated at, which the summaries share. See D13.
+    pub clock: BasesDate,
     /// Problems that did not prevent a result, e.g. one bad filter.
     pub warnings: Vec<String>,
 }
@@ -215,6 +217,7 @@ pub fn query_base(
         groups,
         total,
         context: options.context.clone(),
+        clock,
         warnings: Vec::new(),
     })
 }
@@ -361,6 +364,14 @@ fn filter_this_reference(filter: &CompiledFilter) -> Option<String> {
         CompiledFilter::And(children)
         | CompiledFilter::Or(children)
         | CompiledFilter::Not(children) => children.iter().find_map(filter_this_reference),
+    }
+}
+
+/// Whether one filter tree holds for the note `ctx` was built from.
+pub(crate) fn filter_holds(node: &FilterNode, where_: &str, ctx: &EvalContext) -> Result<bool> {
+    match compile_filter(Some(node), where_, &ctx.file.path)? {
+        Some(filter) => run_filter(&filter, ctx),
+        None => Ok(true),
     }
 }
 

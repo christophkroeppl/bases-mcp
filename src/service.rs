@@ -392,6 +392,7 @@ impl Resolver {
             .unwrap_or_else(|| note_path.to_string());
         let mut query_options = options.query();
         query_options.context = Some(host);
+        let vault = self.vault.snapshot();
 
         // A live fence carries its own YAML, so there is no file to resolve.
         let Some(base_path) = &region.base_path else {
@@ -405,11 +406,11 @@ impl Resolver {
             };
             let inline_path = format!("{note_path}#inline");
             let base = parse_base(&inline_path, yaml)?;
-            let result = query_base(&self.vault, &inline_path, &base, &query_options)?;
+            let result = query_base(&vault, &inline_path, &base, &query_options)?;
             // The vault file carries link resolution into summaries: a summary
             // comparing links must resolve them through this vault, exactly as
             // the query that produced the rows did.
-            let file = self.vault.file_value(&inline_path);
+            let file = vault.file_value(&inline_path);
             return render_markdown_in(&base, &result, RenderStyle::Structured, &file);
         };
 
@@ -421,9 +422,9 @@ impl Resolver {
         // An embedded Base always binds `this` to the note containing it, unless
         // the caller overrode it; a region that pinned a view wins over both.
         query_options.view = region.view_name.clone().or(query_options.view);
-        let result = query_base(&self.vault, &target, &base, &query_options)?;
+        let result = query_base(&vault, &target, &base, &query_options)?;
         // As above: summaries resolve links through the vault file for this Base.
-        let file = self.vault.file_value(&target);
+        let file = vault.file_value(&target);
         render_markdown_in(&base, &result, RenderStyle::Structured, &file)
     }
 

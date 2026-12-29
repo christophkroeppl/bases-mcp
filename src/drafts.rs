@@ -36,7 +36,8 @@ use serde_yaml::{Mapping, Value as Yaml};
 
 use crate::ast::{Literal, Node, NodeKind};
 use crate::base::{
-    BaseFile, BaseView, FilterNode, canonical, order_formulas, resolve_host_note, select_view,
+    BaseFile, BaseView, FilterNode, canonical, filter_holds, order_formulas, resolve_host_note,
+    select_view,
 };
 use crate::depth::{Depth, FILTER};
 use crate::error::{BasesError, Result};
@@ -692,10 +693,8 @@ impl ProbeOutcome {
 /// truthiness the query pipeline uses, against a context assembled the way
 /// `query_base` assembles one. Only the reporting is ours.
 ///
-/// `query_base` keeps its filter compilation private and hands back only rows,
-/// so the tree walk is mirrored rather than shared. [`probe`] below and those
-/// two functions have to keep agreeing; `tests/service.rs` pins it by asserting
-/// that a note this accepts is a row `Resolver::query` returns.
+/// `or` and `not` run the query's own filter. The conjunctions around them are
+/// walked by [`probe`], so that every leaf that failed can be named.
 fn verification_failures(
     resolver: &Resolver,
     base: &BaseFile,
@@ -711,7 +710,13 @@ fn verification_failures(
 
     let mut failures = Vec::new();
     for filter in effective_filters(base, view) {
-        probe(filter.node, &filter.where_, &ctx, &mut failures, true);
+        probe(
+            filter.node,
+            &filter.where_,
+            &ctx,
+            &mut failures,
+            &Depth::new(),
+        );
     }
     Ok(failures)
 }
@@ -747,139 +752,67 @@ fn draft_eval_context(
     Ok(ctx)
 }
 
-/// Run one filter node, recording every leaf that came out falsy.
+/// Run one filter node, recording every leaf that did not hold.
 ///
 /// `or` and `not` are reported as a whole rather than branch by branch. Which
 /// branch an author meant is a guess, and naming a branch they did not write
 /// would be a worse error than naming the group.
+///
+/// An evaluation error is a failure of that one leaf or group: to the agent it is
+/// still "this filter did not pass", and a raw type error would hide the filter
+/// behind it. An error inside `or` or `not` fails the group, as it fails the query.
 fn probe(
     node: &FilterNode,
     where_: &str,
     ctx: &EvalContext,
     failures: &mut Vec<FilterProbe>,
-    collect: bool,
-) -> bool {
-    probe_within(node, where_, ctx, failures, collect, &Depth::new())
-}
-
-/// The walk itself, against a budget the caller holds.
-///
-/// Bounded for the same reason [`crate::base::query`]'s `run_filter` is, and
-/// because `probe` is a third independent copy of the tree walk that this
-/// module has to keep agreeing with it.
-///
-/// A refusal is not an error return, because `probe` answers `bool`, so an
-/// over-nested subtree reports itself as a leaf that did not match — which is
-/// the shape an agent correcting its frontmatter already knows how to read.
-/// Under a `not:` that inverts into a group that holds, since a child that did
-/// not match is exactly what `not:` wants. That costs a third return value to
-/// say properly, and the path is not reachable to get it wrong: the YAML loader
-/// refuses a filter tree past 63 levels and [`crate::depth`] spends
-/// [`crate::depth::MAX_DEPTH`], so the refusal never fires from a parsed Base.
-/// Recorded rather than threaded through, because the day it does become
-/// reachable it should be fixed loudly.
-fn probe_within(
-    node: &FilterNode,
-    where_: &str,
-    ctx: &EvalContext,
-    failures: &mut Vec<FilterProbe>,
-    collect: bool,
     depth: &Depth,
-) -> bool {
-    let Ok(_level) = depth.enter(FILTER) else {
-        return false;
+) {
+    let mut fail = |expression: String, outcome: ProbeOutcome| {
+        failures.push(FilterProbe {
+            where_: where_.to_string(),
+            expression,
+            outcome,
+        });
+    };
+    let threw =
+        |error: BasesError| ProbeOutcome::Threw(format!("threw: {}", error.display_message()));
+    let _level = match depth.enter(FILTER) {
+        Ok(level) => level,
+        Err(error) => return fail(describe(node), threw(error)),
     };
     match node {
-        // A draft that omits a property the filter dereferences makes the
-        // expression THROW rather than evaluate to false. From the agent's point
-        // of view that is still just "this filter did not pass", and reporting
-        // it as a raw type error would hide the filter and the Base YAML behind
-        // it. So an evaluation error is recorded as a failure of that one leaf,
-        // and the loop carries on to the others.
-        FilterNode::Expression(source) => match parse(source) {
-            Err(error) => {
-                if collect {
-                    failures.push(FilterProbe {
-                        where_: where_.to_string(),
-                        expression: source.clone(),
-                        outcome: ProbeOutcome::Threw(format!("threw: {}", error.display_message())),
-                    });
-                }
-                false
+        FilterNode::Expression(source) => {
+            match parse(source).and_then(|node| evaluate(&node, ctx)) {
+                Ok(value) if value.is_truthy() => {}
+                Ok(value) => fail(source.clone(), ProbeOutcome::Value(value)),
+                Err(error) => fail(source.clone(), threw(error)),
             }
-            Ok(node) => match evaluate(&node, ctx) {
-                Err(error) => {
-                    if collect {
-                        failures.push(FilterProbe {
-                            where_: where_.to_string(),
-                            expression: source.clone(),
-                            outcome: ProbeOutcome::Threw(format!(
-                                "threw: {}",
-                                error.display_message()
-                            )),
-                        });
-                    }
-                    false
-                }
-                Ok(value) if value.is_truthy() => true,
-                Ok(value) => {
-                    if collect {
-                        failures.push(FilterProbe {
-                            where_: where_.to_string(),
-                            expression: source.clone(),
-                            outcome: ProbeOutcome::Value(value),
-                        });
-                    }
-                    false
-                }
-            },
-        },
-        // Every conjunct is evaluated, not short-circuited: an agent correcting
-        // its frontmatter needs all the expressions that did not match, not the
-        // first one. Spelled as a loop rather than a `&&` chain precisely so
-        // nothing here can short-circuit.
+        }
+        // Every conjunct, not the first that fails: an agent correcting its
+        // frontmatter needs all of them.
         FilterNode::And(children) => {
-            let mut all = true;
             for (index, child) in children.iter().enumerate() {
-                let held = probe_within(
+                probe(
                     child,
                     &format!("{where_}.and[{index}]"),
                     ctx,
                     failures,
-                    collect,
                     depth,
                 );
-                all = all && held;
             }
-            all
         }
-        FilterNode::Or(children) => {
-            let ok = children.iter().any(|child| {
-                probe_within(child, &format!("{where_}.or"), ctx, failures, false, depth)
-            });
-            if !ok && collect {
-                failures.push(FilterProbe {
-                    where_: where_.to_string(),
-                    expression: format!("any of ({})", describe_all(children)),
-                    outcome: ProbeOutcome::Value(BasesValue::Bool(false)),
-                });
+        FilterNode::Or(_) | FilterNode::Not(_) => match filter_holds(node, where_, ctx) {
+            Ok(true) => {}
+            Ok(false) => {
+                let a_child_held = matches!(node, FilterNode::Not(_));
+                fail(
+                    describe(node),
+                    ProbeOutcome::Value(BasesValue::Bool(a_child_held)),
+                );
             }
-            ok
-        }
-        // `not` is NAND, not negation: none of these may be true.
-        FilterNode::Not(children) => {
-            let ok = children.iter().all(|child| {
-                !probe_within(child, &format!("{where_}.not"), ctx, failures, false, depth)
-            });
-            if !ok && collect {
-                failures.push(FilterProbe {
-                    where_: where_.to_string(),
-                    expression: format!("none of ({})", describe_all(children)),
-                    outcome: ProbeOutcome::Value(BasesValue::Bool(true)),
-                });
-            }
-            ok
-        }
+            Err(error) => fail(describe(node), threw(error)),
+        },
     }
 }
 
