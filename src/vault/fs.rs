@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -58,6 +59,9 @@ pub struct FsVaultSource {
     /// `root` with every symlink resolved, for the write guard's parent check.
     root_real: PathBuf,
     files: RwLock<Option<Vec<String>>>,
+    /// Moves whenever `files` is dropped, so a listing that was already walking
+    /// the tree can tell its snapshot went stale and must not be kept.
+    generation: AtomicU64,
     /// What each file looked like at the last listing, so the next one can tell
     /// which cached texts it has outlived.
     stamps: RwLock<HashMap<String, Stamp>>,
@@ -99,6 +103,7 @@ impl FsVaultSource {
             root_real: std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone()),
             root,
             files: RwLock::new(None),
+            generation: AtomicU64::new(0),
             stamps: RwLock::new(HashMap::new()),
             text_cache: RwLock::new(HashMap::new()),
             hash_cache: RwLock::new(HashMap::new()),
@@ -114,9 +119,15 @@ impl FsVaultSource {
     /// Synchronous because there is nothing to await: the TypeScript is `async`
     /// only because every method in that interface was.
     pub fn refresh(&self) {
-        *self.files.write().unwrap() = None;
+        self.drop_listing();
         self.text_cache.write().unwrap().clear();
         self.hash_cache.write().unwrap().clear();
+    }
+
+    fn drop_listing(&self) {
+        let mut files = self.files.write().unwrap();
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        *files = None;
     }
 
     /// Depth-first over the tree, collecting indexable paths.
@@ -264,11 +275,17 @@ impl FsVaultSource {
         }
         // A dangling link exists and does not resolve. It cannot be shown to stay
         // inside the vault, so it is refused like one that leaves.
-        let real = tokio::fs::canonicalize(existing).await;
         // The root itself may be missing, and then there is no link to follow.
-        let inside = existing.starts_with(&self.root);
-        if inside && !real.is_ok_and(|real| real.starts_with(&self.root_real)) {
-            return Err(symlink_in_path(rel));
+        if existing.starts_with(&self.root) {
+            match tokio::fs::canonicalize(existing).await {
+                Ok(real) if real.starts_with(&self.root_real) => {}
+                // Anything else, a denied directory above all, is not about links
+                // and must not be reported as one.
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(io("resolve", existing, error));
+                }
+                _ => return Err(symlink_in_path(rel)),
+            }
         }
         tokio::fs::create_dir_all(dir)
             .await
@@ -287,7 +304,7 @@ impl FsVaultSource {
             .unwrap()
             .insert(rel.to_string(), normalise_line_endings(data));
         self.hash_cache.write().unwrap().remove(rel);
-        *self.files.write().unwrap() = None;
+        self.drop_listing();
     }
 }
 
@@ -306,13 +323,15 @@ async fn stage(target: &Path, data: &str) -> Result<PathBuf> {
         write_exclusive(&temp, data, mode.map(|meta| meta.permissions())).await
     };
     if let Err(error) = staged.await {
-        let _ = tokio::fs::remove_file(&temp).await;
         return Err(io("write", target, error));
     }
     Ok(temp)
 }
 
 /// Create `path`, failing if it exists, and flush it to the disk.
+///
+/// A file it created and could not finish is removed: left behind, half a note
+/// would answer to the name and refuse the retry.
 ///
 /// `permissions` are in force before the first byte is written. Applied
 /// afterwards, a note only its owner may read sat beside itself under the
@@ -328,12 +347,20 @@ async fn write_exclusive(
     if permissions.is_some() {
         options.mode(0o600);
     }
+    // Outside the cleanup: a file that was already there is not ours to remove.
     let mut file = options.open(path).await?;
-    if let Some(permissions) = permissions {
-        file.set_permissions(permissions).await?;
+    let written = async {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions).await?;
+        }
+        tokio::io::AsyncWriteExt::write_all(&mut file, data.as_bytes()).await?;
+        file.sync_all().await
+    };
+    let written = written.await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
     }
-    tokio::io::AsyncWriteExt::write_all(&mut file, data.as_bytes()).await?;
-    file.sync_all().await
+    written
 }
 
 fn escapes_root(rel: &str) -> BasesError {
@@ -393,6 +420,7 @@ impl VaultSource for FsVaultSource {
         if let Some(files) = self.files.read().unwrap().clone() {
             return Ok(files);
         }
+        let generation = self.generation.load(Ordering::Relaxed);
         let mut found: Vec<(String, Stamp)> = Vec::new();
         self.walk("", &mut found).await;
         found.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -412,12 +440,18 @@ impl VaultSource for FsVaultSource {
             .write()
             .unwrap()
             .retain(|path, _| unchanged(path));
-        *self.files.write().unwrap() = Some(out.clone());
+        // A write that landed during the walk may be missing from it. The caller
+        // gets what was found; the next one lists again.
+        let mut files = self.files.write().unwrap();
+        if self.generation.load(Ordering::Relaxed) == generation {
+            *files = Some(out.clone());
+        }
+        drop(files);
         Ok(out)
     }
 
     fn invalidate(&self) {
-        *self.files.write().unwrap() = None;
+        self.drop_listing();
     }
 
     async fn read_note(&self, rel: &str) -> Result<String> {
@@ -571,7 +605,7 @@ impl VaultSource for FsVaultSource {
         }
         self.text_cache.write().unwrap().remove(rel);
         self.hash_cache.write().unwrap().remove(rel);
-        *self.files.write().unwrap() = None;
+        self.drop_listing();
         Ok(())
     }
 }

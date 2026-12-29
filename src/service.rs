@@ -548,7 +548,9 @@ impl Resolver {
         if let Some(slash) = path.rfind('/').filter(|slash| *slash > 0) {
             self.backend().ensure_dir(&path[..slash]).await?;
         }
-        self.backend().write_new(path, content).await?;
+        // As `write_note` does: every note this server writes ends its lines alike.
+        let content = normalise_line_endings(content);
+        self.backend().write_new(path, &content).await?;
         self.reindex_after_write().await;
         Ok(path.to_string())
     }

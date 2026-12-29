@@ -457,3 +457,44 @@ fn of_two_writes_from_one_read_exactly_one_lands() {
         assert_eq!(on_disk(&dir, "N.md"), landed[0]);
     }
 }
+
+#[test]
+fn a_created_note_is_stored_as_lf_too() {
+    let (dir, resolver) = vault(&[("N.md", "")]);
+    run(resolver.create_note("New.md", "a\r\nb\r\n")).expect("creates");
+    assert_eq!(on_disk(&dir, "New.md"), "a\nb\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_is_not_reported_as_a_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, resolver) = vault(&[("a/b/N.md", "")]);
+    let locked = dir.path().join("a");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("a mode");
+    let refused = run(resolver.create_note("a/b/New.md", "x\n"));
+    // Root reads through any mode, and then there is nothing to report.
+    let is_root = fs::read_dir(&locked).is_ok();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("a mode");
+    if !is_root {
+        let message = refused.expect_err("the directory is locked").to_string();
+        assert!(!message.contains("symlink"), "{message}");
+    }
+}
+
+#[test]
+fn a_draft_does_not_seed_a_column_that_reaches_into_a_value() {
+    let base = "views:\n  - type: table\n    name: V\n    order: [note.tags.length, status]\n";
+    let (_dir, resolver) = vault(&[("T.base", base)]);
+    let options = bases_mcp::drafts::AddNoteOptions {
+        base: Some("T.base".to_string()),
+        path: Some("New.md".to_string()),
+        ..Default::default()
+    };
+    let proposed = format!(
+        "{:?}",
+        run(resolver.add_note_to_base(&options)).expect("a draft")
+    );
+    assert!(proposed.contains("status:"), "{proposed}");
+    assert!(!proposed.contains("tags.length"), "{proposed}");
+}

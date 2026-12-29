@@ -2638,6 +2638,7 @@ fn define_any(m: &mut MethodMap, name: &'static str, f: MethodFn) {
         ReceiverType::Link,
         ReceiverType::File,
         ReceiverType::Object,
+        ReceiverType::Regex,
         ReceiverType::Null,
     ] {
         define_method(m, r, name, f);

@@ -585,8 +585,9 @@ fn subtract(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
         // milliseconds. We return a Duration AND make `number()` work on it, so
         // both the documented `((a-b)/86400000).round()` and the real-world
         // `(a-b).days.round(0)` idioms work. See docs/divergences.md.
+        let span = x.millis().checked_sub(y.millis());
         return Ok(BasesValue::Duration(Duration::from_millis(
-            x.millis() - y.millis(),
+            span.ok_or_else(out_of_range)?,
         )));
     }
     if matches!(a, BasesValue::Date(_)) {
