@@ -194,10 +194,11 @@ pub fn match_name(name: &str, index: &PathIndex) -> Option<String> {
     let wanted = fold_key(spelt);
     index
         .by_folded_name
-        .get(file_name(&wanted))?
+        // Split before folding, which turns the `／` a name may hold into a `/`.
+        .get(&fold_key(file_name(spelt)))?
         .iter()
         .map(|&at| &index.files[at])
-        .filter(|file| !wanted.contains('/') || fold_key(strip_note_extension(&file.key)) == wanted)
+        .filter(|file| !spelt.contains('/') || fold_key(strip_note_extension(&file.key)) == wanted)
         .min_by_key(|file| {
             let key = strip_note_extension(&file.key);
             let alike = key == spelt || file_name(key) == spelt;

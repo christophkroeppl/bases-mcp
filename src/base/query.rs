@@ -240,8 +240,9 @@ pub fn resolve_host_note(vault: &Arc<Vault>, context: Option<&str>) -> Result<Op
 
     // `resolve` indexes notes only, so a value that lands here resolved to
     // nothing: it is a path, but not to a note.
-    let resolved = vault
-        .resolve(context)
+    let exact = vault.has_note(context).then(|| context.to_string());
+    let resolved = exact
+        .or_else(|| vault.resolve(context))
         .filter(|path| vault.note(path).is_some());
     let Some(resolved) = resolved else {
         return Err(bad_context(context, &describe_non_note(vault, context)));

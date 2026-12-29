@@ -1908,3 +1908,69 @@ fn earliest_names_the_day_the_property_holds_in_its_own_zone() {
     let markdown = render(&base(), &result, RenderStyle::Structured);
     assert!(summary_line(&markdown).contains("2024-03-05"), "{markdown}");
 }
+
+/// Rows that hold a fence of their own, which is the body hardest to put back.
+fn stand_in(region: &bases_mcp::render::project::BaseRegionRef) -> String {
+    let mut provenance = FenceProvenance::new();
+    if let Some(path) = &region.base_path {
+        provenance = provenance.with_path(path);
+    }
+    if let Some(view) = &region.view_name {
+        provenance = provenance.with_view(view);
+    }
+    wrap_in_fence("| a |\n| - |\n| ```\n    b |\n- c\n", &provenance).text
+}
+
+#[test]
+fn an_unedited_projection_of_any_note_reconciles_to_the_note() {
+    let lines = [
+        "![[T.base]]",
+        "![[T.base]]",
+        "![[T.base#All]]",
+        "  ![[U.base]]",
+        "    ![[U.base]]",
+        "```base\nviews: []\n```",
+        "```",
+        "```md",
+        "````",
+        "~~~",
+        "  ```",
+        "    ```",
+        "      ```",
+        "> ```",
+        "- a",
+        "- ```",
+        "  - b",
+        "1. c",
+        "text",
+        "    text",
+        "> quote",
+        "# heading",
+        "",
+        "",
+    ];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut below = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    let mut with_regions = 0;
+    for _ in 0..4_000 {
+        let count = 1 + below(12);
+        let mut note: String = (0..count)
+            .map(|_| format!("{}\n", lines[below(lines.len())]))
+            .collect();
+        if below(4) == 0 {
+            note.pop();
+        }
+        let parsed = parse_note_with_embeds("N.md", &note);
+        with_regions += usize::from(!base_regions(&parsed).is_empty());
+        let projection = project(&parsed, stand_in);
+        let result = reconcile_note("N.md", &note, &projection);
+        assert_eq!(result.text, note, "projection:\n{projection}");
+        assert!(result.refused.is_empty(), "{note}\n{:?}", result.refused);
+    }
+    assert!(with_regions > 1_000, "{with_regions}");
+}

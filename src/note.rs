@@ -356,44 +356,49 @@ pub fn parse_note(path: impl Into<String>, text: &str) -> ParsedNote {
         pos = span.end;
     }
 
-    while pos < text.len() {
-        if let Some(fence) = match_fence(text, pos) {
-            let body = match fence_language(&fence.info).as_str() {
-                // A live fence: the base lives in the note.
-                "base" => SegmentBody::BaseFence(BaseFence::Live { yaml: fence.body }),
-                // A rendered fence is a Base region the agent got back from a
-                // Projection. It carries no live YAML, so it must never reach
-                // disk. Tagging it here lets reconciliation swap it back for the
-                // region it replaced, matched on the Base path it records.
-                RENDER_FENCE_LANG => {
-                    let attrs = fence_attrs(&fence.info);
-                    SegmentBody::BaseFence(BaseFence::Rendered {
-                        base_path: attrs.get("path").cloned(),
-                        view_name: attrs.get("view").cloned(),
-                    })
-                }
-                _ => SegmentBody::Prose,
-            };
-            let span = Span {
-                start: pos,
-                end: fence.end,
-            };
-            segments.push(Segment::slice(text, span, body));
-            pos = fence.end;
+    let body_start = pos;
+    for block in code_blocks(&text[body_start..]) {
+        let Some(fence) = block.fence.filter(|fence| fence.at_line_start) else {
             continue;
-        }
-
-        // Prose up to the next fence that starts a line.
-        let next = find_next_fence(text, pos);
-        segments.push(Segment::slice(
-            text,
-            Span {
+        };
+        let body = match fence_language(&fence.info).as_str() {
+            // A live fence: the base lives in the note.
+            "base" => SegmentBody::BaseFence(BaseFence::Live {
+                yaml: fence.body.to_string(),
+            }),
+            // A rendered fence is a Base region the agent got back from a
+            // Projection. It carries no live YAML, so it must never reach
+            // disk. Tagging it here lets reconciliation swap it back for the
+            // region it replaced, matched on the Base path it records.
+            RENDER_FENCE_LANG => {
+                let attrs = fence_attrs(&fence.info);
+                SegmentBody::BaseFence(BaseFence::Rendered {
+                    base_path: attrs.get("path").cloned(),
+                    view_name: attrs.get("view").cloned(),
+                })
+            }
+            _ => SegmentBody::Prose,
+        };
+        let span = Span {
+            start: body_start + block.span.start,
+            end: body_start + block.span.end,
+        };
+        if span.start > pos {
+            let prose = Span {
                 start: pos,
-                end: next,
-            },
-            SegmentBody::Prose,
-        ));
-        pos = next;
+                end: span.start,
+            };
+            segments.push(Segment::slice(text, prose, SegmentBody::Prose));
+        }
+        segments.push(Segment::slice(text, span, body));
+        pos = span.end;
+    }
+    if pos < text.len() {
+        let prose = Span {
+            start: pos,
+            end: text.len(),
+        };
+        segments.push(Segment::slice(text, prose, SegmentBody::Prose));
     }
 
     let links = extract_links(text);
@@ -414,14 +419,16 @@ pub fn parse_note(path: impl Into<String>, text: &str) -> ParsedNote {
 /// Parse a note and split base embeds into their own segments.
 pub fn parse_note_with_embeds(path: impl Into<String>, text: &str) -> ParsedNote {
     let mut note = parse_note(path, text);
-    note.segments = merge_adjacent_prose(split_base_embeds(&note.segments));
+    note.segments = merge_adjacent_prose(split_base_embeds(&note.segments, &outside_code(text)));
     note
 }
 
 /// Split the prose into base-embed segments and the prose between them.
 ///
 /// A `.base` embed occupies its own region; the surrounding prose is untouched.
-pub fn split_base_embeds(segments: &[Segment]) -> Vec<Segment> {
+/// `outside_code` is the whole note with its code blocks blanked: an embed quoted
+/// in one is an example, and Obsidian renders nothing there.
+fn split_base_embeds(segments: &[Segment], outside_code: &str) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
     for segment in segments {
         let SegmentBody::Prose = segment.body() else {
@@ -432,7 +439,7 @@ pub fn split_base_embeds(segments: &[Segment]) -> Vec<Segment> {
         let mut cursor = 0;
         // Matches `![[Foo.base]]` / `![[Foo.base#View]]`, optionally with a
         // display suffix, on a line of its own.
-        for caps in base_embed_re().captures_iter(raw) {
+        for caps in base_embed_re().captures_iter(&outside_code[segment.start()..segment.end()]) {
             let whole = caps.get(0).expect("group 0 of a match always participates");
             if whole.start() > cursor {
                 push_prose(
@@ -738,110 +745,337 @@ fn yaml_key(key: &Yaml) -> String {
 /// pins the two spellings together.
 pub const RENDER_FENCE_LANG: &str = "base-rendered";
 
-/// A fenced code block found at a line start.
-struct Fence {
-    /// The text between the opening and closing fences.
-    body: String,
+/// A block of code, and the fence around it when it has one.
+struct CodeBlock<'a> {
+    /// From the start of its first line to the end of its last, or to the end of the
+    /// note for a fence nothing closes.
+    span: Span,
+    fence: Option<Fence<'a>>,
+}
+
+struct Fence<'a> {
+    /// A backtick fence with nothing before it on its line, which is the only kind
+    /// that can hold a Base region.
+    at_line_start: bool,
     /// Everything after the opening fence, e.g. `base-rendered path="T.base"`.
     info: String,
-    /// The offset just past the closing fence, or EOF for an unclosed one.
-    end: usize,
+    /// The text between the opening and closing fences.
+    body: &'a str,
 }
 
-/// Match a fenced code block starting at `pos`, honouring Obsidian's rule that
-/// an unclosed fence runs to end of file. `None` when no fence starts here.
-fn match_fence(text: &str, pos: usize) -> Option<Fence> {
-    let bytes = text.as_bytes();
-    let line_start = line_start_at(bytes, pos);
-    // A fence opens at a line start, never mid-line.
-    if bytes[line_start..pos]
-        .iter()
-        .any(|&b| !b.is_ascii_whitespace())
-    {
-        return None;
+/// A fence that has opened and not closed yet.
+struct OpenFence {
+    start: usize,
+    mark: u8,
+    run: usize,
+    quoted: bool,
+    /// The column the list item around it starts its content at.
+    container: usize,
+    at_line_start: bool,
+    info: String,
+    body_start: usize,
+}
+
+impl OpenFence {
+    fn is_closed_by(&self, line: &LineShape<'_>) -> bool {
+        let (mark, run, rest) = line.run();
+        mark == self.mark
+            && run >= self.run
+            && rest.trim().is_empty()
+            && line.quoted == self.quoted
+            && line.item.is_none()
+            && line.indent < self.container + CODE_INDENT
     }
-    let line = Lines::from(bytes, line_start).next()?;
-    let (ticks, info) = open_fence(&text[line.start..line.content_end])?;
-    // A fence with no line terminator after the opening line has no body.
-    let body_start = line.next?;
-    match find_closing_fence(bytes, body_start, ticks) {
-        Some(span) => Some(Fence {
-            body: text[body_start..span.start].to_string(),
-            end: span.end,
-            info,
-        }),
-        // An unclosed fence runs to EOF, matching Obsidian.
-        None => Some(Fence {
-            body: text[body_start..].to_string(),
-            end: bytes.len(),
-            info,
-        }),
+
+    /// Whether the quote or list item around the fence goes on in this line.
+    fn holds(&self, line: &LineShape<'_>) -> bool {
+        if self.quoted {
+            line.quoted
+        } else {
+            line.is_blank() || line.outer_indent >= self.container
+        }
+    }
+
+    fn into_block(self, text: &str, body_end: usize, end: usize) -> CodeBlock<'_> {
+        CodeBlock {
+            span: Span {
+                start: self.start,
+                end,
+            },
+            fence: Some(Fence {
+                at_line_start: self.at_line_start,
+                info: self.info,
+                body: &text[self.body_start..body_end.max(self.body_start)],
+            }),
+        }
     }
 }
 
-/// The backtick run and info string of a line that opens a fence.
+/// A list item a line opens or continues.
+#[derive(Clone, Copy)]
+struct ListItem {
+    /// The column its content starts at.
+    content: usize,
+    /// The column from which a line after a blank one is code. A first-to-ninth
+    /// numbered item is read as if its number had a space before it.
+    code: usize,
+}
+
+const CODE_INDENT: usize = 4;
+
+/// Every fenced and indented code block, in order.
 ///
-/// `None` for anything else, including a line whose info string contains a
-/// backtick: the closing fence is matched on a fixed tick count, so a run with
-/// no possible close is not a fence.
-fn open_fence(line: &str) -> Option<(usize, String)> {
-    let caps = open_fence_re().captures(line)?;
-    Some((
-        caps.get(1)?.as_str().len(),
-        caps.get(2)
-            .map_or_else(String::new, |m| m.as_str().trim().to_string()),
-    ))
+/// One reading for Base regions, links, tags and tasks alike. The rules were
+/// measured on Obsidian 1.16.2 and are tabled in `docs/divergences.md`, D11. They
+/// are CommonMark's, except where [`ListItem::code`] says otherwise.
+fn code_blocks(text: &str) -> Vec<CodeBlock<'_>> {
+    let mut blocks = Vec::new();
+    let mut open: Option<OpenFence> = None;
+    let mut list: Option<ListItem> = None;
+    let mut indented_code = false;
+    let mut after_blank = true;
+    let mut previous_end = 0;
+    for line in Lines::from(text.as_bytes(), 0) {
+        let shape = LineShape::of(&text[line.start..line.content_end]);
+        let blank = shape.is_blank();
+        if let Some(fence) = open.take() {
+            let held = fence.holds(&shape);
+            if held && fence.is_closed_by(&shape) {
+                blocks.push(fence.into_block(text, line.start, line.content_end));
+                after_blank = true;
+                previous_end = line.content_end;
+                continue;
+            }
+            // A line that leaves the container still belongs to the fence, the way
+            // a paragraph runs on, unless something else can start there.
+            let lazy = !after_blank && !blank && !shape.interrupts(None);
+            if held || lazy {
+                open = Some(fence);
+                after_blank = blank;
+                previous_end = line.content_end;
+                continue;
+            }
+            blocks.push(fence.into_block(text, line.start, previous_end));
+            after_blank = true;
+        }
+        previous_end = line.content_end;
+
+        let starts_a_block = shape.interrupts(list);
+        if let Some(item) = shape.item {
+            list = Some(item);
+        } else if !blank && (after_blank || starts_a_block) {
+            list = list.and_then(|item| item.left_by(shape.outer_indent));
+        }
+        if shape.opens_fence(list) {
+            let (mark, run, rest) = shape.run();
+            open = Some(OpenFence {
+                start: line.start,
+                mark,
+                run,
+                quoted: shape.quoted,
+                container: if shape.quoted {
+                    0
+                } else {
+                    list.map_or(0, |item| item.content)
+                },
+                at_line_start: mark == b'`' && shape.inner == 0,
+                info: rest.trim().to_string(),
+                body_start: line.next.unwrap_or(text.len()),
+            });
+            indented_code = false;
+            after_blank = false;
+            continue;
+        }
+        if !blank {
+            let code_from = list.map_or(CODE_INDENT, |item| item.code);
+            indented_code = !shape.quoted
+                && shape.item.is_none()
+                && shape.indent >= code_from
+                && (after_blank || indented_code);
+            if indented_code {
+                blocks.push(CodeBlock {
+                    span: Span {
+                        start: line.start,
+                        end: line.content_end,
+                    },
+                    fence: None,
+                });
+            }
+        }
+        after_blank = blank || shape.is_heading();
+    }
+    if let Some(fence) = open {
+        // With no line after the opening one there is no body, and no Base in it.
+        let has_body = fence.body_start < text.len();
+        let mut block = fence.into_block(text, text.len(), text.len());
+        if let Some(fence) = &mut block.fence {
+            fence.at_line_start &= has_body;
+        }
+        blocks.push(block);
+    }
+    blocks
 }
 
-/// The closing fence at or after `from`: a line of exactly `ticks` backticks
-/// after optional quote marks and spacing.
-fn find_closing_fence(bytes: &[u8], from: usize, ticks: usize) -> Option<Span> {
-    Lines::from(bytes, from)
-        .find(|line| is_closing_fence(&bytes[line.start..line.content_end], ticks))
-        .map(|line| Span {
-            start: line.start,
-            end: line.content_end,
+impl ListItem {
+    fn left_by(self, indent: usize) -> Option<Self> {
+        if indent >= self.content {
+            return Some(self);
+        }
+        (indent >= 2).then_some(Self {
+            content: indent,
+            code: indent + CODE_INDENT,
         })
-}
-
-fn is_closing_fence(line: &[u8], ticks: usize) -> bool {
-    let (run, rest) = fence_run(line);
-    // Exactly as many backticks as the opener, then nothing but spacing. A
-    // blockquote marker before them is fine: a fence inside a blockquote is
-    // closed by a blockquoted line.
-    run == ticks && rest.iter().all(u8::is_ascii_whitespace)
-}
-
-/// The backtick run of a fence line, and everything after it.
-///
-/// The run is found past the `[ \t>]*` prefix a blockquote adds, because the
-/// closing fence may carry that prefix and the opening one never does.
-fn fence_run(line: &[u8]) -> (usize, &[u8]) {
-    let mut index = 0;
-    while index < line.len() && matches!(line[index], b' ' | b'\t' | b'>') {
-        index += 1;
     }
-    let start = index;
-    while index < line.len() && line[index] == b'`' {
-        index += 1;
-    }
-    (index - start, &line[index..])
 }
 
-/// The offset of the next fence-looking line after `from`, or the end of the
-/// note.
-///
-/// This is deliberately looser than [`match_fence`]: a line can look like a
-/// fence and still not be one -- a blockquoted fence, or an info string holding
-/// a backtick -- and the caller re-checks. Only candidates strictly after `from`
-/// are returned, because a candidate at `from` would never advance the scan.
-fn find_next_fence(text: &str, from: usize) -> usize {
-    let bytes = text.as_bytes();
-    Lines::at_or_after(bytes, from)
-        .filter(|line| fence_run(&bytes[line.start..line.content_end]).0 >= 3)
-        .map(|line| line.start)
-        .find(|&start| start > from)
-        .unwrap_or(bytes.len())
+/// What a line has in front of its text.
+struct LineShape<'a> {
+    /// The columns before anything at all.
+    outer_indent: usize,
+    /// The columns between the last quote mark, or the start, and what follows it.
+    indent: usize,
+    quoted: bool,
+    /// The innermost list item the line opens.
+    item: Option<ListItem>,
+    /// Where the text starts, past every quote mark and list marker.
+    inner: usize,
+    /// The columns between the innermost list marker's content and the text.
+    inner_indent: usize,
+    text: &'a str,
+}
+
+impl<'a> LineShape<'a> {
+    fn of(line: &'a str) -> Self {
+        let bytes = line.as_bytes();
+        let mut shape = LineShape {
+            outer_indent: 0,
+            indent: 0,
+            quoted: false,
+            item: None,
+            inner: 0,
+            inner_indent: 0,
+            text: line,
+        };
+        let mut base = 0;
+        let (mut at, mut column) = skip_spacing(bytes, 0, 0);
+        shape.outer_indent = column;
+        loop {
+            shape.indent = if shape.item.is_none() {
+                column - base
+            } else {
+                shape.indent
+            };
+            shape.inner = at;
+            shape.inner_indent = column - base;
+            if bytes.get(at) == Some(&b'>') && column - base < CODE_INDENT {
+                shape.quoted = true;
+                at += 1;
+                column += 1;
+                if bytes.get(at) == Some(&b' ') {
+                    at += 1;
+                    column += 1;
+                }
+                base = column;
+                (at, column) = skip_spacing(bytes, at, column);
+                continue;
+            }
+            let Some(marker) = list_marker(&bytes[at..]) else {
+                break;
+            };
+            let after = column + marker.width;
+            let (next, next_column) = skip_spacing(bytes, at + marker.width, after);
+            // Nothing but spacing, or code from the first line on.
+            let content = if next == bytes.len() || next_column - after > CODE_INDENT {
+                after + 1
+            } else {
+                next_column
+            };
+            let slack = usize::from(marker.single_digit && (content - column) % 2 == 1);
+            shape.item = Some(ListItem {
+                content,
+                code: content + slack + CODE_INDENT,
+            });
+            base = content;
+            (at, column) = (next, next_column.max(content));
+        }
+        shape
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.text[self.inner..]
+    }
+
+    fn is_blank(&self) -> bool {
+        self.item.is_none() && self.rest().trim().is_empty() && !self.quoted
+    }
+
+    fn is_heading(&self) -> bool {
+        let level = self.rest().bytes().take_while(|&byte| byte == b'#').count();
+        (1..=6).contains(&level) && matches!(self.rest().as_bytes().get(level), None | Some(b' '))
+    }
+
+    /// The fence character the text starts with, how many of it, and what follows.
+    fn run(&self) -> (u8, usize, &'a str) {
+        let rest = self.rest();
+        let mark = match rest.as_bytes().first() {
+            Some(&mark @ (b'`' | b'~')) => mark,
+            _ => return (0, 0, rest),
+        };
+        let run = rest.bytes().take_while(|&byte| byte == mark).count();
+        (mark, run, &rest[run..])
+    }
+
+    fn opens_fence(&self, list: Option<ListItem>) -> bool {
+        let (mark, run, rest) = self.run();
+        let container = match list {
+            Some(item) if self.item.is_none() && !self.quoted => item.content,
+            _ => 0,
+        };
+        // A backtick in the info string makes the line inline code.
+        run >= 3
+            && !(mark == b'`' && rest.contains('`'))
+            && self.inner_indent < container + CODE_INDENT
+    }
+
+    /// Whether the line starts something of its own rather than running on.
+    fn interrupts(&self, list: Option<ListItem>) -> bool {
+        self.item.is_some() || self.quoted || self.is_heading() || self.opens_fence(list)
+    }
+}
+
+struct ListMarker {
+    width: usize,
+    single_digit: bool,
+}
+
+/// The bullet or number `bytes` starts with, spacing after it not included.
+fn list_marker(bytes: &[u8]) -> Option<ListMarker> {
+    let digits = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let width = match bytes.get(digits)? {
+        b'-' | b'*' | b'+' if digits == 0 => 1,
+        b'.' | b')' if (1..=9).contains(&digits) => digits + 1,
+        _ => return None,
+    };
+    matches!(bytes.get(width), None | Some(b' ' | b'\t')).then_some(ListMarker {
+        width,
+        single_digit: digits == 1,
+    })
+}
+
+/// Past the spaces and tabs from `at`, counting columns from `column`.
+fn skip_spacing(bytes: &[u8], mut at: usize, mut column: usize) -> (usize, usize) {
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b' ' => column += 1,
+            b'\t' => column += 4 - column % 4,
+            _ => break,
+        }
+        at += 1;
+    }
+    (at, column)
 }
 
 /// The `key="value"` pairs on a fence info string.
@@ -1140,75 +1374,26 @@ fn blank_code(text: &str) -> String {
 }
 
 /// Blank every fenced and indented code block.
-///
-/// Measured on Obsidian 1.16.2: a tag or a link ANYWHERE inside a fence is not
-/// one, and that holds for a tilde fence, a fence inside a blockquote, and an
-/// indented block after a blank line. An indented line inside a list is a
-/// continuation of the item rather than code, so it is kept.
 fn blank_code_blocks(text: &str) -> String {
-    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    let mut fence: Option<(u8, usize)> = None;
-    let mut in_list = false;
-    let mut indented_code = false;
-    let mut after_blank = true;
-    for line in Lines::from(bytes, 0) {
-        let content = &bytes[line.start..line.content_end];
-        let blank = content.iter().all(u8::is_ascii_whitespace);
-        let (mark, run, rest) = code_fence_run(content);
-        let is_code = match fence {
-            Some((open_mark, open_run)) => {
-                // CommonMark's rule: at least as many as the opener.
-                if mark == open_mark && run >= open_run && rest.iter().all(u8::is_ascii_whitespace)
-                {
-                    fence = None;
-                }
-                true
-            }
-            // A backtick in the info string makes the line inline code.
-            None if run >= 3 && !(mark == b'`' && rest.contains(&b'`')) => {
-                fence = Some((mark, run));
-                true
-            }
-            None => {
-                let indented = content.starts_with(b"    ") || content.starts_with(b"\t");
-                if !blank {
-                    if !indented {
-                        in_list = list_item_re().is_match(&text[line.start..line.content_end])
-                            || (in_list && (!after_blank || content.starts_with(b" ")));
-                    }
-                    indented_code = indented && !in_list && (after_blank || indented_code);
-                }
-                indented_code && !blank
-            }
-        };
-        after_blank = blank;
-        if is_code {
-            out.push_str(&text[cursor..line.start]);
-            out.push_str(&blank_out(content));
-            cursor = line.content_end;
-        }
+    for block in code_blocks(text) {
+        out.push_str(&text[cursor..block.span.start]);
+        out.push_str(&blank_out(
+            &text.as_bytes()[block.span.start..block.span.end],
+        ));
+        cursor = block.span.end;
     }
     out.push_str(&text[cursor..]);
     out
 }
 
-/// The fence character of a line, how many of it open the line, and the rest.
-///
-/// Looser than [`fence_run`], which only knows the backtick fence a Base region
-/// can be: this one has to recognise every way a note can say "this is code".
-fn code_fence_run(line: &[u8]) -> (u8, usize, &[u8]) {
-    let start = line
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'>'))
-        .unwrap_or(line.len());
-    let mark = match line.get(start) {
-        Some(&mark @ (b'`' | b'~')) => mark,
-        _ => return (0, 0, &line[start..]),
-    };
-    let run = line[start..].iter().take_while(|&&b| b == mark).count();
-    (mark, run, &line[start + run..])
+/// The note with its frontmatter and code blocks blanked, offsets kept.
+fn outside_code(text: &str) -> String {
+    let front = frontmatter_block(text).map_or(0, |block| block.raw.len());
+    let mut out = blank_out(&text.as_bytes()[..front]);
+    out.push_str(&blank_code_blocks(&text[front..]));
+    out
 }
 
 /// Blank inline code spans.
@@ -1301,12 +1486,6 @@ impl<'a> Lines<'a> {
             next: Some(start),
         }
     }
-
-    /// The lines whose start is at or after `pos`: `pos` itself when it begins a
-    /// line, otherwise the first line after the one containing it.
-    fn at_or_after(bytes: &'a [u8], pos: usize) -> impl Iterator<Item = Line> + 'a {
-        Lines::from(bytes, line_start_at(bytes, pos)).skip_while(move |line| line.start < pos)
-    }
 }
 
 impl Iterator for Lines<'_> {
@@ -1335,16 +1514,6 @@ impl Iterator for Lines<'_> {
     }
 }
 
-/// The start of the line containing `pos`. Position zero is always a line start.
-fn line_start_at(bytes: &[u8], pos: usize) -> usize {
-    match bytes[..pos].iter().rposition(|&b| b == b'\n') {
-        Some(index) => index + 1,
-        None => 0,
-    }
-}
-
-/// Compile a pattern on first use. Every note in a vault walk hits these, and a
-/// pattern is a constant, so it is built once and never rebuilt.
 macro_rules! pattern {
     ($name:ident, $re:literal) => {
         fn $name() -> &'static Regex {
@@ -1359,7 +1528,6 @@ pattern!(
     frontmatter_re,
     r"^(?:\u{FEFF})?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)"
 );
-pattern!(open_fence_re, r"^(`{3,})[ \t]*([^`\n]*)[ \t]*$");
 pattern!(
     fence_attr_re,
     r#"([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*"((?:[^"\\]|\\.)*)""#
@@ -1382,7 +1550,6 @@ pattern!(
     r##"#([^\s\u{2000}-\u{206F}\u{2E00}-\u{2E7F}!-,.:-@\[-^`{-~]+)"##
 );
 pattern!(html_comment_re, r"(?s)<!--.*?-->");
-pattern!(list_item_re, r"^[ \t>]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)");
 pattern!(task_re, r"^[ \t]*[-*+][ \t]+\[([ xX/-])\][ \t]*(.*)$");
 
 // `base_embed_re` is anchored per line, so it needs the multi-line flag; every

@@ -176,6 +176,8 @@ impl ToolSurface {
         caller: &AuditContext,
     ) -> Result<CallToolResult, McpError> {
         let started = std::time::Instant::now();
+        // Asked before the call, which may consume the draft.
+        let draft_base = self.draft_base(name, arguments);
         let outcome = match name {
             "list_bases" => Some(self.on_fresh_index(self.list_bases()).await),
             "resolve_base" => Some(self.on_fresh_index(self.resolve_base(arguments)).await),
@@ -193,7 +195,8 @@ impl ToolSurface {
                 let (call_status, construct) = outcome_of(&outcome.result);
                 let target = outcome
                     .target
-                    .or_else(|| self.resolved_argument(name, arguments));
+                    .or_else(|| self.resolved_argument(name, arguments))
+                    .or(draft_base);
                 self.record(
                     name,
                     caller,
@@ -217,6 +220,15 @@ impl ToolSurface {
                 ))
             }
         }
+    }
+
+    /// The Base of the draft a call names by its `draft_id`.
+    fn draft_base(&self, tool: &str, arguments: &Map<String, Json>) -> Option<String> {
+        let id = arguments.get("draft_id")?.as_str()?;
+        (tool == "add_note_to_base")
+            .then(|| self.resolver.drafts().get(id).ok())
+            .flatten()
+            .map(|draft| draft.base)
     }
 
     /// The vault file a failed call named, or `None` when it named none that exists.

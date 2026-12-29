@@ -502,3 +502,16 @@ fn a_file_sink_creates_the_directory_it_names() {
     let _sink = bases_mcp::audit::FileSink::open(&path, 1024 * 1024).expect("the sink opens");
     assert!(path.is_file(), "the file is there: {}", path.display());
 }
+
+#[test]
+fn a_refused_commit_names_the_base_of_its_draft() {
+    let (_dir, surface, sink) = sandbox_with_trail();
+    let propose = json!({ "base": "AllNotes.base", "path": "New.md" });
+    let proposal = call(&surface, "add_note_to_base", propose);
+    let draft_id = proposal.structured_content.expect("a payload")["draft_id"].clone();
+    let commit = json!({ "draft_id": draft_id, "content": "---\n: [\n---\n" });
+    call(&surface, "add_note_to_base", commit);
+    let refused = records(&sink).pop().expect("a record");
+    assert_eq!(refused.outcome, "failed", "{refused:?}");
+    assert_eq!(refused.target.as_deref(), Some("AllNotes.base"));
+}

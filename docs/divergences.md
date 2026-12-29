@@ -127,6 +127,10 @@ do not notice a formula quietly returning `null` on every row.
 | **Evidence** | Verified end-to-end over a real MCP stdio session against `test/vault`: `get_note` then `write_note` with the content unchanged leaves the host note byte-identical, and the file on disk contains no `base-rendered` fence. Regression-pinned in `test/unit/project.test.ts`. |
 | **verify-in-obsidian** | no |
 
+The regions go back before the text is parsed, so what a fence would do to the
+lines around it does not matter. A write is refused, and nothing is written, when
+a `base-rendered` fence is left that stands for no region of the note.
+
 The fence is replaced silently rather than refused, because round-tripping is
 the DESIGNED flow: read the note, edit the prose, write it back. Reporting a
 refusal on every round-trip would mark the happy path `partial-with-errors` and
@@ -611,7 +615,11 @@ Measured on 1.16.2 with one note holding each shape, read back through
 | A tag of digits | `#2024` is not a tag; `#1a` and `#00ff00` are. |
 | A `#` inside `[[...]]` | Never a tag: not in `[[#Own]]`, not in an alias. The text of a markdown link can hold one. |
 | Before the `#` | Start of line, whitespace, or inline markup (`*`, `_`, `~`, `=`, `[`, `]`, the `>` of a quote or an HTML tag, the `\|` of a table). **Not** a letter or other punctuation: `(#x)` and `,#x` are not tags. |
-| Code | Nothing in a fence (backtick, tilde or quoted), an indented block or an inline span is a tag or a link. A `%% comment %%` does count; an HTML comment does not. |
+| Code | Nothing in a fence (backtick, tilde or quoted), an indented block or an inline span is a tag or a link. A `%% comment %%` does count; an HTML comment does not. An embed or a `base` fence quoted in code is not a Base region either. |
+| Where a fence opens | After at most three spaces, a quote mark or a list marker: ```` - ``` ```` opens one. A backtick after the opening run makes the line inline code. |
+| Where a fence closes | At a run of the same character, at least as long, in the same quote or list item, indented by at most three spaces more. ```` > ``` ```` does not close a fence outside a quote. |
+| A fence whose quote or list item ends | Runs on through lines that follow directly. It ends at a blank line and a line outside, or at a line that starts an item, a heading, a quote or a fence. |
+| Indented code | Four columns past the content of the list item the line is in, after a blank line, a heading or a fence. An item numbered `1.` to `9.` needs one column more. |
 | Markdown links | A percent-encoded href is decoded, except for `%23`, `%2F` and the other characters with a meaning in a URL, and `![alt](x.png)` is an embed. |
 | `tags: [x, 42, "a,b", "sp ace", null]` | `#x` and `#a,b`. An entry that is not text, or holds a space, is not a tag; a comma does not split a list entry. |
 | `tags: [[nest]]`, or a map | No tags. |
@@ -1118,6 +1126,8 @@ Before this the index was built once at startup and rebuilt only by our own
 writes, so an edit made in Obsidian was invisible until then. The interval exists
 for WebDAV, where a listing is one request per folder. One query always sees one
 index: a refresh swaps in a new one and never edits the old one under a reader.
+Over WebDAV a note modified within two seconds of being read is read again at
+the next listing, because `getlastmodified` counts whole seconds.
 After one of our own writes the next tool call re-lists at once.
 `add_note_to_base` judges a draft against that same index, so a draft may be
 accepted or refused on an outside edit that is up to ten seconds old.

@@ -2086,3 +2086,25 @@ fn creating_a_note_asks_the_server_to_refuse_a_taken_name() {
         .collect();
     assert_eq!(puts, [true]);
 }
+
+#[test]
+fn a_note_changed_twice_within_one_second_is_read_again() {
+    // `getlastmodified` counts whole seconds, so the second change reports the time
+    // of the first.
+    let server = fake([VaultFile {
+        path: "N.md".into(),
+        content: "status: open\n".into(),
+    }]);
+    server.with_mtime(&chrono::Utc::now().to_rfc2822());
+    let source = source_over(&server);
+    run(source.list()).expect("lists");
+    run(source.read_note("N.md")).expect("reads");
+
+    server.put_outside("N.md", "status: done\n");
+    source.invalidate();
+    run(source.list()).expect("lists again");
+    assert_eq!(
+        run(source.read_note("N.md")).expect("reads"),
+        "status: done\n"
+    );
+}

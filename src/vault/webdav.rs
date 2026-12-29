@@ -36,7 +36,7 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone};
+use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, TimeZone, Utc};
 
 use crate::error::{BasesError, Result};
 use crate::vault::fs::content_hash;
@@ -222,6 +222,8 @@ pub struct DavResponse {
     pub status: u16,
     pub status_text: String,
     pub body: Vec<u8>,
+    /// The `Date` header: when the server's own clock says it answered.
+    pub date: Option<String>,
 }
 
 impl DavResponse {
@@ -230,6 +232,7 @@ impl DavResponse {
             status,
             status_text: status_text.to_string(),
             body,
+            date: None,
         }
     }
 
@@ -304,6 +307,11 @@ impl WebdavTransport for HttpTransport {
             .map_err(|e| BasesError::new(e.without_url().to_string()))?;
         let status = response.status();
         let status_text = status.canonical_reason().unwrap_or_default().to_string();
+        let date = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         // Read in pieces and counted, so a server cannot make this process hold a
         // body of any size it likes.
         let mut response = response;
@@ -324,6 +332,7 @@ impl WebdavTransport for HttpTransport {
             status: status.as_u16(),
             status_text,
             body,
+            date,
         })
     }
 }
@@ -1344,6 +1353,24 @@ impl WebdavVaultOptions {
     }
 }
 
+struct CachedText {
+    text: String,
+    /// When it was read, by the server's clock where the server says.
+    read_at: DateTime<Utc>,
+}
+
+impl CachedText {
+    /// Whether a later edit is sure to have another `getlastmodified`.
+    ///
+    /// The header counts whole seconds, so a note read in the second it was modified
+    /// in can change again and report the same time.
+    fn outlives(&self, last_modified: Option<&str>, path: &str) -> bool {
+        last_modified
+            .and_then(|modified| parse_dav_date(modified, path).ok())
+            .is_some_and(|modified| self.read_at >= modified + TimeDelta::seconds(2))
+    }
+}
+
 pub struct WebdavVaultSource {
     /// The base URL with no trailing slash, so paths can be appended verbatim.
     base_url: String,
@@ -1360,7 +1387,7 @@ pub struct WebdavVaultSource {
     /// The equivalence suite reads this backend and the filesystem one through the
     /// same calls, so a cache that held raw bytes here and normalised bytes there
     /// would show up as a phantom backend difference.
-    text_cache: RwLock<HashMap<String, String>>,
+    text_cache: RwLock<HashMap<String, CachedText>>,
     hash_cache: RwLock<HashMap<String, String>>,
 }
 
@@ -1563,7 +1590,7 @@ impl WebdavVaultSource {
     /// filesystem backend reading with `"utf8"` does not remove a byte-order
     /// mark, so a note that starts with one has to read the same on both
     /// backends.
-    async fn fetch_text(&self, operation: DavOperation, path: &str) -> Result<String> {
+    async fn fetch_text(&self, operation: DavOperation, path: &str) -> Result<CachedText> {
         let response = self
             .send(
                 operation,
@@ -1572,7 +1599,23 @@ impl WebdavVaultSource {
                 DavRequestOptions::default(),
             )
             .await?;
-        Ok(response.text())
+        let read_at = response
+            .date
+            .as_deref()
+            .and_then(|date| parse_dav_date(date, path).ok())
+            .map_or_else(Utc::now, |date| date.to_utc());
+        Ok(CachedText {
+            text: response.text(),
+            read_at,
+        })
+    }
+
+    async fn read_into_cache(&self, path: String) -> Result<String> {
+        let mut read = self.fetch_text(DavOperation::Read, &path).await?;
+        read.text = normalise_line_endings(&read.text);
+        let text = read.text.clone();
+        self.text_cache.write().unwrap().insert(path, read);
+        Ok(text)
     }
 
     /// Send one request and refuse the statuses this operation refuses.
@@ -1702,7 +1745,7 @@ impl WebdavVaultSource {
             .fetch_text(DavOperation::Write, path)
             .await
             .map_err(PutError::Unverified)?;
-        let stored = content_hash(&read_back);
+        let stored = content_hash(&read_back.text);
         if stored != sent {
             return Err(PutError::Unverified(
                 BasesError::new(format!(
@@ -1717,10 +1760,13 @@ impl WebdavVaultSource {
         // unverified write would report the requested bytes for a resource
         // holding others. Normalised, because that is what the next
         // [`VaultSource::read_note`] of this resource will hand back.
-        self.text_cache
-            .write()
-            .unwrap()
-            .insert(path.to_string(), normalise_line_endings(data));
+        self.text_cache.write().unwrap().insert(
+            path.to_string(),
+            CachedText {
+                text: normalise_line_endings(data),
+                read_at: read_back.read_at,
+            },
+        );
         Ok(())
     }
 }
@@ -1758,14 +1804,18 @@ impl VaultSource for WebdavVaultSource {
                 .get(path)
                 .is_some_and(|old| old.last_modified.is_some() && listed.get(path) == Some(old))
         };
-        self.text_cache
-            .write()
-            .unwrap()
-            .retain(|path, _| unchanged(path));
+        let mut texts = self.text_cache.write().unwrap();
+        texts.retain(|path, cached| {
+            let modified = listed
+                .get(path)
+                .and_then(|file| file.last_modified.as_deref());
+            unchanged(path) && cached.outlives(modified, path)
+        });
         self.hash_cache
             .write()
             .unwrap()
-            .retain(|path, _| unchanged(path));
+            .retain(|path, _| texts.contains_key(path));
+        drop(texts);
         *self.files.write().unwrap() = Some(out.clone());
         Ok(out)
     }
@@ -1777,11 +1827,9 @@ impl VaultSource for WebdavVaultSource {
     async fn read_note(&self, rel: &str) -> Result<String> {
         let path = vault_relative_path(rel)?;
         if let Some(text) = self.text_cache.read().unwrap().get(&path) {
-            return Ok(text.clone());
+            return Ok(text.text.clone());
         }
-        let text = normalise_line_endings(&self.fetch_text(DavOperation::Read, &path).await?);
-        self.text_cache.write().unwrap().insert(path, text.clone());
-        Ok(text)
+        self.read_into_cache(path).await
     }
 
     /// Bypass the cache and go to the server.
@@ -1792,10 +1840,8 @@ impl VaultSource for WebdavVaultSource {
     /// old.
     async fn read_fresh(&self, rel: &str) -> Result<String> {
         let path = vault_relative_path(rel)?;
-        let text = normalise_line_endings(&self.fetch_text(DavOperation::Read, &path).await?);
         self.hash_cache.write().unwrap().remove(&path);
-        self.text_cache.write().unwrap().insert(path, text.clone());
-        Ok(text)
+        self.read_into_cache(path).await
     }
 
     /// Size and mtime as the SERVER reports them.

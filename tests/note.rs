@@ -329,20 +329,18 @@ fn a_fence_that_is_not_at_a_line_start_is_prose() {
 }
 
 #[test]
-fn a_closing_fence_must_repeat_the_opener_exactly() {
+fn a_closing_fence_is_at_least_as_long_as_its_opener() {
     let closing = |text: &str| parse_note("A.md", text).segments[0].end();
-    // A blockquoted line closes the fence: Obsidian allows `> ` before the run.
-    assert_eq!(closing("```ts\n> ```\nafter\n"), "```ts\n> ```".len());
-    // Trailing spacing is part of the closing fence, a different number of
-    // backticks is not a closing fence at all, so that fence runs to the end.
+    // A quoted line does not close a fence that is not in a quote.
+    assert_eq!(
+        closing("```ts\n> ```\nafter\n"),
+        "```ts\n> ```\nafter\n".len()
+    );
     assert_eq!(
         closing("```ts\nx\n```   \nafter\n"),
         "```ts\nx\n```   ".len()
     );
-    assert_eq!(
-        closing("```ts\nx\n````\nafter\n"),
-        "```ts\nx\n````\nafter\n".len()
-    );
+    assert_eq!(closing("```ts\nx\n````\nafter\n"), "```ts\nx\n````".len());
     assert_eq!(
         closing("````ts\nx\n```\nafter\n"),
         "````ts\nx\n```\nafter\n".len()
@@ -695,5 +693,96 @@ fn a_markdown_link_is_a_url_and_an_image_is_an_embed() {
             ("P.png".to_string(), None, true),
         ],
         "`50%.md` is not a URL, and Obsidian makes no link of it"
+    );
+}
+
+#[test]
+fn code_begins_and_ends_where_obsidian_says_it_does() {
+    // Measured: which links `file.links` holds for each note.
+    for (text, links) in [
+        ("```\n[[in]]\n````\n[[out]]\n", "out"),
+        ("````\n[[in]]\n```\n[[still]]\n````\n[[out]]\n", "out"),
+        ("```\n[[in]]\n> ```\n[[q]]\n```\n[[out]]\n", "out"),
+        ("> ```\n> [[in]]\n[[out]]\n", ""),
+        ("> ```\n> [[in]]\n> ```\n[[out]]\n", "out"),
+        ("   ```\n[[in]]\n```\n[[out]]\n", "out"),
+        ("a\n\n    ```\n[[x]]\n\n```\n[[y]]\n", "x"),
+        ("a\n    ```\n[[x]]\n\n```\n[[y]]\n", "x"),
+        ("```\n[[in]]\n    ```\n[[x]]\n```\n[[out]]\n", "out"),
+        ("- ```js\n  [[in]]\n  ```\n[[out]]\n", "out"),
+        ("- ```js\n  [[in]]\n[[out]]\n", ""),
+        ("- a\n  ```js\n  [[in]]\n  ```\n[[out]]\n", "out"),
+        ("- a\n  ```js\n  [[in]]\n[[out]]\n", ""),
+        ("- a\n\n    ```js\n    [[in]]\n    ```\n\n[[out]]\n", "out"),
+        ("- a\n\n    ```js\n    [[in]]\n```\n[[out]]\n", ""),
+        ("- a\n\n```\n[[in]]\n```\n\n    [[code]]\n", ""),
+        ("- a\n```\n[[in]]\n```\n\n    [[code]]\n", ""),
+        ("```\n[[in]]\n```\n    [[x]]\n", ""),
+        ("``` a`b\n[[out]]\n", "out"),
+        ("~~~\n[[in]]\n```\n[[in2]]\n~~~\n[[out]]\n", "out"),
+        ("1. ```\n   [[in]]\n   ```\n[[out]]\n", "out"),
+        ("- a\n\n      [[code]]\n\n[[out]]\n", "out"),
+        ("\t```\n[[x]]\n\n```\n[[y]]\n", "x"),
+        ("```\n[[in]]\n\n[[in2]]\n", ""),
+        ("> ```\n> [[in]]\n```\n[[p]]\n> ```\n[[q]]\n", ""),
+        (
+            "> ```\n> [[in]]\n\n[[p]]\n\n```\n[[q]]\n```\n[[r]]\n",
+            "p r",
+        ),
+        ("> ```\n> [[in]]\n\n[[p]]\n", "p"),
+        ("> ```\n[[p]]\n[[q]]\n> ```\n[[r]]\n", "r"),
+        ("- a\n  ```\n  [[in]]\n```\n[[p]]\n  ```\n[[q]]\n", "q"),
+        ("- ```\n  [[in]]\n```\n[[p]]\n  ```\n[[q]]\n", "q"),
+        (
+            "- a\n\n    ```\n    [[in]]\n```\n[[p]]\n    ```\n[[q]]\n",
+            "",
+        ),
+        ("- a\n\n    ```\n    [[in]]\n  ```\n[[p]]\n", "p"),
+        ("- a\n  ```\n  [[in]]\n\n[[p]]\n\n[[q]]\n", "p q"),
+        ("- a\n  ```\n  [[in]]\n- b [[p]]\n\n[[q]]\n", "p q"),
+        ("- a\n  ```\n  [[in]]\n     ```\n[[p]]\n", "p"),
+        (
+            "- a\n  ```\n  [[in]]\n      ```\n[[p]]\n  ```\n[[q]]\n",
+            "q",
+        ),
+        ("- a\n  - b\n\n  para\n\n      [[code]]\n\n    [[x]]\n", "x"),
+        ("- a\n\n     [[x]]\n", "x"),
+        ("1. a\n\n      [[x]]\n\n       [[code]]\n", "x code"),
+        ("-\n\n    [[x]]\n", "x"),
+        ("- a\n[[lazy]]\n\n    [[x]]\n", "lazy x"),
+        ("- a\n\n[[p]]\n\n    [[code]]\n", "p"),
+        (">     ```\n[[x]]\n\n```\n[[y]]\n", "x"),
+        (">    ```\n> [[in]]\n> ```\n[[out]]\n", "out"),
+        ("- > ```\n  > [[in]]\n  > ```\n[[out]]\n", "out"),
+        ("-\ta\n\n\t```\n\t[[in]]\n\t```\n[[out]]\n", "out"),
+        ("# h\n    [[code]]\n", ""),
+    ] {
+        let found: Vec<String> = extract_links(text)
+            .into_iter()
+            .map(|link| link.target)
+            .collect();
+        assert_eq!(found.join(" "), links, "{text}");
+    }
+}
+
+#[test]
+fn an_embed_inside_code_is_not_a_base_region() {
+    for text in [
+        "```md\n![[T.base]]\n```\n",
+        "````md\n![[T.base]]\n````\n",
+        "~~~\n![[T.base]]\n~~~\n",
+        "- ```\n  ![[T.base]]\n  ```\n",
+        "para\n\n    ![[T.base]]\n",
+        "~~~\n```base\nviews: []\n```\n~~~\n",
+    ] {
+        assert!(
+            base_regions(&parse_note_with_embeds("A.md", text)).is_empty(),
+            "{text}"
+        );
+    }
+    let after_a_fence = "  ```\ncode\n```\n![[T.base]]\n";
+    assert_eq!(
+        base_regions(&parse_note_with_embeds("A.md", after_a_fence)).len(),
+        1
     );
 }

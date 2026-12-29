@@ -32,7 +32,7 @@ use crate::note::{parse_note_with_embeds, serialise};
 use crate::render::markdown::{RenderStyle, render_markdown, render_markdown_in};
 use crate::render::project::{
     BaseRegionRef, FenceProvenance, ReconcileResult, RefusedRegion, RenderedRegion, base_regions,
-    project, reconcile_note, wrap_in_fence,
+    gained_rendered_rows, project, reconcile_note, wrap_in_fence,
 };
 use crate::value::{BasesValue, strip_extension};
 use crate::vault::fs::content_hash;
@@ -224,14 +224,17 @@ impl Resolver {
 
     /// Every base in the vault, with the views each declares.
     ///
-    /// A base that fails to parse is listed with its error. Leaving it out would
+    /// A base that cannot be read or parsed is listed with its error. Leaving it out would
     /// be a silent hole, and failing the listing would let one bad file hide every
     /// good one.
     pub async fn list_bases(&self) -> Result<Vec<BaseSummary>> {
         let mut out = Vec::new();
         for path in self.vault.base_paths() {
-            let text = self.vault.read_note(&path).await?;
-            let (views, error) = match parse_base(&path, &text) {
+            let base = match self.vault.read_note(&path).await {
+                Ok(text) => parse_base(&path, &text),
+                Err(error) => Err(error),
+            };
+            let (views, error) = match base {
                 Ok(base) => {
                     let views = base.views.into_iter().map(|view| ViewSummary {
                         name: view.name,
@@ -508,6 +511,15 @@ impl Resolver {
         // note into a change. See D8.
         let content = normalise_line_endings(content);
         let result = reconcile_note(&resolved, &original, &content);
+        if gained_rendered_rows(&original, &result.text) {
+            return Err(BasesError::new(format!(
+                "The text for {resolved} still holds a `base-rendered` fence that stands for no \
+                 region of the note, so nothing was written: its rows would be a dead copy. Read \
+                 the note with raw=true, edit that, and write it back."
+            ))
+            .with_note(&resolved)
+            .with_construct("base-rendered"));
+        }
 
         // Verify the result still parses, so we never write a broken note. The
         // Rust note parser is total — a malformed frontmatter degrades to "no

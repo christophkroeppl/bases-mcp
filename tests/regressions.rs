@@ -632,3 +632,70 @@ fn unique_resolves_each_link_once() {
         started.elapsed()
     );
 }
+
+#[test]
+fn a_projection_goes_back_unchanged_when_the_note_quotes_an_embed_in_code() {
+    let base = "views:\n  - type: table\n    name: V\n";
+    for text in [
+        "# How to\n\n```md\n![[T.base]]\n```\n\nend\n",
+        "````md\n![[T.base]]\n````\n\n![[T.base]]\n",
+        "  ```\ncode\n```\n\n![[T.base]]\n",
+    ] {
+        let (dir, resolver) = vault(&[("T.base", base), ("N.md", text)]);
+        let read = run(resolver.read_note("N.md", NoteOptions::projection())).expect("reads");
+        let written =
+            run(resolver.write_note("N.md", &read.content, Some(&read.base_hash))).expect("writes");
+        assert!(written.refused.is_empty(), "{text}: {:?}", written.refused);
+        assert_eq!(on_disk(&dir, "N.md"), text);
+    }
+}
+
+#[test]
+fn rendered_rows_that_belong_to_no_region_are_refused_before_the_write() {
+    let (dir, resolver) = vault(&[("N.md", "text\n")]);
+    let text = "text\n\n````md\n```base-rendered path=\"T.base\"\n| a |\n```\n````\n";
+    let refusal = run(resolver.write_note("N.md", text, None)).expect_err("refused");
+    assert_eq!(refusal.construct(), Some("base-rendered"));
+    assert_eq!(on_disk(&dir, "N.md"), "text\n");
+}
+
+#[test]
+fn a_host_note_is_the_one_whose_path_was_given() {
+    let base = "filters: 'file.path == this.file.path'\nviews:\n  - type: table\n    name: V\n";
+    let (_dir, resolver) = vault(&[
+        ("T.base", base),
+        ("P/A／B.md", "![[T.base]]\n"),
+        ("Note.md", ""),
+        ("note.md", ""),
+    ]);
+    for host in ["P/A／B.md", "Note.md", "note.md"] {
+        assert_eq!(
+            names(&query(&resolver, Some(host)).expect("queries")),
+            [host]
+        );
+    }
+    assert_eq!(
+        resolver.resolve_note_path("A／B").expect("a bare name"),
+        "P/A／B.md"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_base_that_cannot_be_read_is_listed_with_its_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = "views:\n  - type: table\n    name: V\n";
+    let (dir, resolver) = vault(&[("Good.base", base), ("Shut.base", base)]);
+    let shut = dir.path().join("Shut.base");
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).expect("a mode");
+    // Root reads through any mode, and then there is nothing to report.
+    if fs::read(&shut).is_ok() {
+        return;
+    }
+    let listed = run(resolver.list_bases()).expect("lists");
+    let failed: Vec<(&str, bool)> = listed
+        .iter()
+        .map(|base| (base.path.as_str(), base.error.is_some()))
+        .collect();
+    assert_eq!(failed, [("Good.base", false), ("Shut.base", true)]);
+}

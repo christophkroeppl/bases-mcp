@@ -363,6 +363,17 @@ async fn write_exclusive(
     written
 }
 
+/// Flush the folder entry of a file just put in place, without which a power cut can
+/// still undo the rename. The note is written either way, so a filesystem that
+/// cannot flush a folder is no failure.
+async fn sync_folder_of(path: &Path) {
+    if let Some(folder) = path.parent()
+        && let Ok(folder) = tokio::fs::File::open(folder).await
+    {
+        let _ = folder.sync_all().await;
+    }
+}
+
 fn escapes_root(rel: &str) -> BasesError {
     BasesError::new(format!("Path escapes the vault root: {rel}"))
 }
@@ -526,6 +537,7 @@ impl VaultSource for FsVaultSource {
             let _ = tokio::fs::remove_file(&temp).await;
             return Err(io("write", &abs, error));
         }
+        sync_folder_of(&abs).await;
         self.wrote(rel, data);
         Ok(())
     }
@@ -546,6 +558,7 @@ impl VaultSource for FsVaultSource {
         }
         match linked {
             Ok(()) => {
+                sync_folder_of(&abs).await;
                 self.wrote(rel, data);
                 Ok(())
             }

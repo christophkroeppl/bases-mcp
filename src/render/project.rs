@@ -319,9 +319,9 @@ pub struct ReconcileResult {
 /// Base regions survive byte for byte.
 pub fn reconcile_note(note_path: &str, original: &str, edited: &str) -> ReconcileResult {
     let before = parse_note_with_embeds(note_path, original);
-    let after = parse_note_with_embeds(note_path, edited);
-
     let original_regions = base_regions(&before);
+    let edited = &restore_rendered(original, &original_regions, edited);
+    let after = parse_note_with_embeds(note_path, edited);
     let edited_regions = base_regions(&after);
 
     let pairs = pair_regions(original, &original_regions, edited, &edited_regions);
@@ -408,6 +408,81 @@ add_note_to_base to be guided through creating a matching note."
         text: out,
         refused,
     }
+}
+
+/// The edited note with every rendered fence back as the region it stands for.
+///
+/// Before anything is parsed, because a fence that replaced one line can change what
+/// the lines after it mean: it ends a list, and a fence left open further up would
+/// close on it. An unedited Projection comes out as the note it was made from.
+///
+/// A note that quotes such a fence itself is left to the parser, which can tell a
+/// quoted one from ours only by where it stands.
+fn restore_rendered(original: &str, originals: &[BaseRegionRef], edited: &str) -> String {
+    if !rendered_fences(original).is_empty() {
+        return edited.to_string();
+    }
+    let fences = rendered_fences(edited);
+    let pairs = pair_regions(original, originals, edited, &fences);
+
+    let mut out = String::with_capacity(edited.len());
+    let mut cursor = 0;
+    for fence in &fences {
+        if let Some(&paired) = pairs.get(&fence.index) {
+            let region = &originals[paired];
+            out.push_str(&edited[cursor..fence.start]);
+            out.push_str(&original[region.start..region.end]);
+            cursor = fence.end;
+        }
+    }
+    out.push_str(&edited[cursor..]);
+    out
+}
+
+/// Every closed rendered fence at a line start, whatever is around it.
+fn rendered_fences(text: &str) -> Vec<BaseRegionRef> {
+    let mut fences = Vec::new();
+    let mut open: Option<(usize, usize, FenceProvenance)> = None;
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let ticks = content.bytes().take_while(|&byte| byte == b'`').count();
+        let rest = &content[ticks..];
+        match open.take() {
+            Some((from, run, provenance)) if ticks >= run && rest.trim().is_empty() => {
+                fences.push(BaseRegionRef {
+                    index: fences.len(),
+                    base_path: provenance.path,
+                    view_name: provenance.view,
+                    yaml: None,
+                    rendered: true,
+                    start: from,
+                    end: start + content.len(),
+                });
+            }
+            None if ticks >= 3 => {
+                open = parse_fence_info(rest).map(|provenance| (start, ticks, provenance));
+            }
+            unchanged => open = unchanged,
+        }
+        start += line.len();
+    }
+    fences
+}
+
+/// Whether `text` has more rendered fences than `original`, indented and quoted ones
+/// included. Those rows would be a dead copy, and must not reach disk.
+pub fn gained_rendered_rows(original: &str, text: &str) -> bool {
+    let openers = |text: &str| {
+        text.lines()
+            .map(|line| line.trim_start_matches([' ', '\t', '>']))
+            .filter(|line| {
+                let rest = line.trim_start_matches('`');
+                line.len() - rest.len() >= 3 && parse_fence_info(rest).is_some()
+            })
+            .count()
+    };
+    openers(text) > openers(original)
 }
 
 /// The report for a Base region the agent deleted outright.
