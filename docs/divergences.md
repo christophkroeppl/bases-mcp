@@ -318,8 +318,8 @@ reverse proxy terminates TLS in front of it — see `docs/reverse-proxy.md`.
 
 ### What is enforced anyway
 
-Three things are not left to the operator, and are pinned by tests in
-`tests/http_transport.rs`:
+Four things are not left to the operator, and are pinned by tests in
+`tests/http_transport.rs`, `tests/stdio_transport.rs` and `src/transport.rs`:
 
 - **A `Host` that names the bound address is served; a neighbour is refused.**
   rmcp validates `Host` against `allowed_hosts` and answers a request it does
@@ -341,6 +341,10 @@ Three things are not left to the operator, and are pinned by tests in
   the real binary and drives `initialize` → `tools/list` → `tools/call` over
   stdin/stdout, so a change that broke the default transport while every HTTP
   test stayed green would fail there rather than ship.
+- **Sessions and request bodies are bounded.** A body is capped at 4 MiB and 60 seconds,
+  open sessions at 256, and a session idle for 5 minutes is closed. That is not rate
+  limiting, and connections are not capped: 256 idle sessions still lock out every new
+  client until they expire.
 
 The remaining gap is the network, not the transport: the endpoints above are
 about *which* client reaches the server, and nothing here decides *whether* the
@@ -1109,6 +1113,7 @@ Before this the index was built once at startup and rebuilt only by our own
 writes, so an edit made in Obsidian was invisible until then. The interval exists
 for WebDAV, where a listing is one request per folder. One query always sees one
 index: a refresh swaps in a new one and never edits the old one under a reader.
+After one of our own writes the next tool call re-lists at once.
 
 ---
 

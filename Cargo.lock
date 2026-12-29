@@ -110,6 +110,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "futures",
+ "futures-util",
  "hex",
  "http",
  "libc",

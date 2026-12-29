@@ -102,8 +102,11 @@ read that is not here, and no variable is here that is not read.
 - **A WebDAV URL carries no credentials.** A URL with userinfo is refused, and
   the credentials are redacted in the message that says so. A query string or a
   fragment is dropped; a missing trailing slash is added.
-- **The audit trail file is created 0600.** The previous generation is kept at
-  `<path>.1`.
+- **The audit trail is a regular file, created 0600.** A symlink or a device is
+  refused. The previous generation is kept at `<path>.1`.
+- **The HTTP transport caps a request body at 4 MiB and open sessions at 256**, and
+  closes a session idle for 5 minutes. It does not limit the request rate; see "Limits of
+  the listener" in `docs/tooling.md`.
 - **`MCP_HTTP_HOST` decides which `Host` headers are served.** A specific
   address is served on that address and on `localhost`; `0.0.0.0` serves
   **every** `Host` header, which makes the listener network-accessible.

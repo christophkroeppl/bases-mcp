@@ -31,7 +31,9 @@ if [[ -z "$COMMON_DIR" || ! -d "$COMMON_DIR" ]]; then
   COMMON_DIR=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
 fi
 [[ -n "$COMMON_DIR" && -d "$COMMON_DIR" ]] || { log "cannot locate git dir — skipping"; exit 0; }
-COMMON_DIR=$(cd "$COMMON_DIR" && pwd) || exit 0
+# Physical, because the worktree paths below are resolved too: a relative target
+# computed between a resolved and an unresolved path leads nowhere.
+COMMON_DIR=$(cd "$COMMON_DIR" && pwd -P) || exit 0
 
 # The git dir MUST be named .git: BARE_ROOT is its parent, and that parent is
 # where the symlinks land. `git clone --bare url repo.git` makes the hook write
@@ -53,7 +55,10 @@ while IFS= read -r meta; do
   [[ "$head_ref" =~ ^ref:[[:space:]]*refs/heads/(.+)$ ]] || continue
   gitdir_path=$(cat "$meta/gitdir" 2>/dev/null) || continue
   [[ -n "$gitdir_path" ]] || continue
-  [[ "$gitdir_path" == /* ]] || gitdir_path="$meta$gitdir_path"
+  # A relative gitdir is relative to the $meta directory itself, so join
+  # with a slash and normalise away any "." or ".." the result contains.
+  [[ "$gitdir_path" == /* ]] || gitdir_path="$meta/$gitdir_path"
+  gitdir_path=$(realpath -m "$gitdir_path" 2>/dev/null) || gitdir_path="$gitdir_path"
   wt_path="${gitdir_path%/.git}"
   [[ -d "$wt_path" ]] || continue
   WORKTREE_OF["${BASH_REMATCH[1]}"]="$wt_path"
@@ -106,8 +111,41 @@ fi
 LINKS_FILE=$(mktemp "${TMPDIR:-/tmp}/wt-symlinks.XXXXXX") || exit 0
 trap 'rm -f "$LINKS_FILE"' EXIT
 
-MANIFEST="$MANIFEST" python3 - >"$LINKS_FILE" 2>/dev/null <<'PY' || true
+MANIFEST="$MANIFEST" python3 - >"$LINKS_FILE" <<'PY' || true
 import json, os, sys
+
+def reject(link, why):
+    print(f"[post-checkout] manifest link {link!r}: {why} — skipping", file=sys.stderr)
+
+def valid_path(path, link, label):
+    if not isinstance(path, str) or not path:
+        reject(link, f"{label} {path!r} is empty or not a string")
+        return False
+    # NUL above all: bash drops it, so ".\0." would pass here and be ".." there.
+    if any(ord(char) < 32 or ord(char) == 127 for char in path):
+        reject(link, f"{label} {path!r} contains a control character")
+        return False
+    try:
+        path.encode()
+    except UnicodeEncodeError:
+        reject(link, f"{label} {path!r} is not valid Unicode")
+        return False
+    if path.startswith("/"):
+        reject(link, f"{label} {path!r} is an absolute path")
+        return False
+    parts = path.split("/")
+    if any(part in ("", ".") for part in parts):
+        reject(link, f"{label} {path!r} is empty or a '.' path")
+        return False
+    if ".." in parts:
+        reject(link, f"{label} {path!r} contains a '..' component")
+        return False
+    # Any case: on a case-insensitive filesystem `.GIT` is the same directory.
+    if any(part.casefold() == ".git" for part in parts):
+        reject(link, f"{label} {path!r} is .git or inside it")
+        return False
+    return True
+
 try:
     data = json.load(open(os.environ["MANIFEST"]))
 except Exception:
@@ -116,13 +154,17 @@ if not isinstance(data, dict):
     sys.exit(0)
 for link in data.get("links") or []:
     if not isinstance(link, dict):
+        reject(link, "entry is not an object")
         continue
-    src, dst = link.get("from"), link.get("to")
-    if not isinstance(src, str) or not src:
+    src = link.get("from")
+    if "to" in link and link.get("to") is not None:
+        dst = link.get("to")
+    else:
+        # The manifest schema promises the basename.
+        dst = src.rsplit("/", 1)[-1] if isinstance(src, str) else src
+    if not valid_path(src, link, "'from'"):
         continue
-    if not isinstance(dst, str) or not dst:
-        dst = src
-    if "\t" in src or "\t" in dst:
+    if not valid_path(dst, link, "'to'"):
         continue
     print(f"{src}\t{dst}")
 PY
@@ -133,27 +175,81 @@ if [[ ! -s "$LINKS_FILE" ]]; then
 fi
 
 # ── Create the symlinks ─────────────────────────────────────────────
-# Relative targets keep the layout portable across machines and mounts.
-REL=$(realpath --relative-to="$BARE_ROOT" "$PRIMARY_WT" 2>/dev/null)
-[[ -n "$REL" && "$REL" != "." ]] || REL=$(basename "$PRIMARY_WT")
+# Relative targets keep the layout portable across machines and mounts, and
+# each target is computed from the directory the link itself lives in, so a
+# nested 'to' does not get a target that resolves to the wrong place.
+PRIMARY_WT_RESOLVED=$(realpath "$PRIMARY_WT" 2>/dev/null) || PRIMARY_WT_RESOLVED="$PRIMARY_WT"
+BARE_ROOT_RESOLVED=$(realpath "$BARE_ROOT" 2>/dev/null) || BARE_ROOT_RESOLVED="$BARE_ROOT"
 
 changed=0
 while IFS=$'\t' read -r src dst; do
   [[ -n "$src" && -n "$dst" ]] || continue
-  if [[ ! -e "$PRIMARY_WT/$src" ]]; then
+  if [[ ! -e "$PRIMARY_WT/$src" && ! -L "$PRIMARY_WT/$src" ]]; then
     log "manifest names '$src' but $PRIMARY_WT has no such file — skipping $dst"
+    continue
+  fi
+  src_resolved=$(realpath "$PRIMARY_WT/$src" 2>/dev/null) || src_resolved=""
+  if [[ -z "$src_resolved" ]]; then
+    log "manifest 'from' '$src' cannot be resolved — skipping $dst"
+    continue
+  fi
+  case "$src_resolved" in
+    "$PRIMARY_WT_RESOLVED"|"$PRIMARY_WT_RESOLVED"/*) ;;
+    *) log "manifest 'from' '$src' resolves outside $PRIMARY_WT — skipping $dst"; continue ;;
+  esac
+  dst_dir_part=$(dirname "$dst")
+  if [[ "$dst_dir_part" == "." ]]; then
+    link_dir="$BARE_ROOT"
+  else
+    link_dir="$BARE_ROOT/$dst_dir_part"
+  fi
+  if [[ ! -d "$link_dir" ]]; then
+    log "parent directory of '$dst' does not exist at the repo root — skipping"
+    continue
+  fi
+  link_dir_resolved=$(realpath "$link_dir" 2>/dev/null) || link_dir_resolved=""
+  case "$link_dir_resolved" in
+    "$COMMON_DIR"|"$COMMON_DIR"/*) log "parent directory of '$dst' is inside .git — skipping"; continue ;;
+    "$BARE_ROOT_RESOLVED"|"$BARE_ROOT_RESOLVED"/*) ;;
+    *) log "parent directory of '$dst' resolves outside $BARE_ROOT — skipping"; continue ;;
+  esac
+  desired_target=$(realpath -s --relative-to="$link_dir_resolved" "$PRIMARY_WT_RESOLVED/$src" 2>/dev/null) || desired_target=""
+  if [[ -z "$desired_target" ]]; then
+    log "cannot compute a link target for '$dst' — skipping"
     continue
   fi
   target="$BARE_ROOT/$dst"
   if [[ -L "$target" ]]; then
-    rm -f "$target"          # re-point our own previous link
+    if [[ "$(readlink "$target")" == "$desired_target" ]]; then
+      log "$dst already links to $desired_target — unchanged"
+      continue
+    fi
   elif [[ -e "$target" ]]; then
     # A real file or directory at the root is not ours to touch.
     log "$dst already exists at the repo root and is not a symlink — skipping"
     continue
   fi
-  ln -s "$REL/$src" "$target" && changed=$((changed + 1))
-  log "$dst -> $REL/$src"
+  tmp_link="$link_dir/.post-checkout.tmp.$$.${RANDOM:-0}"
+  rm -f "$tmp_link"
+  if ! ln -s "$desired_target" "$tmp_link"; then
+    log "cannot create a temporary link for '$dst' — skipping"
+    rm -f "$tmp_link"
+    continue
+  fi
+  # Recheck just before the rename: something else may have put a real file
+  # where the link belongs while the temporary link was being made.
+  if [[ -e "$target" && ! -L "$target" ]]; then
+    log "$dst already exists at the repo root and is not a symlink — skipping"
+    rm -f "$tmp_link"
+    continue
+  fi
+  if ! mv -T "$tmp_link" "$target"; then
+    log "cannot install the link for '$dst' — skipping"
+    rm -f "$tmp_link"
+    continue
+  fi
+  changed=$((changed + 1))
+  log "$dst -> $desired_target"
 done <"$LINKS_FILE"
 
 log "$changed link(s) from $(basename "$PRIMARY_WT")"

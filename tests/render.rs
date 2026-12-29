@@ -75,8 +75,8 @@ fn view(view_type: &str) -> BaseView {
 fn row(path: &str, name: &str, status: &str) -> ResolvedRow {
     ResolvedRow {
         path: path.to_string(),
-        formula: BTreeMap::new(),
-        values: BTreeMap::from([
+        formula: std::sync::Arc::new(BTreeMap::new()),
+        values: std::sync::Arc::new(BTreeMap::from([
             (
                 "file.name".to_string(),
                 BasesValue::String(name.to_string()),
@@ -85,7 +85,7 @@ fn row(path: &str, name: &str, status: &str) -> ResolvedRow {
                 "note.status".to_string(),
                 BasesValue::String(status.to_string()),
             ),
-        ]),
+        ])),
     }
 }
 
@@ -161,11 +161,11 @@ fn with_rows(view_type: &str, order: &[&str], rows: Vec<ResolvedRow>) -> QueryRe
 fn numeric_row(path: &str, value: Option<f64>) -> ResolvedRow {
     ResolvedRow {
         path: path.to_string(),
-        formula: BTreeMap::new(),
-        values: BTreeMap::from([(
+        formula: std::sync::Arc::new(BTreeMap::new()),
+        values: std::sync::Arc::new(BTreeMap::from([(
             "note.n".to_string(),
             value.map_or(BasesValue::Null, BasesValue::Number),
-        )]),
+        )])),
     }
 }
 
@@ -425,7 +425,7 @@ fn a_missing_order_falls_back_to_file_name() {
 #[test]
 fn a_blank_primary_cell_renders_as_untitled() {
     let mut result = result("list");
-    result.rows[0].values.remove("file.name");
+    std::sync::Arc::make_mut(&mut result.rows[0].values).remove("file.name");
     assert!(render(&base(), &result, RenderStyle::Structured).starts_with("- (untitled)"));
 }
 
@@ -508,8 +508,8 @@ fn booleans_and_dates_summarise_on_their_own_terms() {
         values.insert("note.due".to_string(), due.unwrap_or(BasesValue::Null));
         ResolvedRow {
             path: path.to_string(),
-            formula: BTreeMap::new(),
-            values,
+            formula: std::sync::Arc::new(BTreeMap::new()),
+            values: std::sync::Arc::new(values),
         }
     };
     let rows = vec![
@@ -618,8 +618,8 @@ fn rows_of(values: Vec<BasesValue>) -> Vec<ResolvedRow> {
         .enumerate()
         .map(|(index, value)| ResolvedRow {
             path: format!("R{index}.md"),
-            formula: BTreeMap::new(),
-            values: BTreeMap::from([("note.x".to_string(), value)]),
+            formula: BTreeMap::new().into(),
+            values: BTreeMap::from([("note.x".to_string(), value)]).into(),
         })
         .collect()
 }
@@ -971,7 +971,7 @@ fn a_wide_cell_widens_its_column_by_its_rendered_width() {
     // columns, so the whole table has to be six columns wide or it will not line
     // up in a reader's terminal.
     let mut wide = row("W.md", "日本語", "active");
-    wide.values
+    std::sync::Arc::make_mut(&mut wide.values)
         .insert("file.name".into(), BasesValue::String("日本語".into()));
     let result = with_rows("table", &["file.name", "note.status"], vec![wide]);
     let markdown = render(&base(), &result, RenderStyle::Flat);
@@ -1896,7 +1896,7 @@ fn earliest_names_the_day_the_property_holds_in_its_own_zone() {
     // Local midnight east of Greenwich is the day before in UTC.
     let local = chrono::DateTime::parse_from_rfc3339("2024-03-05T00:00:00+02:00").expect("a date");
     let mut only = row("A.md", "A", "x");
-    only.values.insert(
+    std::sync::Arc::make_mut(&mut only.values).insert(
         "note.due".to_string(),
         BasesValue::Date(BasesDate::new(local, true)),
     );

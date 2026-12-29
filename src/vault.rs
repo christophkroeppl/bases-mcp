@@ -48,16 +48,17 @@ pub use webdav::{
     parse_dav_date, parse_multistatus, vault_path_from_href, vault_relative_path,
 };
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::time::Instant;
 
 use chrono::{DateTime, FixedOffset};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use regex::Regex;
 
-use crate::error::Result;
+use crate::error::{BasesError, Result};
 use crate::note::{ParsedNote, TaskItem, WikiLink, parse_note_with_embeds};
 use crate::value::{
     BasesDate, BasesValue, FileAccessors, FileValue, strip_extension, strip_note_extension,
@@ -85,24 +86,28 @@ pub struct NoteRecord {
 struct Index {
     /// `Arc` per record so `note()` can hand one out without holding the map
     /// borrowed. The map is a `BTreeMap` rather than an insertion-ordered one
-    /// because `list()` is sorted on every backend, so key order IS registration
-    /// order -- and registration order is what breaks link ties.
+    /// because key order IS registration order, whatever order a backend lists in
+    /// -- and registration order is what breaks link ties.
     notes: BTreeMap<String, Arc<NoteRecord>>,
     bases: Vec<String>,
-    by_path: PathIndex,
+    by_path: Arc<PathIndex>,
     /// Bases under their full path and their file name. Apart from `by_path`,
     /// so a `[[Tickets]]` link can never resolve to a Base.
-    bases_by_path: PathIndex,
-    /// Resolved target (extension stripped) -> the notes that link to it.
-    backlinks: HashMap<String, Vec<String>>,
+    bases_by_path: Arc<PathIndex>,
+    /// The path a link resolved to -> the notes that link to it.
+    backlinks: HashMap<String, Vec<Arc<str>>>,
+    /// Whether this index was ever built. Distinct from `built_at`, which a
+    /// write clears to mark the vault stale while the index itself stands.
+    loaded: bool,
 }
+
+/// How many notes a (re)load fetches at once. Over WebDAV each is a round trip,
+/// so one at a time is slow; small, because the server is often a home machine.
+const MAX_FETCHES: usize = 8;
 
 /// The vault: a backend, and the index over it.
 pub struct Vault {
-    /// `Arc`, not `Box`, so a caller that needs the backend can keep reading
-    /// through it while an overlay vault is built over the same listing. The
-    /// verify step behind `add_note_to_base` needs exactly that, and moving the
-    /// box out is not an option — the index is still reading from it.
+    /// `Arc` so a snapshot can share the backend with the vault it came from.
     source: Arc<dyn VaultSource>,
     index: RwLock<Arc<Index>>,
     /// When the current index was built; `None` when there is none, or when it is
@@ -166,13 +171,12 @@ impl Vault {
         self.source.as_ref()
     }
 
-    /// The backend, shared.
-    ///
-    /// For an overlay index built over the same listing — see
-    /// [`crate::drafts`], which splices one unsaved note into the real backend
-    /// so verification exercises the real link resolution rather than a stand-in.
-    pub fn shared_source(&self) -> Arc<dyn VaultSource> {
-        Arc::clone(&self.source)
+    pub fn has_note(&self, path: &str) -> bool {
+        self.index().notes.contains_key(path)
+    }
+
+    pub fn has_base(&self, path: &str) -> bool {
+        self.index().bases.iter().any(|base| base == path)
     }
 
     /// Build the index. Safe to call repeatedly; use [`Vault::reload`] to force a
@@ -182,14 +186,16 @@ impl Vault {
             return Ok(());
         }
         let _building = self.rebuilding.lock().await;
+        if self.built_at.read().unwrap().is_some() {
+            return Ok(());
+        }
         self.rebuild().await
     }
 
     /// Re-list the storage and rebuild from what is there now.
     pub async fn reload(&self) -> Result<()> {
         let _building = self.rebuilding.lock().await;
-        self.source.invalidate();
-        self.rebuild().await
+        self.relist().await
     }
 
     /// Reload if the index is older than `max_age` or marked stale.
@@ -213,8 +219,7 @@ impl Vault {
         if is_fresh() {
             return Ok(());
         }
-        self.source.invalidate();
-        self.rebuild().await
+        self.relist().await
     }
 
     /// Record that the storage has moved on, so the next [`Self::freshen`]
@@ -228,83 +233,109 @@ impl Vault {
         // Taken before the listing: a change that lands while this runs is then
         // at most one `max_age` away from being seen.
         let started = Instant::now();
+        let previous = self.index();
         let paths = self.source.list().await?;
 
-        let mut index = Index::default();
+        let mut bases: Vec<String> = Vec::new();
+        let mut note_paths: Vec<String> = Vec::new();
         for path in paths {
             if is_base_path(&path) {
-                index.bases.push(path);
-                continue;
-            }
-            if !is_note_path(&path) {
-                continue;
-            }
-            let text = self.source.read_note(&path).await?;
-            let stat = self.source.stat(&path).await?;
-            let parsed = parse_note_with_embeds(&path, &text);
-            let frontmatter = coerce_frontmatter(&parsed.frontmatter);
-            index.notes.insert(
-                path.clone(),
-                Arc::new(NoteRecord {
-                    path,
-                    parsed,
-                    frontmatter: Arc::new(frontmatter),
-                    size: stat.size,
-                    mtime: stat.mtime,
-                }),
-            );
-        }
-
-        // Index every path under the four keys Obsidian's resolver accepts: full
-        // path, path without extension, and the basename with and without its
-        // extension.
-        for path in index.notes.keys() {
-            register(&mut index.by_path, path, path);
-            register(&mut index.by_path, path, strip_note_extension(path));
-            let base = path.rsplit('/').next().unwrap_or(path);
-            register(&mut index.by_path, path, base);
-            register(&mut index.by_path, path, strip_note_extension(base));
-        }
-        index.bases.sort();
-        for path in &index.bases {
-            register(&mut index.bases_by_path, path, path);
-        }
-        // `![[Tickets.base]]` names a Base by file name wherever it lives, and
-        // the shortest path wins a tie, as it does for a note.
-        let mut by_length: Vec<&String> = index.bases.iter().collect();
-        by_length.sort_by_key(|path| path.chars().count());
-        for path in by_length {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            register(&mut index.bases_by_path, path, name);
-        }
-
-        // Built once, from the same `links_for` the query path reads, so a
-        // backlink and a `file.links` entry are the same fact. It resolves
-        // against `by_path`, which is why this runs after the loop above. Only a
-        // link that reached a note counts, so the key is that note's path.
-        let mut backlinks: HashMap<String, Vec<String>> = HashMap::new();
-        for path in index.notes.keys() {
-            for link in index.links_for(path) {
-                let BasesValue::Link {
-                    resolved: Some(hit),
-                    ..
-                } = link
-                else {
-                    continue;
-                };
-                let entry = backlinks.entry(hit).or_default();
-                // One hit is enough: a note that links here twice is still one
-                // backlink, and the current note's entries are contiguous.
-                if entry.last().map(String::as_str) != Some(path.as_str()) {
-                    entry.push(path.clone());
-                }
+                bases.push(path);
+            } else if is_note_path(&path) {
+                note_paths.push(path);
             }
         }
-        index.backlinks = backlinks;
+        bases.sort();
+        note_paths.sort();
 
+        // `buffered` yields in PATH order, so which error a failing load reports
+        // does not depend on which request finished first, and `try_collect`
+        // starts no further fetch once it has reached that error.
+        let source = &self.source;
+        let fetched: Vec<(String, String, FileStat)> = stream::iter(note_paths)
+            .map(|path| async move {
+                let text = source.read_note(&path).await?;
+                let stat = source.stat(&path).await?;
+                Ok::<_, BasesError>((path, text, stat))
+            })
+            .buffered(MAX_FETCHES)
+            .try_collect()
+            .await?;
+
+        let mut notes: BTreeMap<String, Arc<NoteRecord>> = BTreeMap::new();
+        for (path, text, stat) in fetched {
+            let record = record_for(&path, &text, stat, previous.notes.get(&path));
+            notes.insert(path, record);
+        }
+
+        let index = build_index(&previous, notes, bases);
         *self.index.write().unwrap() = Arc::new(index);
         *self.built_at.write().unwrap() = Some(started);
         Ok(())
+    }
+
+    /// Swap in an index with one note refreshed from the backend, instead of
+    /// re-listing and re-reading the whole vault after a write of our own.
+    ///
+    /// The vault is marked stale, under the lock and whether or not this
+    /// succeeds, so the NEXT `freshen()` re-lists. The full reload a write used to
+    /// do also picked up outside edits, and without that they would now be seen
+    /// later than before.
+    pub async fn refresh_note(&self, path: &str) -> Result<()> {
+        let _building = self.rebuilding.lock().await;
+        self.mark_stale();
+        let previous = self.index();
+        if !previous.loaded || is_base_path(path) || !is_indexable(path) {
+            return self.relist().await;
+        }
+        // A listing already under way when the write landed may have been kept since,
+        // and it would answer `stat` with the size the note had before.
+        self.source.invalidate();
+        let text = self.source.read_note(path).await?;
+        let stat = self.source.stat(path).await?;
+        let record = record_for(path, &text, stat, previous.notes.get(path));
+        let mut notes = previous.notes.clone();
+        notes.insert(path.to_string(), record);
+        let index = build_index(&previous, notes, previous.bases.clone());
+        *self.index.write().unwrap() = Arc::new(index);
+        Ok(())
+    }
+
+    /// Ask the storage again and rebuild. The caller holds `rebuilding`.
+    async fn relist(&self) -> Result<()> {
+        self.source.invalidate();
+        self.rebuild().await
+    }
+
+    /// This vault with one unsaved note overlaid, for draft verification.
+    ///
+    /// No I/O: the index is built from the current one plus the draft, so
+    /// verification exercises the real link resolution without touching the
+    /// backend at all.
+    pub(crate) fn with_unsaved_note(
+        &self,
+        path: &str,
+        text: &str,
+        mtime: DateTime<FixedOffset>,
+    ) -> Arc<Self> {
+        let previous = self.index();
+        // As `create_note` will write it, so the verdict and the size are about the
+        // note that lands and not about the CRLF an agent's editor may have sent.
+        let text = normalise_line_endings(text);
+        let stat = FileStat {
+            size: text.len() as u64,
+            mtime,
+        };
+        let record = record_for(path, &text, stat, None);
+        let mut notes = previous.notes.clone();
+        notes.insert(path.to_string(), record);
+        let index = build_index(&previous, notes, previous.bases.clone());
+        Arc::new(Self {
+            source: Arc::clone(&self.source),
+            index: RwLock::new(Arc::new(index)),
+            built_at: RwLock::new(*self.built_at.read().unwrap()),
+            rebuilding: tokio::sync::Mutex::new(()),
+        })
     }
 
     /// Every indexed note, in registration order.
@@ -347,32 +378,34 @@ impl Vault {
     /// the index, and a closure cannot borrow from a plain `&self` that does not
     /// outlive it. That is why the vault is shared rather than owned.
     pub fn file_value(self: &Arc<Self>, path: &str) -> FileValue {
+        // One allocation for the closures below: this runs once per row.
+        let shared: Arc<str> = Arc::from(path);
         // Every accessor is spelled out rather than built by a helper, because each
         // one has a different return type and a helper would have to be generic over
         // a type it cannot name.
         let tags = {
             let vault = Arc::clone(self);
-            let path = path.to_string();
+            let path = Arc::clone(&shared);
             Arc::new(move || vault.tags_for(&path)) as _
         };
         let links = {
             let vault = Arc::clone(self);
-            let path = path.to_string();
+            let path = Arc::clone(&shared);
             Arc::new(move || vault.links_for(&path)) as _
         };
         let embeds = {
             let vault = Arc::clone(self);
-            let path = path.to_string();
+            let path = Arc::clone(&shared);
             Arc::new(move || vault.embeds_for(&path)) as _
         };
         let backlinks = {
             let vault = Arc::clone(self);
-            let path = path.to_string();
+            let path = Arc::clone(&shared);
             Arc::new(move || vault.backlinks_for(&path)) as _
         };
         let properties = {
             let vault = Arc::clone(self);
-            let path = path.to_string();
+            let path = Arc::clone(&shared);
             Arc::new(move || vault.properties_for(&path)) as _
         };
         // `file.ctime` and `file.mtime` read the SAME value, deliberately: a note's
@@ -381,18 +414,18 @@ impl Vault {
         // here rather than implied by two identical bodies.
         let mtime = {
             let vault = Arc::clone(self);
-            let path = path.to_string();
+            let path = Arc::clone(&shared);
             Arc::new(move || vault.instant_for(&path)) as _
         };
         let ctime = Arc::clone(&mtime);
         let size = {
             let vault = Arc::clone(self);
-            let path = path.to_string();
+            let path = Arc::clone(&shared);
             Arc::new(move || vault.size_for(&path)) as _
         };
         let tasks = {
             let vault = Arc::clone(self);
-            let path = path.to_string();
+            let path = Arc::clone(&shared);
             Arc::new(move || vault.tasks_for(&path)) as _
         };
         let vault = Arc::clone(self);
@@ -481,9 +514,9 @@ impl Vault {
                 sources
                     .iter()
                     .map(|source| BasesValue::Link {
-                        target: source.clone(),
+                        target: source.to_string(),
                         display: Some(strip_extension(source.rsplit('/').next().unwrap_or(source))),
-                        resolved: Some(source.clone()),
+                        resolved: Some(source.to_string()),
                     })
                     .collect()
             })
@@ -638,6 +671,184 @@ fn frontmatter_tags(frontmatter: &BTreeMap<String, BasesValue>) -> Vec<BasesValu
         .filter(|text| !text.is_empty() && !text.contains(' '))
         .map(|text| BasesValue::tag(text.to_string()))
         .collect()
+}
+
+/// Whether a note's segments, end to end, are exactly `text`.
+fn text_matches_segments(text: &str, segments: &[crate::note::Segment]) -> bool {
+    let mut rest = text;
+    for segment in segments {
+        let Some(next) = rest.strip_prefix(segment.raw()) else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.is_empty()
+}
+
+/// A note's record, reusing what `previous` already worked out from equal text.
+///
+/// The text decides and not the stat: a server's clock ticks in whole seconds, so
+/// an equal stat does not prove an equal note.
+fn record_for(
+    path: &str,
+    text: &str,
+    stat: FileStat,
+    previous: Option<&Arc<NoteRecord>>,
+) -> Arc<NoteRecord> {
+    if let Some(previous) = previous
+        && text_matches_segments(text, &previous.parsed.segments)
+    {
+        if previous.size == stat.size && previous.mtime == stat.mtime {
+            return Arc::clone(previous);
+        }
+        return Arc::new(NoteRecord {
+            size: stat.size,
+            mtime: stat.mtime,
+            ..(**previous).clone()
+        });
+    }
+    let parsed = parse_note_with_embeds(path, text);
+    let frontmatter = coerce_frontmatter(&parsed.frontmatter);
+    Arc::new(NoteRecord {
+        path: path.to_string(),
+        parsed,
+        frontmatter: Arc::new(frontmatter),
+        size: stat.size,
+        mtime: stat.mtime,
+    })
+}
+
+/// Every path under the four keys Obsidian's resolver accepts: full path, path
+/// without `.md`, and the basename with and without its `.md`.
+fn build_by_path(notes: &BTreeMap<String, Arc<NoteRecord>>) -> PathIndex {
+    let mut by_path = PathIndex::default();
+    for path in notes.keys() {
+        register(&mut by_path, path, path);
+        register(&mut by_path, path, strip_note_extension(path));
+        let base = path.rsplit('/').next().unwrap_or(path);
+        register(&mut by_path, path, base);
+        register(&mut by_path, path, strip_note_extension(base));
+    }
+    by_path
+}
+
+fn build_bases_by_path(bases: &[String]) -> PathIndex {
+    let mut bases_by_path = PathIndex::default();
+    for path in bases {
+        register(&mut bases_by_path, path, path);
+    }
+    // `![[Tickets.base]]` names a Base by file name wherever it lives, and the
+    // shortest path wins a tie, as it does for a note.
+    let mut by_length: Vec<&String> = bases.iter().collect();
+    by_length.sort_by_key(|path| path.chars().count());
+    for path in by_length {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        register(&mut bases_by_path, path, name);
+    }
+    bases_by_path
+}
+
+/// The notes `path` links to, each once however often it is linked.
+///
+/// By the path the link resolved to. A link that reaches no note is nobody's
+/// backlink, and its text may spell the name of one, as `[[Foo.pdf]]` does.
+///
+/// From the same `links_for` the query path reads, so a backlink and a
+/// `file.links` entry are the same fact. It resolves against `by_path`, which
+/// therefore has to be in place first.
+fn backlink_targets(index: &Index, path: &str) -> BTreeSet<String> {
+    index
+        .links_for(path)
+        .into_iter()
+        .filter_map(|link| match link {
+            BasesValue::Link { resolved, .. } => resolved,
+            _ => None,
+        })
+        .collect()
+}
+
+/// The next index from the previous one, the new notes and the bases list.
+///
+/// An unchanged note path set shares the path index and adjusts backlinks by
+/// the notes whose links changed; a changed set rebuilds both, since any
+/// note's link may now resolve elsewhere. Unchanged bases share their index.
+fn build_index(
+    previous: &Index,
+    notes: BTreeMap<String, Arc<NoteRecord>>,
+    bases: Vec<String>,
+) -> Index {
+    let same_paths = previous.notes.len() == notes.len() && previous.notes.keys().eq(notes.keys());
+    let same_bases = previous.bases == bases;
+    let by_path = if same_paths {
+        Arc::clone(&previous.by_path)
+    } else {
+        Arc::new(build_by_path(&notes))
+    };
+    let bases_by_path = if same_bases {
+        Arc::clone(&previous.bases_by_path)
+    } else {
+        Arc::new(build_bases_by_path(&bases))
+    };
+
+    let mut next = Index {
+        notes,
+        bases,
+        by_path,
+        bases_by_path,
+        backlinks: HashMap::new(),
+        loaded: true,
+    };
+
+    if same_paths {
+        next.backlinks = previous.backlinks.clone();
+        // Both maps hold the same keys in the same order.
+        let pairs = previous.notes.iter().zip(next.notes.values());
+        for ((path, old), new) in pairs {
+            if Arc::ptr_eq(old, new) || old.parsed == new.parsed {
+                continue;
+            }
+            let before = backlink_targets(previous, path);
+            let after = backlink_targets(&next, path);
+            for target in before.difference(&after) {
+                remove_backlink(&mut next.backlinks, target, path);
+            }
+            for target in after.difference(&before) {
+                add_backlink(&mut next.backlinks, target, path);
+            }
+        }
+    } else {
+        for path in next.notes.keys() {
+            for target in backlink_targets(&next, path) {
+                add_backlink(&mut next.backlinks, &target, path);
+            }
+        }
+    }
+    next
+}
+
+/// Each list stays in note path order, which is the order a fresh build gives.
+fn add_backlink(backlinks: &mut HashMap<String, Vec<Arc<str>>>, target: &str, path: &str) {
+    let entry = backlinks.entry(target.to_string()).or_default();
+    match entry.binary_search_by(|source| source.as_ref().cmp(path)) {
+        Ok(_) => {}
+        Err(at) => entry.insert(at, Arc::from(path)),
+    }
+}
+
+fn remove_backlink(backlinks: &mut HashMap<String, Vec<Arc<str>>>, target: &str, path: &str) {
+    let emptied = match backlinks.get_mut(target) {
+        Some(entry) => match entry.binary_search_by(|source| source.as_ref().cmp(path)) {
+            Ok(at) => {
+                entry.remove(at);
+                entry.is_empty()
+            }
+            Err(_) => false,
+        },
+        None => false,
+    };
+    if emptied {
+        backlinks.remove(target);
+    }
 }
 
 /// First registration wins, which is what breaks a tie in link resolution.

@@ -16,6 +16,8 @@ test = "just test-full"
 # Our own artifacts are left out. `env!("CARGO_MANIFEST_DIR")` bakes the
 # worktree's path into every test binary, so a copied one reads the fixtures of
 # the worktree it came from and passes or fails for that tree.
+# The suites in `tests/` are named after their file and are copied, but without
+# their fingerprint (it is under `bases-mcp-*`), so cargo rebuilds them.
 [pre-start]
 deps = "wt step copy-ignored"
 

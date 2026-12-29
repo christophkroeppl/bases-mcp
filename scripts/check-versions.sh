@@ -7,13 +7,21 @@
 # has to be fast and dependency-free.
 set -euo pipefail
 
+repo_root="${1:-}"
+if [[ -z "$repo_root" ]]; then
+	repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fi
+cd "$repo_root"
+
 read_manifest_version() {
 	awk '
         /^\[package\]/ { in_package = 1; next }
         /^\[/          { in_package = 0 }
-        in_package && $1 == "version" {
-            gsub(/"/, "", $3)
-            print $3
+        in_package && match($0, /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]*"/) {
+            line = substr($0, RSTART, RLENGTH)
+            sub(/^[^"]*"/, "", line)
+            sub(/"$/, "", line)
+            print line
             exit
         }
     ' Cargo.toml
@@ -21,10 +29,13 @@ read_manifest_version() {
 
 read_lock_version() {
 	awk '
-        /^name = "bases-mcp"$/ { found = 1; next }
-        found && $1 == "version" {
-            gsub(/"/, "", $3)
-            print $3
+        /^\[\[package\]\]/ { found = 0; next }
+        /^name[[:space:]]*=[[:space:]]*"bases-mcp"/ { found = 1; next }
+        found && match($0, /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]*"/) {
+            line = substr($0, RSTART, RLENGTH)
+            sub(/^[^"]*"/, "", line)
+            sub(/"$/, "", line)
+            print line
             exit
         }
     ' Cargo.lock

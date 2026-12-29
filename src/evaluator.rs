@@ -25,17 +25,17 @@ use crate::value::{BasesDate, BasesValue, Duration, FileValue, compare};
 /// The host note `this` binds to.
 #[derive(Debug, Clone)]
 pub struct ThisContext {
-    pub file: FileValue,
-    pub note: BTreeMap<String, BasesValue>,
+    pub file: Arc<FileValue>,
+    pub note: Arc<BTreeMap<String, BasesValue>>,
 }
 
 /// Everything an expression can see.
 #[derive(Clone)]
 pub struct EvalContext {
-    pub note: BTreeMap<String, BasesValue>,
-    pub file: FileValue,
+    pub note: Arc<BTreeMap<String, BasesValue>>,
+    pub file: Arc<FileValue>,
     /// Computed formula columns.
-    pub formula: BTreeMap<String, BasesValue>,
+    pub formula: Arc<BTreeMap<String, BasesValue>>,
     /// The host note. `None` means no host was supplied, and any reference to
     /// `this` is then a hard error.
     pub this_value: Option<ThisContext>,
@@ -86,11 +86,11 @@ impl EvalContext {
     /// a context without deciding what time it is. A query passes the one
     /// instant it sampled for the whole view; anything else that evaluates an
     /// expression passes [`query_clock`] once at its own entry point.
-    pub fn new(file: FileValue, clock: BasesDate) -> Self {
+    pub fn new(file: impl Into<Arc<FileValue>>, clock: BasesDate) -> Self {
         Self {
-            note: BTreeMap::new(),
-            file,
-            formula: BTreeMap::new(),
+            note: Arc::new(BTreeMap::new()),
+            file: file.into(),
+            formula: Arc::new(BTreeMap::new()),
             this_value: None,
             bindings: None,
             clock,
@@ -209,14 +209,14 @@ fn resolve_identifier(name: &str, ctx: &EvalContext) -> Result<BasesValue> {
             })?;
             BasesValue::File(Arc::new(this_as_file(tc)))
         }
-        "file" => BasesValue::File(Arc::new(ctx.file.clone())),
+        "file" => BasesValue::File(Arc::clone(&ctx.file)),
         "note" => namespace_map(&ctx.note),
         "formula" => namespace_map(&ctx.formula),
         // Bound only inside a lambda. Outside one they are simply absent, which
         // the `isEmpty()` semantics treat as an empty value rather than an error.
         "value" | "index" | "acc" => BasesValue::Null,
         // A bare identifier is a note property (the documented default).
-        _ => lookup_path(&namespace_map(&ctx.note), &[name]),
+        _ => ctx.note.get(name).cloned().unwrap_or(BasesValue::Null),
     })
 }
 
@@ -226,8 +226,8 @@ fn resolve_identifier(name: &str, ctx: &EvalContext) -> Result<BasesValue> {
 /// member access on it goes through `read_member`, which is what `lookup_path`
 /// does. An empty map reads as `Null` so `note.nothing.length` is null rather
 /// than a type error.
-fn namespace_map(map: &BTreeMap<String, BasesValue>) -> BasesValue {
-    BasesValue::Namespace(Arc::new(map.clone()))
+fn namespace_map(map: &Arc<BTreeMap<String, BasesValue>>) -> BasesValue {
+    BasesValue::Namespace(Arc::clone(map))
 }
 
 fn resolve_property_path(path: &str, ctx: &EvalContext) -> Result<BasesValue> {
@@ -266,7 +266,7 @@ fn resolve_property_path(path: &str, ctx: &EvalContext) -> Result<BasesValue> {
                 // The bare file, without the frontmatter overlay: `this.file`
                 // is unambiguous, and a host note with a `name:` key must not
                 // answer for `this.file.name`.
-                lookup_path(&BasesValue::File(Arc::new(tc.file.clone())), &parts[1..])
+                lookup_path(&BasesValue::File(Arc::clone(&tc.file)), &parts[1..])
             } else {
                 // Otherwise the spelling is ambiguous and real vaults use both
                 // senses: `this.path` is a File member while `this.projects` is
@@ -279,7 +279,7 @@ fn resolve_property_path(path: &str, ctx: &EvalContext) -> Result<BasesValue> {
                 }
             }
         }
-        "file" => lookup_path(&BasesValue::File(Arc::new(ctx.file.clone())), &parts),
+        "file" => lookup_path(&BasesValue::File(Arc::clone(&ctx.file)), &parts),
         "note" => lookup_path(&namespace_map(&ctx.note), &parts),
         "formula" => lookup_path(&namespace_map(&ctx.formula), &parts),
         _ => {
@@ -299,8 +299,8 @@ fn resolve_property_path(path: &str, ctx: &EvalContext) -> Result<BasesValue> {
 /// Rust has no equivalent proxy and a wrapper struct would have to be threaded
 /// through every file method.
 fn this_as_file(tc: &ThisContext) -> FileValue {
-    let mut f = tc.file.clone();
-    f.overrides = Some(Arc::new(tc.note.clone()));
+    let mut f = (*tc.file).clone();
+    f.overrides = Some(Arc::clone(&tc.note));
     f
 }
 
@@ -439,7 +439,7 @@ fn read_file_member(file: &FileValue, name: &str) -> BasesValue {
         "links" => BasesValue::List((a.links)()),
         "embeds" => BasesValue::List((a.embeds)()),
         "backlinks" => BasesValue::List((a.backlinks)()),
-        "properties" => namespace_map(&(a.properties)()),
+        "properties" => BasesValue::Namespace(Arc::new((a.properties)())),
         "file" => BasesValue::File(Arc::new(file.clone())),
         // Not in the official `file.*` table; Obsidian returns null. We ship it
         // as a documented extension. See docs/divergences.md D3.
