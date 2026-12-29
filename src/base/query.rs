@@ -429,7 +429,7 @@ pub fn order_formulas(formulas: &BTreeMap<String, String>) -> Result<Vec<String>
 fn compile_formulas(
     formulas: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, std::result::Result<Node, BasesError>)>> {
-    let parsed: BTreeMap<&str, std::result::Result<Node, BasesError>> = formulas
+    let mut parsed: BTreeMap<&str, std::result::Result<Node, BasesError>> = formulas
         .iter()
         .map(|(name, source)| (name.as_str(), parse(source)))
         .collect();
@@ -455,14 +455,10 @@ fn compile_formulas(
         visit(name, &deps, &mut done, &mut out)?;
     }
 
-    let mut parsed: BTreeMap<String, std::result::Result<Node, BasesError>> = parsed
-        .into_iter()
-        .map(|(name, result)| (name.to_string(), result))
-        .collect();
     Ok(out
         .into_iter()
         .map(|name| {
-            let result = parsed.remove(&name).expect("every name was parsed");
+            let result = parsed.remove(name.as_str()).expect("every name was parsed");
             (name, result)
         })
         .collect())

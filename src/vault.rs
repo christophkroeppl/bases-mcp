@@ -84,8 +84,8 @@ pub struct NoteRecord {
 struct Index {
     /// `Arc` per record so `note()` can hand one out without holding the map
     /// borrowed. The map is a `BTreeMap` rather than an insertion-ordered one
-    /// because `list()` is sorted on every backend, so key order IS registration
-    /// order -- and registration order is what breaks link ties.
+    /// because key order IS registration order, whatever order a backend lists in
+    /// -- and registration order is what breaks link ties.
     notes: BTreeMap<String, Arc<NoteRecord>>,
     bases: Vec<String>,
     by_path: Arc<PathIndex>,

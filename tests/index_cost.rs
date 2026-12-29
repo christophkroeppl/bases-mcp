@@ -382,6 +382,23 @@ fn a_reindexed_note_is_measured_afresh_even_when_a_listing_is_in_hand() {
     assert_eq!(record.size, longer.len() as u64);
 }
 
+#[test]
+fn a_note_touched_without_an_edit_reports_its_new_time() {
+    let dir = TempDir::new().expect("a temp dir is writable");
+    let resolver = fs_resolver(dir.path(), &[("A.md", "see [[A]]\n")]);
+    let before = resolver.vault().note("A.md").expect("indexed").mtime;
+    let file = std::fs::File::options()
+        .write(true)
+        .open(dir.path().join("A.md"))
+        .expect("opens");
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(86_400))
+        .expect("touches");
+    futures_block_on(resolver.reload()).expect("reindexes");
+    let after = resolver.vault().note("A.md").expect("indexed").mtime;
+    assert_ne!(before, after);
+    assert_eq!(after.timestamp(), 86_400);
+}
+
 struct XorShift(u64);
 
 impl XorShift {
@@ -481,6 +498,9 @@ fn divergence(live: &Vault, fresh: &Vault, spellings: &[String]) -> Option<Strin
         }
     }
     for spelling in spellings {
+        if live.backlinks_for(spelling) != fresh.backlinks_for(spelling) {
+            return Some(format!("backlinks of {spelling} differ"));
+        }
         if live.resolve(spelling) != fresh.resolve(spelling) {
             return Some(format!(
                 "resolve({spelling}): live {:?} fresh {:?}",
@@ -697,7 +717,8 @@ impl VaultSource for GateSource {
     async fn list(&self) -> Result<Vec<String>, BasesError> {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
         tokio::task::yield_now().await;
-        Ok(self.files.keys().cloned().collect())
+        // Backwards, because the trait promises no order.
+        Ok(self.files.keys().rev().cloned().collect())
     }
 
     async fn read_note(&self, path: &str) -> Result<String, BasesError> {
