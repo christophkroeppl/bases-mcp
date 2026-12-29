@@ -339,9 +339,10 @@ pub fn reconcile_note(note_path: &str, original: &str, edited: &str) -> Reconcil
     let mut out = String::new();
     let mut regions = edited_regions.iter();
     // Missing regions still to emit, ascending by original index.
+    let paired: BTreeSet<usize> = pairs.values().copied().collect();
     let mut pending: VecDeque<&BaseRegionRef> = original_regions
         .iter()
-        .filter(|region| !pairs.values().any(|&paired| paired == region.index))
+        .filter(|region| !paired.contains(&region.index))
         .collect();
 
     // `push_line` is the only place this reconciliation GENERATES bytes rather
@@ -499,11 +500,16 @@ fn pair_regions(
                 if pairs.contains_key(&edit.index) {
                     continue;
                 }
-                let hit = originals.iter().find(|candidate| {
-                    (!in_place || candidate.index == edit.index)
-                        && !claimed.contains(&candidate.index)
-                        && rule(edit, candidate)
-                });
+                // `index` is the position in `originals`, so in place there is
+                // one candidate and nothing to search.
+                let candidates = if in_place {
+                    originals.get(edit.index..=edit.index).unwrap_or_default()
+                } else {
+                    originals
+                };
+                let hit = candidates
+                    .iter()
+                    .find(|candidate| !claimed.contains(&candidate.index) && rule(edit, candidate));
                 if let Some(hit) = hit {
                     pairs.insert(edit.index, hit.index);
                     claimed.insert(hit.index);

@@ -578,6 +578,7 @@ pub fn parse_duration_literal(input: &str) -> Result<Duration> {
     let bytes = text.as_bytes();
     let mut i = 0;
     let mut millis = 0i64;
+    let mut clock_millis = 0i64;
     let mut months = 0i64;
     let mut years = 0i64;
     let mut matched = false;
@@ -629,7 +630,11 @@ pub fn parse_duration_literal(input: &str) -> Result<Duration> {
                 "Unrecognised duration unit \"{unit}\" in \"{input}\""
             )));
         };
-        millis = millis.saturating_add((n * *mult as f64) as i64);
+        let span = (n * *mult as f64) as i64;
+        millis = millis.saturating_add(span);
+        if *mult < 86_400_000 {
+            clock_millis = clock_millis.saturating_add(span);
+        }
         matched = true;
     }
 
@@ -640,6 +645,7 @@ pub fn parse_duration_literal(input: &str) -> Result<Duration> {
     }
     Ok(Duration {
         millis,
+        clock_millis,
         months,
         years,
     })
@@ -1037,23 +1043,57 @@ fn g_number(args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
         BasesValue::Duration(d) => BasesValue::Number(d.millis as f64),
         BasesValue::Bool(b) => BasesValue::Number(if *b { 1.0 } else { 0.0 }),
         BasesValue::Number(n) => BasesValue::Number(*n),
-        BasesValue::String(s) => {
-            let trimmed = s.trim();
-            match trimmed.parse::<f64>() {
-                Ok(n) if !trimmed.is_empty() => BasesValue::Number(n),
-                _ => {
-                    return Err(
-                        BasesError::new(format!("number() could not convert \"{s}\""))
-                            .with_construct("number"),
-                    );
-                }
+        BasesValue::String(s) => match parse_float(s) {
+            Some(n) => BasesValue::Number(n),
+            None => {
+                return Err(
+                    BasesError::new(format!("number() could not convert \"{s}\""))
+                        .with_construct("number"),
+                );
             }
-        }
+        },
         BasesValue::List(_) => {
             return Err(BasesError::new("number() does not accept a List").with_construct("number"));
         }
         _ => BasesValue::Number(0.0),
     })
+}
+
+/// JavaScript's `parseFloat`, which is what `number()` reads a string with.
+///
+/// The longest numeric PREFIX counts, so `"12abc"` is 12 and `"1,000"` is 1.
+/// Rust's own parser is no stand-in: it refuses both, and reads `"nan"` and
+/// `"inf"`, which are not numbers here. Measured on 1.16.2.
+fn parse_float(text: &str) -> Option<f64> {
+    let text = text.trim_start();
+    let bytes = text.as_bytes();
+    let digits = |from: usize| {
+        let run = bytes[from..].iter().take_while(|b| b.is_ascii_digit());
+        from + run.count()
+    };
+    let start = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    if text[start..].starts_with("Infinity") {
+        return text[..start + "Infinity".len()].parse().ok();
+    }
+    let whole = digits(start);
+    let mut end = whole;
+    let mut any = whole > start;
+    if bytes.get(end) == Some(&b'.') {
+        let fraction = digits(end + 1);
+        any |= fraction > end + 1;
+        end = fraction;
+    }
+    if !any {
+        return None;
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(end + 1 + sign);
+        if exponent > end + 1 + sign {
+            end = exponent;
+        }
+    }
+    text[..end].parse().ok()
 }
 
 fn g_string(args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {

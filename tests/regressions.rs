@@ -71,6 +71,29 @@ fn expressions_answer_what_obsidian_answers() {
     // Every row measured.
     for (expression, expected) in [
         ("10 - 3 - 2", Some("5")),
+        (r#"date("2026-01-05") + "1d""#, Some("2026-01-06")),
+        (r#"date("2026-01-05") + "0h""#, Some("2026-01-05")),
+        (r#"date("2026-01-05") + "12h""#, Some("2026-01-05T12:00:00")),
+        (r#"date("2026-01-05") + "24h""#, Some("2026-01-06T00:00:00")),
+        (r#"date("2026-01-05") - "12h""#, Some("2026-01-04T12:00:00")),
+        (
+            r#"date("2026-01-05") + (date("2026-01-07") - date("2026-01-05"))"#,
+            Some("2026-01-07T00:00:00"),
+        ),
+        (
+            r#"date("2026-03-29 01:30") + "2h""#,
+            Some("2026-03-29T03:30:00"),
+        ),
+        (
+            r#"date("2026-10-25 01:30") + "2h""#,
+            Some("2026-10-25T03:30:00"),
+        ),
+        (r#"duration("24h") == duration("1d")"#, Some("true")),
+        (r#"number(" 12abc")"#, Some("12")),
+        (r#"number("1,000")"#, Some("1")),
+        (r#"number("-.5e1x")"#, Some("-5")),
+        (r#"number("1e")"#, Some("1")),
+        (r#"number("0x10")"#, Some("0")),
         ("100 / 10 / 5", Some("2")),
         ("!null", None),
         ("-null", None),
@@ -497,4 +520,12 @@ fn a_draft_does_not_seed_a_column_that_reaches_into_a_value() {
     );
     assert!(proposed.contains("status:"), "{proposed}");
     assert!(!proposed.contains("tags.length"), "{proposed}");
+}
+
+#[test]
+fn text_with_no_leading_number_is_refused_rather_than_read_as_one() {
+    // Rust's own parser reads the first three as numbers.
+    for text in ["NaN", "inf", "infinity", "", "--1", ".", "x1"] {
+        assert!(value(&format!("number(\"{text}\")")).is_err(), "{text}");
+    }
 }

@@ -625,6 +625,7 @@ fn divide(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
     if let BasesValue::Duration(d) = a {
         return Ok(BasesValue::Duration(Duration {
             millis: (d.millis as f64 / divisor) as i64,
+            clock_millis: (d.clock_millis as f64 / divisor) as i64,
             months: (d.months as f64 / divisor) as i64,
             years: (d.years as f64 / divisor) as i64,
         }));
@@ -643,6 +644,7 @@ fn modulo(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
 fn scale_duration(d: Duration, n: f64) -> Duration {
     Duration {
         millis: (d.millis as f64 * n) as i64,
+        clock_millis: (d.clock_millis as f64 * n) as i64,
         months: (d.months as f64 * n) as i64,
         years: (d.years as f64 * n) as i64,
     }
@@ -670,6 +672,7 @@ fn combine_durations(
     let combined = (|| {
         Some(Duration {
             millis: f(da.millis, db.millis)?,
+            clock_millis: f(da.clock_millis, db.clock_millis)?,
             months: f(da.months, db.months)?,
             years: f(da.years, db.years)?,
         })
@@ -720,10 +723,13 @@ fn shift_date(date: &BasesValue, span: &BasesValue, sign: Sign) -> Result<BasesV
     } else {
         crate::stdlib::add_months(&d, months)?
     };
-    shifted
-        .shifted_by_millis(millis)
-        .map(BasesValue::Date)
-        .ok_or_else(out_of_range)
+    let moved = shifted.shifted_by_millis(millis).ok_or_else(out_of_range)?;
+    // A day moved by hours is a time on a day, even when they add up to midnight.
+    Ok(BasesValue::Date(if span.clock_millis == 0 {
+        moved
+    } else {
+        moved.with_time_of_day()
+    }))
 }
 
 /// The lambda body and the context it runs in, passed together.
