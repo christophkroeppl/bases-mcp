@@ -357,6 +357,19 @@ fn the_next_freshen_after_a_write_lists_but_gets_only_what_changed() {
     );
 }
 
+#[test]
+fn a_note_that_could_not_be_reindexed_still_forces_the_next_listing() {
+    let dir = TempDir::new().expect("a temp dir is writable");
+    let resolver = fs_resolver(dir.path(), &[("A.md", "# A\n")]);
+    std::fs::write(dir.path().join("B.md"), "# B\n").expect("an outside edit");
+    futures_block_on(resolver.vault().refresh_note("Gone.md")).expect_err("nothing to read");
+    assert!(!resolver.vault().has_note("B.md"));
+
+    // An index this young would otherwise answer for another hour.
+    futures_block_on(resolver.vault().freshen(Duration::from_secs(3600))).expect("lists again");
+    assert!(resolver.vault().has_note("B.md"));
+}
+
 struct XorShift(u64);
 
 impl XorShift {
@@ -403,6 +416,11 @@ fn divergence(live: &Vault, fresh: &Vault, spellings: &[String]) -> Option<Strin
             fresh.note_paths()
         ));
     }
+    if live.base_paths() != fresh.base_paths()
+        || live.resolve_base("T.base") != fresh.resolve_base("T.base")
+    {
+        return Some("bases differ".to_string());
+    }
     for path in live.note_paths() {
         let (a, b) = (
             live.note(&path).expect("live note"),
@@ -415,6 +433,7 @@ fn divergence(live: &Vault, fresh: &Vault, spellings: &[String]) -> Option<Strin
                 format!("{:?}", b.frontmatter),
             ),
             ("size", a.size.to_string(), b.size.to_string()),
+            ("mtime", a.mtime.to_string(), b.mtime.to_string()),
             (
                 "links",
                 format!("{:?}", live.links_for(&path)),
@@ -524,6 +543,12 @@ fn the_index_after_many_writes_answers_like_a_fresh_one() {
                 }
             }
             2 => {
+                let bases = ["a/T.base", "B/T.base"];
+                let path = if rng.below(4) == 0 {
+                    bases[rng.below(2)].to_string()
+                } else {
+                    path
+                };
                 let abs = dir.path().join(&path);
                 if let Some(parent) = abs.parent() {
                     std::fs::create_dir_all(parent).unwrap();
@@ -534,6 +559,11 @@ fn the_index_after_many_writes_answers_like_a_fresh_one() {
                     .unwrap_or_else(|e| panic!("seed {SEED} op {op}: freshen: {e}"));
             }
             _ => {
+                let path = if rng.below(4) == 0 {
+                    "a/T.base".to_string()
+                } else {
+                    path
+                };
                 let abs = dir.path().join(&path);
                 let _ = std::fs::remove_file(&abs);
                 resolver.vault().mark_stale();

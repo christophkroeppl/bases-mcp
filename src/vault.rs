@@ -244,10 +244,11 @@ impl Vault {
             }
         }
         bases.sort();
+        note_paths.sort();
 
         // `buffered` yields in PATH order, so which error a failing load reports
         // does not depend on which request finished first, and `try_collect`
-        // stops asking at that error.
+        // starts no further fetch once it has reached that error.
         let source = &self.source;
         let fetched: Vec<(String, String, FileStat)> = stream::iter(note_paths)
             .map(|path| async move {
@@ -274,12 +275,13 @@ impl Vault {
     /// Swap in an index with one note refreshed from the backend, instead of
     /// re-listing and re-reading the whole vault after a write of our own.
     ///
-    /// The vault is then marked stale, still under the lock, so the NEXT
-    /// `freshen()` re-lists: the full reload a write used to do also picked up
-    /// outside edits, and the write no longer lists, so the next call has to,
-    /// or an outside edit would be seen later than before.
+    /// The vault is marked stale, under the lock and whether or not this
+    /// succeeds, so the NEXT `freshen()` re-lists. The full reload a write used to
+    /// do also picked up outside edits, and without that they would now be seen
+    /// later than before.
     pub async fn refresh_note(&self, path: &str) -> Result<()> {
         let _building = self.rebuilding.lock().await;
+        self.mark_stale();
         let previous = self.index();
         if !previous.loaded || is_base_path(path) || !is_indexable(path) {
             return self.relist().await;
@@ -291,7 +293,6 @@ impl Vault {
         notes.insert(path.to_string(), record);
         let index = build_index(&previous, notes, previous.bases.clone());
         *self.index.write().unwrap() = Arc::new(index);
-        self.mark_stale();
         Ok(())
     }
 
@@ -306,7 +307,7 @@ impl Vault {
     /// No I/O: the index is built from the current one plus the draft, so
     /// verification exercises the real link resolution without touching the
     /// backend at all.
-    pub fn with_unsaved_note(
+    pub(crate) fn with_unsaved_note(
         &self,
         path: &str,
         text: &str,

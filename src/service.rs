@@ -207,11 +207,10 @@ impl Resolver {
     /// Reindex after a write that has ALREADY LANDED.
     ///
     /// A failure here is not the write's: reporting one would tell the agent to
-    /// repeat an edit that is on disk. The index is marked stale instead, so the
+    /// repeat an edit that is on disk. The index is left stale instead, so the
     /// next call reloads or reports the problem as its own.
     async fn reindex_after_write(&self, path: &str) {
         if let Err(error) = self.vault.refresh_note(path).await {
-            self.vault.mark_stale();
             eprintln!(
                 "bases-mcp: the write landed but reindexing failed: {}",
                 error.display_message()
