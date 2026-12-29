@@ -34,31 +34,15 @@
 //! off disk, and the WebDAV cell reads it back from the server's own store. A
 //! write that "succeeds" without landing anywhere fails here.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
+use common::http_server::HttpServerProcess;
 use serde_json::{Value as Json, json};
-
-/// How long to wait for a listener to come up before giving up.
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// A port that is free right now.
-///
-/// Bound and released: the server binds it moments later, and the window is
-/// small enough that a collision is not worth a retry loop.
-fn ephemeral_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port is bindable");
-    let port = listener
-        .local_addr()
-        .expect("the socket has an address")
-        .port();
-    drop(listener);
-    port
-}
 
 // ---------------------------------------------------------------------------
 // The WebDAV server the WebDAV cells talk to
@@ -604,51 +588,23 @@ impl Drop for StdioClient {
 
 /// A spawned server driven over Streamable HTTP.
 struct HttpClient {
-    child: Child,
+    _process: HttpServerProcess,
     base_url: String,
     session: Option<String>,
     client: reqwest::Client,
 }
 
 impl HttpClient {
-    /// Spawn the binary in HTTP mode and wait until it answers.
+    /// Spawn the binary in HTTP mode and wait until it listens.
     fn start(env: &[(&str, &str)]) -> Self {
-        let port = ephemeral_port();
         let mut command = Command::new(env!("CARGO_BIN_EXE_bases-mcp"));
         command
-            .arg("--transport")
-            .arg("http")
             .env("MCP_HTTP_HOST", "127.0.0.1")
-            .env("MCP_HTTP_PORT", port.to_string());
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        let mut child = command
-            .stderr(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("the binary spawns");
-
-        let bound = SocketAddr::from(([127, 0, 0, 1], port));
-        let deadline = Instant::now() + STARTUP_TIMEOUT;
-        loop {
-            assert!(
-                Instant::now() <= deadline,
-                "the HTTP server did not start listening within {STARTUP_TIMEOUT:?}"
-            );
-            if std::net::TcpStream::connect_timeout(&bound, Duration::from_millis(100)).is_ok() {
-                break;
-            }
-            assert!(
-                child.try_wait().expect("the child is pollable").is_none(),
-                "the HTTP server exited before it started listening"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
+            .envs(env.iter().copied());
+        let process = HttpServerProcess::start(&mut command);
         Self {
-            child,
-            base_url: format!("http://127.0.0.1:{port}/mcp"),
+            base_url: format!("http://{}/mcp", process.address),
+            _process: process,
             session: None,
             client: reqwest::Client::new(),
         }
@@ -746,13 +702,6 @@ impl HttpClient {
             "params": {"name": name, "arguments": arguments},
         }))
         .await
-    }
-}
-
-impl Drop for HttpClient {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
