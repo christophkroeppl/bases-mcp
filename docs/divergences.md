@@ -138,7 +138,9 @@ text, so one the note quotes in its own code is told apart and left alone.
 Text of the note that an edit moves in between the rows cannot be told from an edited
 row and goes with them. The lines are listed in the response. An inline `base` fence
 that was changed or added refuses the whole write, because its end says what is prose:
-without its closing line it takes in the rest of the note.
+without its closing line it takes in the rest of the note. So does an edit after which
+a region would be inside a code block, where neither Obsidian nor this server would
+find it again.
 
 The fence is replaced silently rather than refused, because round-tripping is
 the DESIGNED flow: read the note, edit the prose, write it back. Reporting a

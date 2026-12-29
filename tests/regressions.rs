@@ -916,6 +916,29 @@ fn a_changed_line_that_equals_a_row_is_not_reported_as_lost() {
 }
 
 #[test]
+fn an_edit_that_would_turn_a_region_into_code_is_refused() {
+    let block = "Intro\n\n```sh\nls\n```\n\n![[T.base]]\n\nend\n";
+    let plain = "Intro\n\n![[T.base]]\n\nend\n";
+    let inline = "Intro\n\n```base\nviews: []\n```\n\nend\n";
+    for text in [block, plain, inline] {
+        for options in [NoteOptions::projection(), NoteOptions::raw()] {
+            let (dir, resolver) = vault(&[("T.base", TABLE), ("N.md", text)]);
+            let read = run(resolver.read_note("N.md", options))
+                .expect("reads")
+                .content;
+            let edited = match text.contains("ls") {
+                true => read.replacen("ls\n```\n", "ls\n", 1),
+                false => read.replacen("Intro\n", "Intro\n\n~~~\nopen\n", 1),
+            };
+            assert_ne!(edited, read);
+            let error = run(resolver.write_note("N.md", &edited, None)).expect_err("refuses");
+            assert_eq!(error.construct(), Some("base-rendered"));
+            assert_eq!(on_disk(&dir, "N.md"), text);
+        }
+    }
+}
+
+#[test]
 fn text_moved_in_between_rendered_rows_is_reported() {
     let text = "Important\n\n![[T.base]]\n\nend\n";
     let (dir, resolver) = vault(&[("T.base", TABLE), ("N.md", text)]);

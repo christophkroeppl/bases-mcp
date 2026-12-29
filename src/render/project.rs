@@ -655,10 +655,26 @@ pub fn refuse_reconciled(
              note with raw=true and leave those fences as they are."
         });
     }
-    keeps_rendered_rows(original, &result.text).then_some(
-        "It still holds a `base-rendered` fence that stands for no region of the note, and its \
+    if keeps_rendered_rows(original, &result.text) {
+        return Some(
+            "It still holds a `base-rendered` fence that stands for no region of the note, and its \
          rows would be a dead copy. Read the note with raw=true, edit that, and write it back.",
+        );
+    }
+    (region_texts(&result.text) != region_texts(original)).then_some(
+        "A base region of the note would end up inside a code block and stop working. Close the \
+         code fence above it, or leave the region out of the block.",
     )
+}
+
+/// The text of every Base region, in any order: an edit may move one.
+fn region_texts(note: &str) -> Vec<String> {
+    let mut texts: Vec<String> = base_regions(&parse_note_with_embeds("", note))
+        .iter()
+        .map(|region| note[region.start..region.end].to_string())
+        .collect();
+    texts.sort();
+    texts
 }
 
 /// Whether the note ends in an inline Base that nothing closes, as Obsidian accepts.

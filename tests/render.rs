@@ -1966,6 +1966,15 @@ fn numbers() -> impl FnMut(usize) -> usize {
     }
 }
 
+fn region_texts(note: &str) -> Vec<String> {
+    let mut texts: Vec<String> = base_regions(&parse_note_with_embeds("N.md", note))
+        .iter()
+        .map(|region| note[region.start..region.end].to_string())
+        .collect();
+    texts.sort();
+    texts
+}
+
 fn random_note(below: &mut impl FnMut(usize) -> usize) -> String {
     let count = 1 + below(12);
     let mut note: String = (0..count)
@@ -2034,7 +2043,15 @@ fn a_line_lost_from_an_edited_projection_takes_no_other_line_with_it_unreported(
         }
         let edited: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let result = reconcile_note("N.md", &note, &edited);
-        if !result.refused.is_empty() || refuse_reconciled(&note, &edited, &result).is_some() {
+        if refuse_reconciled(&note, &edited, &result).is_some() {
+            continue;
+        }
+        assert_eq!(
+            region_texts(&result.text),
+            region_texts(&note),
+            "note:\n{note}\nedited:\n{edited}"
+        );
+        if !result.refused.is_empty() {
             continue;
         }
         written += 1;
