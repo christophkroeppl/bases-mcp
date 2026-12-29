@@ -29,6 +29,37 @@ die() {
 
 command -v podman >/dev/null || die "podman is not on PATH"
 
+# Rootless podman cannot map more than one uid without the setuid helpers, and
+# the image needs that mapping: it creates uid 1000 and apt drops privileges
+# to it during the build. Fail here, where the remedy is one package, rather
+# than with a build error that names neither. Linux only: elsewhere podman talks
+# to a virtual machine that maps its own ids.
+if [[ "$(uname -s)" == "Linux" && "$(id -u)" != "0" ]]; then
+	missing_helpers=()
+	command -v newuidmap >/dev/null 2>&1 || missing_helpers+=(newuidmap)
+	command -v newgidmap >/dev/null 2>&1 || missing_helpers+=(newgidmap)
+	current_user="$(id -un 2>/dev/null || echo "${USER:-unknown}")"
+	current_uid="$(id -u)"
+	if [[ "${#missing_helpers[@]}" -ne 0 ]]; then
+		die "rootless podman needs newuidmap and newgidmap to map more than one uid. Not on PATH: ${missing_helpers[*]}. The image creates uid 1000 and apt drops privileges, so neither the build nor --userns=keep-id can work without them. Install the distribution's uidmap (Debian/Ubuntu) or shadow-utils (Fedora) package and make sure /etc/subuid and /etc/subgid have an entry for $current_user."
+	fi
+	# Entries may also come from NSS, which only getsubids can see.
+	has_subids() {
+		local file="$1" flag="${2:-}"
+		awk -F: -v user="$current_user" -v uid="$current_uid" \
+			'$1 == user || $1 == uid { found = 1 } END { exit !found }' "$file" 2>/dev/null && return
+		command -v getsubids >/dev/null 2>&1 || return
+		[[ -n "$(getsubids $flag "$current_user" 2>/dev/null)" ]]
+	}
+	for kind in subuid subgid; do
+		file="${BASES_MCP_SUBID_DIR:-/etc}/$kind"
+		flag=""
+		[[ "$kind" == subgid ]] && flag=-g
+		has_subids "$file" "$flag" ||
+			die "rootless podman needs a $kind entry for $current_user (uid $current_uid): there is none in $file, and getsubids knows none either. Add one, e.g. sudo usermod --add-${kind}s 100000-165535 $current_user"
+	done
+fi
+
 podman_cmd=(podman)
 runtime="${BASES_MCP_CONTAINER_RUNTIME:-}"
 [[ -n "$runtime" ]] && podman_cmd+=(--runtime "$runtime")
@@ -53,8 +84,8 @@ fi
 if ! starts "${podman_cmd[@]}"; then
 	[[ -n "$runtime" ]] && die "no container starts from $image with $runtime"
 	[[ -x "$runc" ]] || die "the image is built, but no container starts from it and $runc is absent"
-	starts podman --runtime "$runc" \
-		|| die "the image is built, but no container starts from it with the default runtime or $runc"
+	starts podman --runtime "$runc" ||
+		die "the image is built, but no container starts from it with the default runtime or $runc"
 	podman_cmd=(podman --runtime "$runc")
 	runtime="$runc"
 fi
