@@ -130,7 +130,10 @@ do not notice a formula quietly returning `null` on every row.
 The regions go back before the text is parsed, so what a fence would do to the
 lines around it does not matter. A write is refused, and nothing is written, when
 a `base-rendered` fence is left that stands for no region of the note, or when one
-has lost its closing line and would take the text after it along.
+has lost its closing line and would take the text after it along. Rendered fences
+are longer than any run of backticks in the note's own text. That is how one without
+its closing line is noticed, and how one the note quotes in its own code is told
+apart and left alone.
 
 The fence is replaced silently rather than refused, because round-tripping is
 the DESIGNED flow: read the note, edit the prose, write it back. Reporting a

@@ -1918,7 +1918,11 @@ fn stand_in(region: &bases_mcp::render::project::BaseRegionRef) -> String {
     if let Some(view) = &region.view_name {
         provenance = provenance.with_view(view);
     }
-    wrap_in_fence("| a |\n| - |\n| ```\n    b |\n- c\n", &provenance).text
+    let body = match region.base_path.as_deref() {
+        Some("T.base") => "| a |\n| - |\n| 1 |\n",
+        _ => "| a |\n| - |\n| ```\n    b |\n- c\n",
+    };
+    wrap_in_fence(body, &provenance).text
 }
 
 const NOTE_LINES: [&str; 25] = [
@@ -1983,13 +1987,13 @@ fn an_unedited_projection_of_any_note_reconciles_to_the_note() {
         let result = reconcile_note("N.md", &note, &projection);
         assert_eq!(result.text, note, "projection:\n{projection}");
         assert!(result.refused.is_empty(), "{note}\n{:?}", result.refused);
-        assert_eq!(refuse_reconciled(&note, &projection, &result.text), None);
+        assert_eq!(refuse_reconciled(&note, &projection, &result), None);
     }
     assert!(with_regions > 1_000, "{with_regions}");
 }
 
 #[test]
-fn a_line_deleted_from_a_projection_takes_no_other_line_with_it_unreported() {
+fn a_line_lost_from_an_edited_projection_takes_no_other_line_with_it_unreported() {
     let mut below = numbers();
     let mut written = 0;
     for _ in 0..4_000 {
@@ -2011,19 +2015,37 @@ fn a_line_deleted_from_a_projection_takes_no_other_line_with_it_unreported() {
         if deleted.contains("base-rendered") {
             continue;
         }
+        let prose: Vec<usize> = (0..lines.len())
+            .filter(|&at| lines[at].starts_with("text "))
+            .collect();
+        let mut changed = "";
+        if !prose.is_empty() {
+            let at = prose[below(prose.len())];
+            changed = std::mem::replace(&mut lines[at], "| revised");
+        }
+        if below(2) == 0 {
+            lines.insert(below(lines.len() + 1), "| added");
+        }
         let edited: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let result = reconcile_note("N.md", &note, &edited);
-        if !result.refused.is_empty() || refuse_reconciled(&note, &edited, &result.text).is_some() {
+        if !result.refused.is_empty() || refuse_reconciled(&note, &edited, &result).is_some() {
             continue;
         }
         written += 1;
+        assert!(
+            !result.text.contains("| a |"),
+            "note:\n{note}\nedited:\n{edited}"
+        );
         let mut left: Vec<&str> = result.text.lines().collect();
         for line in note.lines().filter(|line| !line.is_empty()) {
             match left.iter().position(|other| *other == line) {
                 Some(at) => {
                     left.remove(at);
                 }
-                None => assert_eq!(line, deleted, "note:\n{note}\nedited:\n{edited}"),
+                None => assert!(
+                    line == deleted || line == changed,
+                    "{line}\nnote:\n{note}\nedited:\n{edited}"
+                ),
             }
         }
     }

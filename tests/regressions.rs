@@ -714,7 +714,11 @@ fn write_edited(text: &str, edit: impl Fn(&str) -> String) -> (Option<String>, S
 
 #[test]
 fn a_rendered_fence_that_lost_its_closing_line_takes_no_text_with_it() {
-    let lose_first_closer = |content: &str| content.replacen("\n```\n", "\n", 1);
+    let lose_first_closer = |content: &str| {
+        let run = content.bytes().take_while(|&byte| byte == b'`').count();
+        let run = if run == 0 { 3 } else { run };
+        content.replacen(&format!("\n{}\n", "`".repeat(run)), "\n", 1)
+    };
     for text in [
         "Intro\n\n![[T.base]]\n\nImportant\n\n## More\nlast\n",
         "![[T.base]]\n\nmiddle\n\n![[T.base]]\n\nend\n",
@@ -741,4 +745,58 @@ fn a_note_that_quotes_a_rendered_fence_keeps_it_and_gains_no_rows() {
     });
     assert_eq!(refused.as_deref(), Some("base-rendered"));
     assert_eq!(disk, text);
+}
+
+#[test]
+fn a_lost_closing_line_is_refused_whatever_else_was_edited() {
+    let table = "| my | data |\n| - | - |\n| 1 | 2 |\n";
+    let block = format!("![[T.base]]\n\n{table}\nmiddle\n\n```\ncode\n```\n\nend\n");
+    let quote = "````md\n```base-rendered path=\"T.base\" view=\"V\"\nold\n```\n````\n";
+    let quoting = format!("{quote}\n![[T.base#V]]\n\n{table}\nend\n");
+    for (text, from, to) in [
+        (&block, "middle", "middle, revised"),
+        (&block, "| 1 | 2 |\n", "| 1 | 2 |\n| 3 | 4 |\n"),
+        (&quoting, "\nend", "\nthe end"),
+    ] {
+        let (refused, disk) = write_edited(text, |content| {
+            let start = content.rfind("base-rendered").expect("a rendered fence");
+            let fence = content[..start].len() - content[..start].trim_end_matches('`').len();
+            let closer = format!("\n{}\n", "`".repeat(fence));
+            let (before, after) = content.split_at(start);
+            let after = after.replacen(&closer, "\n", 1);
+            format!("{before}{}", after.replacen(from, to, 1))
+        });
+        assert_eq!(refused.as_deref(), Some("base-rendered"), "{text}");
+        assert_eq!(&disk, text);
+    }
+}
+
+#[test]
+fn a_line_like_a_rendered_row_can_be_edited() {
+    let text = "![[T.base]]\n\n| file name |\n| --------- |\n| N         |\n\nend\n";
+    let own = "\n\n| file name |\n| --------- |\n| N         |\n\nend";
+    let (refused, disk) = write_edited(text, |content| {
+        assert_eq!(content.matches("| N         |").count(), 2, "{content}");
+        content.replacen(own, "\n\nend", 1)
+    });
+    assert_eq!((refused, disk.as_str()), (None, "![[T.base]]\n\nend\n"));
+}
+
+#[test]
+fn a_quoted_rendered_fence_of_the_notes_own_can_be_edited() {
+    for (text, from, to) in [
+        (
+            "````md\n```base-rendered path=\"T.base\"\nold\n```\n````\n",
+            "old",
+            "new",
+        ),
+        (
+            "> ```base-rendered path=\"T.base\"\n> old\n\nprose\n",
+            "prose",
+            "revised",
+        ),
+    ] {
+        let (refused, disk) = write_edited(text, |content| content.replacen(from, to, 1));
+        assert_eq!((refused, disk), (None, text.replacen(from, to, 1)));
+    }
 }

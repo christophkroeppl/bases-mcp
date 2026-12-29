@@ -511,7 +511,7 @@ impl Resolver {
         // note into a change. See D8.
         let content = normalise_line_endings(content);
         let result = reconcile_note(&resolved, &original, &content);
-        if let Some(why) = refuse_reconciled(&original, &content, &result.text) {
+        if let Some(why) = refuse_reconciled(&original, &content, &result) {
             return Err(BasesError::new(format!(
                 "Nothing was written to {resolved}. {why} Read the note with raw=true, edit that, \
                  and write it back."
