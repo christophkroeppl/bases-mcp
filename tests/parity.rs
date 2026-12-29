@@ -281,10 +281,13 @@ const PROBE_NOTES: &[(&str, &str)] = &[
         "ZzParityB.md",
         "---\nn: 10\ng: 2\nd: 2024-01-03\ntags: \"one, two three\"\n---\n[[#Only]] [md](ZzParityA.md)\n",
     ),
-    ("ZzParityC.md", "---\nn: 2\ng: 10\ntags: [deep/Er/z]\n---\n"),
+    (
+        "ZzParityC.md",
+        "---\nn: 2\ng: 10\ntags: [deep/Er/z]\npipes: \"[[ZzParityB|b|c]]\"\nmixed: [42, \"2024-01-01\"]\n---\n",
+    ),
     (
         "ZzParityD.md",
-        "---\ng: a\ntags: [[nest]]\n---\n[[ZzParityB.base]] [[ZzParityB.pdf]] [[zzparityc.MD]]\n",
+        "---\ng: a\ntags: [[nest]]\ndeep: {k: {k: 'a\"b'}, n: 1}\n---\n[[ZzParityB.base]] [[ZzParityB.pdf]] [[zzparityc.MD]]\n",
     ),
     (
         "ZzParityE.md",
@@ -435,6 +438,26 @@ fn temporary_bases_answer_as_the_cli_answers() {
                 "duration(\"1d\").weeks",
                 "duration(\"36h\").days",
             ]),
+        ),
+        (
+            "NestedText",
+            probe_formulas(&[
+                "note.deep",
+                "note.deep.toString()",
+                "[1, null]",
+                "[]",
+                "note.pipes == \"[[ZzParityB|b|c]]\"",
+                "note.pipes == link(\"ZzParityB\")",
+                "note.mixed[1].isType(\"date\")",
+            ]),
+        ),
+        (
+            "GroupOrderBlank",
+            probe_base(
+                "",
+                ", g",
+                &format!("{group}    groupOrder: [\"\", \"null\"]\n"),
+            ),
         ),
         ("EmptyAnd", probe_base("", "", "    filters: {and: []}\n")),
         (

@@ -499,6 +499,10 @@ pub fn strip_note_extension(path: &str) -> &str {
     }
 }
 
+/// How much text a nested value may build before it is written plainly instead.
+/// See [`BasesValue::nested_text`].
+const NESTED_TEXT_LIMIT: usize = 64 * 1024;
+
 impl BasesValue {
     /// Obsidian's truthiness: an empty list is falsy, a zero is truthy, and
     /// `""` is truthy. Only the empty list and null are falsy among the
@@ -559,7 +563,7 @@ impl BasesValue {
             BasesValue::Date(d) => d.to_string(),
             BasesValue::Duration(d) => d.to_string(),
             BasesValue::Regex(r) => format!("/{}/{}", r.body, r.flags),
-            BasesValue::List(items) => items
+            BasesValue::List(items) if !self.holds_map() => items
                 .iter()
                 .map(BasesValue::element_text)
                 .collect::<Vec<_>>()
@@ -572,13 +576,71 @@ impl BasesValue {
             },
             BasesValue::Url { text } => text.clone(),
             BasesValue::File(f) => f.path.clone(),
-            // JSON, but of each value's TEXT: `{a: 2}` reads `{"a":"2"}`.
+            BasesValue::List(_) | BasesValue::Namespace(_) => self
+                .nested_text(&mut { NESTED_TEXT_LIMIT })
+                .unwrap_or_else(|| self.plain_nested_text()),
+        }
+    }
+
+    fn holds_map(&self) -> bool {
+        match self {
+            BasesValue::Namespace(_) => true,
+            BasesValue::List(items) => items.iter().any(BasesValue::holds_map),
+            _ => false,
+        }
+    }
+
+    /// The text of a map, or of a list that holds one, as Obsidian writes it.
+    ///
+    /// JSON, but of each value's TEXT: `{a: 2}` reads `{"a":"2"}`, and a map inside
+    /// a map is a string of JSON inside the JSON. Every level escapes the quotes of
+    /// the level below again, so the text doubles per level, and a note of a few
+    /// hundred bytes could ask for more memory than there is. `budget` is what may
+    /// still be built, over the whole value and not per map; `None` is past it.
+    fn nested_text(&self, budget: &mut usize) -> Option<String> {
+        let text = match self {
+            BasesValue::List(items) => items
+                .iter()
+                .map(|item| item.nested_text(budget))
+                .collect::<Option<Vec<_>>>()?
+                .join(", "),
             BasesValue::Namespace(map) => serde_json::Value::Object(
                 map.iter()
-                    .map(|(k, v)| (k.clone(), v.element_text().into()))
-                    .collect(),
+                    .map(|(k, v)| Some((k.clone(), v.nested_text(budget)?.into())))
+                    .collect::<Option<_>>()?,
             )
             .to_string(),
+            scalar => scalar.element_text(),
+        };
+        *budget = budget.checked_sub(text.len())?;
+        Some(text)
+    }
+
+    /// The same past [`NESTED_TEXT_LIMIT`]: maps nest as JSON objects, which grows
+    /// with the value. A map that holds no other reads the same either way.
+    fn plain_nested_text(&self) -> String {
+        match self {
+            BasesValue::List(items) => items
+                .iter()
+                .map(BasesValue::plain_nested_text)
+                .collect::<Vec<_>>()
+                .join(", "),
+            BasesValue::Namespace(_) => self.plain_nested_json().to_string(),
+            scalar => scalar.element_text(),
+        }
+    }
+
+    fn plain_nested_json(&self) -> serde_json::Value {
+        match self {
+            BasesValue::Namespace(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), v.plain_nested_json()))
+                    .collect(),
+            ),
+            BasesValue::List(items) if self.holds_map() => {
+                items.iter().map(BasesValue::plain_nested_json).collect()
+            }
+            other => other.element_text().into(),
         }
     }
 

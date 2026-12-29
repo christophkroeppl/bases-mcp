@@ -633,10 +633,9 @@ pub(crate) fn yaml_property_value(key: &str, value: &Yaml) -> BasesValue {
 /// `tags: project` gives `["#project"]`, and `tags: [42]` stays `[42]` -- a
 /// Number, whose `isType("string")` is false and whose `.length` is an error.
 ///
-/// A MIXED list (`tags: [project, 42]`) is left exactly as written, so the
-/// string keeps whatever `#` the page carried. That follows from the measured
-/// rule above rather than being measured itself: the all-strings test is what
-/// decides, and a list that fails it never reaches the tag path.
+/// A MIXED list (`tags: [project, 42]`) is an ordinary list, so its strings keep
+/// whatever `#` the page carried and are coerced like those of any other
+/// property: `tags: [42, "2024-01-01"]` holds a Date. Measured on 1.16.2.
 fn tag_list(value: BasesValue) -> BasesValue {
     match &value {
         BasesValue::String(text) => BasesValue::List(vec![BasesValue::tag(text.clone())]),

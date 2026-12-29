@@ -566,7 +566,7 @@ impl Index {
         };
         let mut out: Vec<BasesValue> = Vec::new();
         for text in &note.parsed.frontmatter_links {
-            if let Some((target, display)) = wikilink(text) {
+            if let Some((target, display)) = wikilink(text, |inner| inner.split_once('|')) {
                 out.push(self.link_value_for(path, &target, display.as_deref()));
             }
         }
@@ -725,7 +725,7 @@ fn coerce_value(value: &BasesValue) -> BasesValue {
 /// Nothing is trimmed: Obsidian's own matchers run against the string as
 /// written, so `" [[Some Note]] "` and `" 2026-01-05 "` are plain strings.
 fn coerce_string(text: &str) -> BasesValue {
-    if let Some((target, display)) = wikilink(text) {
+    if let Some((target, display)) = wikilink(text, |inner| inner.rsplit_once('|')) {
         return BasesValue::Link {
             target,
             display,
@@ -745,21 +745,24 @@ fn coerce_string(text: &str) -> BasesValue {
 
 /// `[[Target]]`, `[[Target|Display]]` and `[[Target#Subpath]]`.
 ///
-/// The pipe splits at the **FIRST** `|`. That is Obsidian's wikilink grammar,
-/// and it is the split [`crate::note::extract_links`] makes for a link in a
-/// note's body: `[[a|b|c]]` has a target of `a` and a display of `b|c`.
+/// `split` says which `|` ends the target, because Obsidian has two answers for
+/// `[[a|b|c]]`. As an entry of `file.links` it leads to `a`, wherever in the note
+/// it stands; as a property VALUE its target is `a|b`. Measured on 1.16.2.
 ///
 /// The `#Subpath` stays **in the target**: `[[Some Note#Section]]` has a target
 /// of `Some Note#Section`, a length of 17, and `contains("#")` is true. The link
 /// still resolves, because resolution takes the part before the `#`.
-fn wikilink(text: &str) -> Option<(String, Option<String>)> {
+fn wikilink(
+    text: &str,
+    split: impl Fn(&str) -> Option<(&str, &str)>,
+) -> Option<(String, Option<String>)> {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let inner = PATTERN
         .get_or_init(|| Regex::new(r"^\[\[([^\]]*)\]\]$").expect("the wikilink pattern is valid"))
         .captures(text)?
         .get(1)?
         .as_str();
-    Some(match inner.split_once('|') {
+    Some(match split(inner) {
         Some((target, display)) => (target.to_string(), Some(display.to_string())),
         None => (inner.to_string(), None),
     })

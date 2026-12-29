@@ -427,7 +427,7 @@ value `isType("…")`:
 | `"2026-13-45"` | **Date**, invalid | `.year` → NaN; it is not null |
 | `" 2026-01-05 "` | **String** | **nothing is trimmed** |
 | `"[[Some Note]]"` | **Link** | |
-| `"[[Some Note\|Alias]]"` | **Link** | split at the FIRST `\|` — the same split `extract_links` makes for a body link |
+| `"[[Some Note\|Alias]]"` | **Link** | split at the LAST `\|`: `[[a\|b\|c]]` as a value has the target `a\|b`. The entry it makes in `file.links` splits at the first and leads to `a`, like a body link |
 | `"[[Some Note#Section]]"` | **Link** | the `#heading` stays IN the target |
 | `" [[Some Note]] "` | **String** | a leading space defeats the match |
 | `"https://example.com"` | **URL** | also `ftp:`, `mailto:`, `foo:bar`, `a:b` |
@@ -451,8 +451,9 @@ and it agrees with the CLI on every row in the table above.
 `tags` never reaches the chain: the YAML reader types it first. A `tags`
 property that is a string, or a list of strings, becomes a **tag list** — a
 `Tag`, which is string-like and carries a forced `#` — at any depth and
-case-insensitively (the rule is on the key name). A mixed list is left exactly
-as written, so its strings stay Strings. `aliases: ["[[Some Note]]"]` is not
+case-insensitively (the rule is on the key name). A mixed list is an
+ordinary list, so its strings are coerced like any others: `tags: [42, "2024-01-01"]`
+holds a Date. `aliases: ["[[Some Note]]"]` is not
 `tags`, so it IS coerced, to a Link.
 
 **One deliberate difference.** Obsidian recognises an out-of-range date field
@@ -571,7 +572,7 @@ A refusal fails the whole Base, in both.
 | `limit: 2.5` over eight rows | The first two rows AND the last: JavaScript's `splice(2.5, 5.5)`. |
 | `limit` with `groupBy` | The limit is applied first, then the rows are grouped. |
 | A sort `direction` missing or in lower case | That entry is ignored. |
-| `groupBy.groupOrder` | Rows whose group is not listed are dropped, before the limit. A null entry stands for no value, not for `""`. |
+| `groupBy.groupOrder` | Rows whose group is not listed are dropped, before the limit. A null entry stands for no value, not for `""`, and `""` not for a missing value. A text entry is compared with the value's text. |
 | Order of groups | By value, not by its text; the group without a value is last in both directions. |
 
 ### Built-in summaries
@@ -584,7 +585,7 @@ with formulas. Pinned in `tests/measured_parity.rs`.
 | Construct | Obsidian's behaviour |
 |---|---|
 | Which set of names applies | The type of the first value that is not null. `Sum` on a column of text is blank. |
-| A column with no values | Blank, except for the counting summaries. |
+| A column with no values | Blank, `Empty` included: there is no type to choose by. A custom summary still runs. |
 | `[1, 2, 4, null].mean()` | `1.75`: a null counts as a zero. |
 | `[1, "2", true, null].sum()` | `1`: only numbers are added. `[].sum()` is null. |
 | `[3, "9", null, 2].max()` | `3`: text that looks like a number is not one. |
@@ -1151,8 +1152,9 @@ Each was measured on 1.16.2. None is reachable from a Base the app writes itself
 | A `.base` file whose root is a list | Refused, naming what was expected | Read as an empty Base: one default view of every note |
 | `groupBy` with both empty-string and missing values | One `(empty)` group | Two groups, both without a heading |
 | `note.tags` where the list holds a null | The list, with a null in it | The cell shows an error. `file.tags` is fine in both |
-| A map as text | Keys in sorted order | Keys as written |
-| `[2, "a", 1].unique()` | First appearance decides the order | Whole numbers come first, in ascending order: the values are keys of a JavaScript object |
+| `n[0]` where `n` is a number | null | The cell shows an error |
+| A map as text | Keys in sorted order. Past 64 KiB of nested text, maps nest as plain JSON objects | Keys as written. A map in a map is always a string of JSON, so its text doubles with every level |
+| `[2, "a", 1].unique()` | First appearance decides the order | Whole numbers come first, in ascending order. Which values count as equal is the same in both: `1` and `"1"` stay apart |
 
 ---
 

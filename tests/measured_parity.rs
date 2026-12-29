@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -1180,4 +1181,85 @@ fn a_cell_without_text_is_null_and_a_null_inside_a_value_is_spelt_out() {
             "joined": "1-null",
         })
     );
+}
+
+#[test]
+fn a_map_in_a_map_is_json_in_json_until_that_would_run_away() {
+    let nested = |levels: usize| {
+        (0..levels).fold(BasesValue::String("a\"b".into()), |inner, _| {
+            BasesValue::Namespace(Arc::new(BTreeMap::from([("k".to_string(), inner)])))
+        })
+    };
+    assert_eq!(
+        nested(2).to_display_string(),
+        r#"{"k":"{\"k\":\"a\\\"b\"}"}"#,
+        "as Obsidian writes it"
+    );
+    // Doubling per level, sixty levels would be 2^60 bytes.
+    let deep = nested(60).to_display_string();
+    assert!(deep.len() < 1024, "{} bytes", deep.len());
+    // Each map here is small enough alone; together they are not.
+    let many = BasesValue::List(vec![nested(12); 1_000]).to_display_string();
+    assert!(many.len() < 1024 * 1024, "{} bytes", many.len());
+}
+
+#[test]
+fn the_last_pipe_ends_the_target_of_a_link_value_and_the_first_that_of_a_link_entry() {
+    let base = "formulas:\n  text: 'note.fl == \"[[A|b|c]]\"'\n  last: 'note.fl == link(\"A|b\")'\n  first: 'note.fl == link(\"A\")'\n  entry: 'file.hasLink(\"A\")'\nviews:\n  - type: table\n    name: V\n    filters: 'file.name == \"host\"'\n    order: [formula.text, formula.last, formula.first, formula.entry]\n";
+    let result = query_files(&[
+        ("T.base", base),
+        ("A.md", ""),
+        ("host.md", "---\nfl: \"[[A|b|c]]\"\n---\n"),
+    ]);
+    let row = &result.rows[0].values;
+    let answers: Vec<BasesValue> = ["text", "last", "first", "entry"]
+        .iter()
+        .map(|name| row[&format!("formula.{name}")].clone())
+        .collect();
+    assert_eq!(displays(&answers), ["true", "true", "false", "true"]);
+}
+
+#[test]
+fn a_group_order_entry_of_text_is_compared_with_the_values_text() {
+    let kept = |order: &str| {
+        let base = format!(
+            "views:\n  - type: table\n    name: V\n    order: [file.name, g]\n    groupBy: {{property: g, direction: ASC}}\n    groupOrder: {order}\n"
+        );
+        let result = query_files(&[
+            ("T.base", &base),
+            ("blank.md", "---\ng: \"\"\n---\n"),
+            ("list.md", "---\ng: []\n---\n"),
+            ("missing.md", ""),
+            ("null.md", "---\ng: \"null\"\n---\n"),
+            ("word.md", "---\ng: (empty)\n---\n"),
+        ]);
+        names(&result).join(" ")
+    };
+    assert_eq!(kept("[\"\"]"), "blank.md list.md");
+    assert_eq!(kept("[null]"), "missing.md");
+    assert_eq!(kept("[\"null\"]"), "missing.md null.md");
+    assert_eq!(kept("[\"(empty)\"]"), "word.md");
+}
+
+#[test]
+fn the_text_empty_in_brackets_is_a_group_of_its_own() {
+    let base = "views:\n  - type: table\n    name: V\n    order: [file.name, g]\n    groupBy: {property: g, direction: DESC}\n";
+    let result = query_files(&[
+        ("T.base", base),
+        ("a.md", "---\ng: (empty)\n---\n"),
+        ("b.md", ""),
+    ]);
+    assert_eq!(group_keys(&result), ["(empty)", "(empty)"]);
+}
+
+#[test]
+fn summaries_of_columns_the_view_does_not_show_print_no_footer() {
+    let render = |summaries: &str| {
+        let text =
+            format!("views:\n  - type: table\n    name: V\n    order: [file.name]\n{summaries}");
+        let base = parse_base("T.base", &text).expect("parses");
+        let result = query_files(&[("T.base", &text), ("a.md", "---\nn: 1\n---\n")]);
+        render_markdown(&base, &result, RenderStyle::Structured).expect("renders")
+    };
+    assert_eq!(render("    summaries: {n: Sum}\n"), render(""));
 }

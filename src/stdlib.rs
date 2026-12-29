@@ -2052,6 +2052,8 @@ fn m_list_join(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
     for (i, item) in items.iter().enumerate() {
         budget.spend(item)?;
         let text = item.element_text();
+        // A map's text can outweigh the map.
+        budget.spend_units(text.len())?;
         if i > 0 {
             out.push_str(&sep);
         }

@@ -64,7 +64,8 @@ pub(super) fn group_order_index(
 ) -> Option<usize> {
     keys.iter().position(|key| {
         loose_equals_with_resolve(value, key, resolve)
-            || matches!(key, BasesValue::String(text) if *text == value.to_display_string())
+            // The text of no value is `null`, so `""` does not list a missing one.
+            || matches!(key, BasesValue::String(text) if *text == value.element_text())
     })
 }
 
@@ -75,6 +76,8 @@ enum GroupId {
     Link(String, String),
     /// Element by element, for the same reason.
     List(Vec<GroupId>),
+    /// No value. Not a header, because a note may hold the text `(empty)`.
+    Empty,
     /// Everything else, by the header it renders.
     Header(String),
 }
@@ -122,7 +125,7 @@ pub(super) fn group_rows(
                 groups.sort_by_cached_key(|(value, _)| Reverse(SortKey::of(value)));
             }
         }
-        groups.sort_by_key(|(_, group)| group.key == EMPTY);
+        groups.sort_by_key(|(value, _)| is_blank(value));
     }
     groups.into_iter().map(|(_, group)| group).collect()
 }
@@ -136,12 +139,22 @@ fn group_id(value: &BasesValue, resolve: Resolve<'_>) -> GroupId {
         return GroupId::Link(path, link_subpath(target));
     }
     match value {
+        blank if is_blank(blank) => GroupId::Empty,
         // A list of one equals its element.
         BasesValue::List(items) if items.len() == 1 => group_id(&items[0], resolve),
-        BasesValue::List(items) if !items.is_empty() => {
+        BasesValue::List(items) => {
             GroupId::List(items.iter().map(|item| group_id(item, resolve)).collect())
         }
         _ => GroupId::Header(group_key(value)),
+    }
+}
+
+fn is_blank(value: &BasesValue) -> bool {
+    match value {
+        BasesValue::Null => true,
+        BasesValue::String(text) => text.is_empty(),
+        BasesValue::List(items) => items.is_empty(),
+        _ => false,
     }
 }
 
@@ -152,9 +165,7 @@ fn group_id(value: &BasesValue, resolve: Resolve<'_>) -> GroupId {
 /// string has a heading with nothing in it. See `docs/divergences.md`.
 fn group_key(value: &BasesValue) -> String {
     match value {
-        BasesValue::Null => EMPTY.to_string(),
-        BasesValue::String(text) if text.is_empty() => EMPTY.to_string(),
-        BasesValue::List(items) if items.is_empty() => EMPTY.to_string(),
+        blank if is_blank(blank) => EMPTY.to_string(),
         BasesValue::List(items) => items.iter().map(group_key).collect::<Vec<_>>().join(", "),
         // Falling back to the written target when unresolved keeps the row
         // somewhere rather than dropping it into "(empty)".

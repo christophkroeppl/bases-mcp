@@ -109,7 +109,11 @@ pub fn prepare(
             return Err(unknown_summary(spec));
         }
     }
-    Ok(Some(PreparedSummaries { template, plans }))
+    // No footer for a view that summarises nothing it shows.
+    Ok(plans
+        .iter()
+        .any(Option::is_some)
+        .then_some(PreparedSummaries { template, plans }))
 }
 
 /// The summary cells for one table: every row of it, or that group when grouped.
