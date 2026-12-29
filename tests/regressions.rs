@@ -699,3 +699,46 @@ fn a_base_that_cannot_be_read_is_listed_with_its_error() {
         .collect();
     assert_eq!(failed, [("Good.base", false), ("Shut.base", true)]);
 }
+
+const TABLE: &str = "views:\n  - type: table\n    name: V\n";
+
+/// Write `edit` of the Projection of `text`, and say what came of it and what is on disk.
+fn write_edited(text: &str, edit: impl Fn(&str) -> String) -> (Option<String>, String) {
+    let (dir, resolver) = vault(&[("T.base", TABLE), ("N.md", text)]);
+    let read = run(resolver.read_note("N.md", NoteOptions::projection())).expect("reads");
+    let edited = edit(&read.content);
+    let refused = run(resolver.write_note("N.md", &edited, Some(&read.base_hash))).err();
+    let construct = refused.and_then(|error| error.construct().map(str::to_string));
+    (construct, on_disk(&dir, "N.md"))
+}
+
+#[test]
+fn a_rendered_fence_that_lost_its_closing_line_takes_no_text_with_it() {
+    let lose_first_closer = |content: &str| content.replacen("\n```\n", "\n", 1);
+    for text in [
+        "Intro\n\n![[T.base]]\n\nImportant\n\n## More\nlast\n",
+        "![[T.base]]\n\nmiddle\n\n![[T.base]]\n\nend\n",
+        "![[T.base]]\n\nmiddle\n\n```js\ncode\n```\n\nend\n",
+        "![[T.base]]\n\nmiddle\n\n```\ncode\n```\n\nend\n",
+        "![[T.base]]\n\n| x |\n| - |\n| y |\n\n```\ncode\n```\n",
+    ] {
+        let (refused, disk) = write_edited(text, lose_first_closer);
+        assert_eq!(refused.as_deref(), Some("base-rendered"), "{text}");
+        assert_eq!(disk, text);
+    }
+}
+
+#[test]
+fn a_note_that_quotes_a_rendered_fence_keeps_it_and_gains_no_rows() {
+    let quoted = "````md\n```base-rendered path=\"T.base\"\n| old |\n```\n````\n";
+    let text = format!("{quoted}\n![[T.base]]\n");
+    let (refused, disk) = write_edited(&text, str::to_string);
+    assert_eq!((refused, disk.as_str()), (None, text.as_str()));
+
+    let (refused, disk) = write_edited(&text, |content| {
+        let rendered = content.strip_prefix(quoted).expect("the quote comes first");
+        rendered.lines().map(|line| format!("> {line}\n")).collect()
+    });
+    assert_eq!(refused.as_deref(), Some("base-rendered"));
+    assert_eq!(disk, text);
+}

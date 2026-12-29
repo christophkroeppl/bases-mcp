@@ -34,7 +34,7 @@ use bases_mcp::note::{RENDER_FENCE_LANG, is_base_region, parse_note_with_embeds}
 use bases_mcp::render::markdown::{RenderStyle, display_width, render_columns, render_markdown};
 use bases_mcp::render::project::{
     FenceProvenance, RENDER_FENCE, base_regions, fence_info, parse_fence_info, project,
-    reconcile_note, wrap_in_fence,
+    reconcile_note, refuse_reconciled, wrap_in_fence,
 };
 use bases_mcp::value::{BasesDate, BasesValue};
 use serde_yaml::Mapping;
@@ -1921,56 +1921,111 @@ fn stand_in(region: &bases_mcp::render::project::BaseRegionRef) -> String {
     wrap_in_fence("| a |\n| - |\n| ```\n    b |\n- c\n", &provenance).text
 }
 
-#[test]
-fn an_unedited_projection_of_any_note_reconciles_to_the_note() {
-    let lines = [
-        "![[T.base]]",
-        "![[T.base]]",
-        "![[T.base#All]]",
-        "  ![[U.base]]",
-        "    ![[U.base]]",
-        "```base\nviews: []\n```",
-        "```",
-        "```md",
-        "````",
-        "~~~",
-        "  ```",
-        "    ```",
-        "      ```",
-        "> ```",
-        "- a",
-        "- ```",
-        "  - b",
-        "1. c",
-        "text",
-        "    text",
-        "> quote",
-        "# heading",
-        "",
-        "",
-    ];
+const NOTE_LINES: [&str; 25] = [
+    "![[T.base]]",
+    "![[T.base]]",
+    "![[T.base#All]]",
+    "  ![[U.base]]",
+    "    ![[U.base]]",
+    "```base\nviews: []\n```",
+    "```",
+    "```md",
+    "````",
+    "~~~",
+    "  ```",
+    "    ```",
+    "      ```",
+    "> ```",
+    "- a",
+    "- ```",
+    "  - b",
+    "1. c",
+    "text",
+    "    text",
+    "> quote",
+    "# heading",
+    "```base-rendered path=\"T.base\"\nold\n```",
+    "",
+    "",
+];
+
+/// A repeatable stream of numbers below a bound.
+fn numbers() -> impl FnMut(usize) -> usize {
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut below = |bound: usize| {
+    move |bound| {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         (state % bound as u64) as usize
-    };
+    }
+}
+
+fn random_note(below: &mut impl FnMut(usize) -> usize) -> String {
+    let count = 1 + below(12);
+    let mut note: String = (0..count)
+        .map(|_| format!("{}\n", NOTE_LINES[below(NOTE_LINES.len())]))
+        .collect();
+    if below(4) == 0 {
+        note.pop();
+    }
+    note
+}
+
+#[test]
+fn an_unedited_projection_of_any_note_reconciles_to_the_note() {
+    let mut below = numbers();
     let mut with_regions = 0;
     for _ in 0..4_000 {
-        let count = 1 + below(12);
-        let mut note: String = (0..count)
-            .map(|_| format!("{}\n", lines[below(lines.len())]))
-            .collect();
-        if below(4) == 0 {
-            note.pop();
-        }
+        let note = random_note(&mut below);
         let parsed = parse_note_with_embeds("N.md", &note);
         with_regions += usize::from(!base_regions(&parsed).is_empty());
         let projection = project(&parsed, stand_in);
         let result = reconcile_note("N.md", &note, &projection);
         assert_eq!(result.text, note, "projection:\n{projection}");
         assert!(result.refused.is_empty(), "{note}\n{:?}", result.refused);
+        assert_eq!(refuse_reconciled(&note, &projection, &result.text), None);
     }
     assert!(with_regions > 1_000, "{with_regions}");
+}
+
+#[test]
+fn a_line_deleted_from_a_projection_takes_no_other_line_with_it_unreported() {
+    let mut below = numbers();
+    let mut written = 0;
+    for _ in 0..4_000 {
+        let note: String = random_note(&mut below)
+            .lines()
+            .enumerate()
+            .map(|(at, line)| match line {
+                "text" => format!("text {at}\n"),
+                line => format!("{line}\n"),
+            })
+            .collect();
+        let projection = project(&parse_note_with_embeds("N.md", &note), stand_in);
+        let mut lines: Vec<&str> = projection.lines().collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let deleted = lines.remove(below(lines.len()));
+        // Without its opening line a fence is text the agent wrote.
+        if deleted.contains("base-rendered") {
+            continue;
+        }
+        let edited: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let result = reconcile_note("N.md", &note, &edited);
+        if !result.refused.is_empty() || refuse_reconciled(&note, &edited, &result.text).is_some() {
+            continue;
+        }
+        written += 1;
+        let mut left: Vec<&str> = result.text.lines().collect();
+        for line in note.lines().filter(|line| !line.is_empty()) {
+            match left.iter().position(|other| *other == line) {
+                Some(at) => {
+                    left.remove(at);
+                }
+                None => assert_eq!(line, deleted, "note:\n{note}\nedited:\n{edited}"),
+            }
+        }
+    }
+    assert!(written > 1_000, "{written}");
 }

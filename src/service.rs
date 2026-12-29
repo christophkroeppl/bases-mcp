@@ -32,7 +32,7 @@ use crate::note::{parse_note_with_embeds, serialise};
 use crate::render::markdown::{RenderStyle, render_markdown, render_markdown_in};
 use crate::render::project::{
     BaseRegionRef, FenceProvenance, ReconcileResult, RefusedRegion, RenderedRegion, base_regions,
-    gained_rendered_rows, project, reconcile_note, wrap_in_fence,
+    project, reconcile_note, refuse_reconciled, wrap_in_fence,
 };
 use crate::value::{BasesValue, strip_extension};
 use crate::vault::fs::content_hash;
@@ -511,11 +511,10 @@ impl Resolver {
         // note into a change. See D8.
         let content = normalise_line_endings(content);
         let result = reconcile_note(&resolved, &original, &content);
-        if gained_rendered_rows(&original, &result.text) {
+        if let Some(why) = refuse_reconciled(&original, &content, &result.text) {
             return Err(BasesError::new(format!(
-                "The text for {resolved} still holds a `base-rendered` fence that stands for no \
-                 region of the note, so nothing was written: its rows would be a dead copy. Read \
-                 the note with raw=true, edit that, and write it back."
+                "Nothing was written to {resolved}. {why} Read the note with raw=true, edit that, \
+                 and write it back."
             ))
             .with_note(&resolved)
             .with_construct("base-rendered"));

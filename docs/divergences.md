@@ -129,7 +129,8 @@ do not notice a formula quietly returning `null` on every row.
 
 The regions go back before the text is parsed, so what a fence would do to the
 lines around it does not matter. A write is refused, and nothing is written, when
-a `base-rendered` fence is left that stands for no region of the note.
+a `base-rendered` fence is left that stands for no region of the note, or when one
+has lost its closing line and would take the text after it along.
 
 The fence is replaced silently rather than refused, because round-tripping is
 the DESIGNED flow: read the note, edit the prose, write it back. Reporting a

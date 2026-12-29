@@ -415,14 +415,21 @@ add_note_to_base to be guided through creating a matching note."
 /// Before anything is parsed, because a fence that replaced one line can change what
 /// the lines after it mean: it ends a list, and a fence left open further up would
 /// close on it. An unedited Projection comes out as the note it was made from.
-///
-/// A note that quotes such a fence itself is left to the parser, which can tell a
-/// quoted one from ours only by where it stands.
 fn restore_rendered(original: &str, originals: &[BaseRegionRef], edited: &str) -> String {
-    if !rendered_fences(original).is_empty() {
-        return edited.to_string();
-    }
-    let fences = rendered_fences(edited);
+    let found: Vec<BaseRegionRef> = rendered_fences(edited, Margin::None)
+        .into_iter()
+        .filter(|fence| fence.closed)
+        .map(|fence| fence.region)
+        .collect();
+    let quoted = quoted_fences(original, originals);
+    let is_quoted = pick_quoted(&quoted, edited, &found);
+    let fences: Vec<BaseRegionRef> = found
+        .into_iter()
+        .zip(is_quoted)
+        .filter(|(_, is_quoted)| !is_quoted)
+        .enumerate()
+        .map(|(index, (fence, _))| BaseRegionRef { index, ..fence })
+        .collect();
     let pairs = pair_regions(original, originals, edited, &fences);
 
     let mut out = String::with_capacity(edited.len());
@@ -439,50 +446,204 @@ fn restore_rendered(original: &str, originals: &[BaseRegionRef], edited: &str) -
     out
 }
 
-/// Every closed rendered fence at a line start, whatever is around it.
-fn rendered_fences(text: &str) -> Vec<BaseRegionRef> {
-    let mut fences = Vec::new();
-    let mut open: Option<(usize, usize, FenceProvenance)> = None;
+/// The rendered fences a note quotes in its own code, by their place among all of its
+/// regions and quoted fences. `None` is a region. A Projection leaves these alone.
+fn quoted_fences<'a>(original: &'a str, originals: &[BaseRegionRef]) -> Vec<Option<&'a str>> {
+    let mut places: Vec<(usize, Option<&str>)> = originals
+        .iter()
+        .map(|region| (region.start, None))
+        .collect();
+    for fence in rendered_fences(original, Margin::None) {
+        let region = fence.region;
+        let is_region = originals.iter().any(|other| other.start == region.start);
+        if fence.closed && !is_region {
+            places.push((region.start, Some(&original[region.start..region.end])));
+        }
+    }
+    places.sort_by_key(|&(start, _)| start);
+    places.into_iter().map(|(_, text)| text).collect()
+}
+
+/// Which of `fences` are the note's own quoted ones: by place first, then by text.
+fn pick_quoted(quoted: &[Option<&str>], edited: &str, fences: &[BaseRegionRef]) -> Vec<bool> {
+    let text = |fence: &BaseRegionRef| &edited[fence.start..fence.end];
+    let mut left: Vec<Option<&str>> = quoted.to_vec();
+    let mut picked = vec![false; fences.len()];
+    for (at, fence) in fences.iter().enumerate() {
+        if left.get(at).copied().flatten() == Some(text(fence)) {
+            left[at] = None;
+            picked[at] = true;
+        }
+    }
+    for (at, fence) in fences.iter().enumerate() {
+        if picked[at] {
+            continue;
+        }
+        if let Some(found) = left.iter_mut().find(|quote| **quote == Some(text(fence))) {
+            *found = None;
+            picked[at] = true;
+        }
+    }
+    picked
+}
+
+struct RenderedFence {
+    region: BaseRegionRef,
+    /// False for one that runs into another fence or the end of the note.
+    closed: bool,
+}
+
+/// What may stand before a fence on its line.
+#[derive(Clone, Copy, PartialEq)]
+enum Margin {
+    None,
+    IndentOrQuote,
+}
+
+/// Every rendered fence, whatever is around it.
+///
+/// [`wrap_in_fence`] makes the fence longer than any run in its body, so a line that
+/// starts with as many backticks and does not close it is not part of the body.
+fn rendered_fences(text: &str, margin: Margin) -> Vec<RenderedFence> {
+    struct Open {
+        start: usize,
+        run: usize,
+        provenance: FenceProvenance,
+    }
+    let mut fences: Vec<RenderedFence> = Vec::new();
+    let mut open: Option<Open> = None;
+    let mut end = |open: Open, end: usize, closed: bool| {
+        let index = fences.len();
+        fences.push(RenderedFence {
+            region: BaseRegionRef {
+                index,
+                base_path: open.provenance.path,
+                view_name: open.provenance.view,
+                yaml: None,
+                rendered: true,
+                start: open.start,
+                end,
+            },
+            closed,
+        });
+    };
     let mut start = 0;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\r', '\n']);
-        let ticks = content.bytes().take_while(|&byte| byte == b'`').count();
-        let rest = &content[ticks..];
-        match open.take() {
-            Some((from, run, provenance)) if ticks >= run && rest.trim().is_empty() => {
-                fences.push(BaseRegionRef {
-                    index: fences.len(),
-                    base_path: provenance.path,
-                    view_name: provenance.view,
-                    yaml: None,
-                    rendered: true,
-                    start: from,
-                    end: start + content.len(),
-                });
+        let fenced = match margin {
+            Margin::None => content,
+            Margin::IndentOrQuote => content.trim_start_matches([' ', '\t', '>']),
+        };
+        let ticks = fenced.bytes().take_while(|&byte| byte == b'`').count();
+        let rest = &fenced[ticks..];
+        if let Some(fence) = open.take_if(|fence| ticks >= fence.run) {
+            let closed = rest.trim().is_empty();
+            end(
+                fence,
+                if closed { start + content.len() } else { start },
+                closed,
+            );
+            if closed {
+                start += line.len();
+                continue;
             }
-            None if ticks >= 3 => {
-                open = parse_fence_info(rest).map(|provenance| (start, ticks, provenance));
-            }
-            unchanged => open = unchanged,
+        }
+        if open.is_none() && ticks >= 3 {
+            open = parse_fence_info(rest).map(|provenance| Open {
+                start,
+                run: ticks,
+                provenance,
+            });
         }
         start += line.len();
+    }
+    if let Some(fence) = open {
+        end(fence, text.len(), false);
     }
     fences
 }
 
-/// Whether `text` has more rendered fences than `original`, indented and quoted ones
-/// included. Those rows would be a dead copy, and must not reach disk.
-pub fn gained_rendered_rows(original: &str, text: &str) -> bool {
-    let openers = |text: &str| {
-        text.lines()
-            .map(|line| line.trim_start_matches([' ', '\t', '>']))
-            .filter(|line| {
-                let rest = line.trim_start_matches('`');
-                line.len() - rest.len() >= 3 && parse_fence_info(rest).is_some()
-            })
-            .count()
-    };
-    openers(text) > openers(original)
+/// Why the reconciled text must not be written, or `None` when it may be.
+///
+/// Reconciling replaces a rendered fence whole. That is only safe while the fence
+/// holds nothing but rows, and while every fence was recognised.
+pub fn refuse_reconciled(original: &str, edited: &str, reconciled: &str) -> Option<&'static str> {
+    if leaves_a_fence_open(original, edited) || swallows_text(original, edited, reconciled) {
+        return Some(
+            "A `base-rendered` fence has lost its closing line, so the text after it would be \
+             lost with the rows.",
+        );
+    }
+    gains_rendered_rows(original, reconciled).then_some(
+        "It still holds a `base-rendered` fence that stands for no region of the note, and its \
+         rows would be a dead copy.",
+    )
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default()
+}
+
+fn leaves_a_fence_open(original: &str, edited: &str) -> bool {
+    let known: BTreeSet<&str> = rendered_fences(original, Margin::None)
+        .iter()
+        .map(|fence| first_line(&original[fence.region.start..]))
+        .collect();
+    rendered_fences(edited, Margin::None)
+        .iter()
+        .filter(|fence| !fence.closed)
+        .any(|fence| !known.contains(first_line(&edited[fence.region.start..])))
+}
+
+/// Whether text of the note went into a fence and did not come out.
+///
+/// A fence that lost its closing line can close on the next bare one, which then
+/// opened a block of the note's own. A line of a table proves nothing unless it is
+/// the last, since the rows may hold one like it.
+fn swallows_text(original: &str, edited: &str, reconciled: &str) -> bool {
+    let mut missing: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in original.lines().filter(|line| !line.trim().is_empty()) {
+        *missing.entry(line).or_default() += 1;
+    }
+    for line in reconciled.lines() {
+        if let Some(count) = missing.get_mut(line) {
+            *count = count.saturating_sub(1);
+        }
+    }
+    let is_missing = |line: &str| missing.get(line).is_some_and(|&count| count > 0);
+    rendered_fences(edited, Margin::None).iter().any(|fence| {
+        let text = &edited[fence.region.start..fence.region.end];
+        let mut body: Vec<&str> = text.lines().skip(1).collect();
+        if fence.closed {
+            body.pop();
+        }
+        let last = body.iter().rev().find(|line| !line.trim().is_empty());
+        last.is_some_and(|line| is_missing(line))
+            || body
+                .iter()
+                .any(|line| !line.starts_with('|') && is_missing(line))
+    })
+}
+
+/// Whether `text` holds a rendered fence that `original` does not, or one more often.
+fn gains_rendered_rows(original: &str, text: &str) -> bool {
+    let mut known: BTreeMap<&str, usize> = BTreeMap::new();
+    for fence in rendered_fences(original, Margin::IndentOrQuote) {
+        *known
+            .entry(&original[fence.region.start..fence.region.end])
+            .or_default() += 1;
+    }
+    rendered_fences(text, Margin::IndentOrQuote)
+        .iter()
+        .any(
+            |fence| match known.get_mut(&text[fence.region.start..fence.region.end]) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    false
+                }
+                _ => true,
+            },
+        )
 }
 
 /// The report for a Base region the agent deleted outright.
