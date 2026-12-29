@@ -1017,6 +1017,14 @@ async fn sigterm_with_an_open_sse_stream_exits_with_success() {
         "SIGTERM with an open SSE stream exits within 10 s"
     );
     assert!(exited.unwrap().success(), "the exit is a success");
+    // The stream was ended by the cancellation, not by giving up on it.
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(
+        &mut server.child.stderr.take().expect("stderr is piped"),
+        &mut stderr,
+    )
+    .expect("stderr is readable");
+    assert!(!stderr.contains("grace expired"), "{stderr}");
     drop(stream);
 }
 

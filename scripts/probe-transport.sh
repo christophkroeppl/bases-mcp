@@ -15,7 +15,6 @@ source "$HERE/lib/probe.sh"
 
 probe_init 8793
 WORK="$probe_work"
-BIN="$probe_bin"
 PORT="$probe_port"
 
 # The stdio run: one process, four messages, four answers.
@@ -101,28 +100,35 @@ def result_of(message, side, ident):
     if "result" not in message:
         fail(f"{side} id {ident}: no result (error={message.get('error')!r})")
         return None
+    if not isinstance(message["result"], dict):
+        fail(f"{side} id {ident}: the result is not an object")
+        return None
     return message["result"]
 
 std = stdio_by_id()
 http_by_id = {}
 for ident, path in ((1, "http-init.body"), (2, "http-tools.out"), (3, "http-call.out")):
     message = sse_data(path)
-    if message is not None:
-        http_by_id[ident] = message
+    if message is None:
+        continue
+    # Keyed by the id it carries, not by the one asked for: an answer to another
+    # request must not pass for this one.
+    if message.get("id") != ident:
+        fail(f"http: {path} answers id {message.get('id')!r}, not {ident}")
+    http_by_id[message.get("id")] = message
 
 expected = {1, 2, 3}
 for name, got in (("stdio", std), ("http", http_by_id)):
     if not got:
         fail(f"{name}: captured nothing")
     elif set(got) != expected:
-        fail(f"{name}: ids {sorted(got)} are not the expected {sorted(expected)}")
+        fail(f"{name}: ids {sorted(got, key=str)} are not the expected {sorted(expected)}")
 if std and http_by_id and set(std) != set(http_by_id):
-    fail(f"id sets differ: stdio {sorted(std)} vs http {sorted(http_by_id)}")
+    fail(f"id sets differ: stdio {sorted(std)} vs http {sorted(http_by_id, key=str)}")
 
 std_init = result_of(std.get(1), "stdio", 1)
 http_init = result_of(http_by_id.get(1), "http", 1)
 
-tools_ok = True
 st = result_of(std.get(2), "stdio", 2)
 ht = result_of(http_by_id.get(2), "http", 2)
 if st is not None and ht is not None:
@@ -130,10 +136,8 @@ if st is not None and ht is not None:
     ht_tools = ht.get("tools") if isinstance(ht, dict) else None
     if not isinstance(st_tools, list) or not isinstance(ht_tools, list):
         fail("tools/list: result has no tools array on one side")
-        tools_ok = False
     elif [t.get("name") for t in st_tools] != [t.get("name") for t in ht_tools]:
         fail("tool names/order differ")
-        tools_ok = False
     else:
         for a, b in zip(st_tools, ht_tools):
             if a.get("inputSchema") != b.get("inputSchema"):

@@ -85,13 +85,6 @@ WT="$BARE_ROOT/main"
 HOOK_OUT="$TROOT/hook.out"
 HOOK_STATUS=0
 
-git_supports_relative_worktrees() {
-	local version
-	version="$(git --version 2>/dev/null | awk '{print $3}')"
-	[[ -n "$version" ]] || return 1
-	[[ "$(printf '2.48\n%s\n' "$version" | sort -V | head -n 1)" == "2.48" ]]
-}
-
 build_hook_repo() {
 	local dest="$1" relative="${2:-0}"
 	mkdir -p "$dest/repo"
@@ -103,16 +96,10 @@ build_hook_repo() {
 	git -C "$seed" add . >/dev/null 2>&1 || return 1
 	git -C "$seed" commit -qm seed >/dev/null 2>&1 || return 1
 	git -C "$seed" push -q "$dest/repo/.git" 'HEAD:refs/heads/main' >/dev/null 2>&1 || return 1
-	if [[ "$relative" == "1" ]] && git_supports_relative_worktrees; then
-		if ! git -c worktree.useRelativePaths=true --git-dir="$dest/repo/.git" worktree add --relative-paths "$dest/repo/main" main >/dev/null 2>&1; then
-			git --git-dir="$dest/repo/.git" worktree add "$dest/repo/main" main >/dev/null 2>&1 || return 1
-		fi
-		local meta_gitdir="$dest/repo/.git/worktrees/main/gitdir"
-		if [[ "$(cat "$meta_gitdir" 2>/dev/null)" == /* ]]; then
-			printf '../../main/.git\n' >"$meta_gitdir"
-		fi
-	else
-		git --git-dir="$dest/repo/.git" worktree add "$dest/repo/main" main >/dev/null 2>&1 || return 1
+	git --git-dir="$dest/repo/.git" worktree add "$dest/repo/main" main >/dev/null 2>&1 || return 1
+	# Written by hand, as git only writes relative paths from 2.48 on.
+	if [[ "$relative" == "1" ]]; then
+		printf '../../../main/.git\n' >"$dest/repo/.git/worktrees/main/gitdir"
 	fi
 }
 
@@ -187,7 +174,7 @@ hook_dotgit_to() {
 JSON
 	run_hook
 	assert_hook_status_zero || return 1
-	assert_contains "$HOOK_OUT" ".git" || return 1
+	assert_contains "$HOOK_OUT" "is .git or inside it" || return 1
 	assert_absent "$BARE_GIT/evil" || return 1
 }
 
@@ -205,6 +192,16 @@ JSON
 	assert_eq "$(readlink "$BARE_ROOT/sub/nested.md")" "../main/CONTEXT.md" || return 1
 	assert_eq "$(cat "$BARE_ROOT/sub/nested.md")" "context" || return 1
 	no_tmp_links_left || return 1
+}
+
+hook_nested_from_lands_at_the_root() {
+	reset_hook_root
+	mkdir -p "$WT/docs"
+	echo nested >"$WT/docs/nested.md"
+	echo '{"links": [{"from": "docs/nested.md"}]}' >"$WT/.wt-symlinks.json"
+	run_hook
+	assert_hook_status_zero || return 1
+	assert_eq "$(readlink "$BARE_ROOT/nested.md")" "main/docs/nested.md" || return 1
 }
 
 hook_nested_parent_missing() {
@@ -267,6 +264,20 @@ JSON
 	assert_absent "$BARE_GIT/hooks/post-merge" || return 1
 }
 
+hook_control_character_and_nested_git() {
+	reset_hook_root
+	cat >"$WT/.wt-symlinks.json" <<'JSON'
+{"links": [{"from": "CONTEXT.md", "to": ".\u0000./escape"}, {"from": "CONTEXT.md", "to": "sub/.git"}, {"from": ".git", "to": "evil"}]}
+JSON
+	mkdir -p "$BARE_ROOT/sub"
+	run_hook
+	assert_hook_status_zero || return 1
+	assert_contains "$HOOK_OUT" "control character" || return 1
+	assert_absent "$HOOK_DEST/escape" || return 1
+	assert_absent "$BARE_ROOT/sub/.git" || return 1
+	assert_absent "$BARE_ROOT/evil" || return 1
+}
+
 hook_real_file_left_alone() {
 	reset_hook_root
 	printf 'mine\n' >"$BARE_ROOT/REAL.md"
@@ -318,10 +329,12 @@ case_run hook-absolute-from hook_absolute_from
 case_run hook-dotdot-to hook_dotdot_to
 case_run hook-dotgit-to hook_dotgit_to
 case_run hook-nested-to hook_nested_to
+case_run hook-nested-from-lands-at-the-root hook_nested_from_lands_at_the_root
 case_run hook-nested-parent-missing hook_nested_parent_missing
 case_run hook-from-escapes-worktree hook_from_escapes_worktree
 case_run hook-atomic-replace-and-unchanged hook_atomic_replace_and_unchanged
 case_run hook-parent-symlinked-into-git hook_parent_symlinked_into_git
+case_run hook-control-character-and-nested-git hook_control_character_and_nested_git
 case_run hook-real-file-left-alone hook_real_file_left_alone
 case_run hook-relative-gitdir hook_relative_gitdir
 
@@ -348,6 +361,7 @@ check_versions_match() {
 [package]
 name = "bases-mcp"
 rust-version = "1.99"
+# version = "9.9.9"
 version="0.1.0" # pinned
 EOF
 	cat >"$dir/Cargo.lock" <<'EOF'
@@ -522,7 +536,7 @@ make_container_toolbin() {
 	local dir="$1" with_helpers="${2:-0}"
 	mkdir -p "$dir"
 	local tool
-	for tool in bash awk dirname basename cat head sort grep sed tr timeout env uname; do
+	for tool in bash awk dirname basename cat head sort grep sed tr timeout env; do
 		if command -v "$tool" >/dev/null 2>&1; then
 			ln -sf "$(command -v "$tool")" "$dir/$tool"
 		fi
@@ -540,11 +554,12 @@ EOF
 echo "stub podman must not be reached" >&2
 exit 99
 EOF
+	printf '#!/usr/bin/env bash\necho Linux\n' >"$dir/uname"
 	if [[ "$with_helpers" == "1" ]]; then
 		printf '#!/usr/bin/env bash\nexit 0\n' >"$dir/newuidmap"
 		printf '#!/usr/bin/env bash\nexit 0\n' >"$dir/newgidmap"
 	fi
-	chmod +x "$dir/id" "$dir/podman" "$dir/newuidmap" "$dir/newgidmap" 2>/dev/null
+	chmod +x "$dir/id" "$dir/podman" "$dir/uname" "$dir/newuidmap" "$dir/newgidmap" 2>/dev/null
 	return 0
 }
 
@@ -563,23 +578,28 @@ container_without_newuidmap() {
 	assert_contains "$out" "keep-id" || return 1
 }
 
-container_without_subuid_entry() {
-	local toolbin="$TROOT/container-bin-subuid"
-	make_container_toolbin "$toolbin" 1
-	local empty_subuid="$TROOT/subuid.empty"
-	: >"$empty_subuid"
-	local out="$TROOT/container-subuid.out"
+container_without_subid_entry() {
+	local toolbin="$TROOT/container-bin-subid" etc="$TROOT/subid-etc" out="$TROOT/container-subid.out"
 	local status=0
-	PATH="$toolbin" BASES_MCP_SUBUID_FILE="$empty_subuid" "$BASH" "$ROOT/scripts/container-suite.sh" >"$out" 2>&1 || status=$?
-	assert_eq "$status" "1" || {
-		sed -n '1,40p' "$out" >&2; return 1
-	}
-	assert_contains "$out" "subuid entry for testuser" || return 1
-	assert_contains "$out" "getsubids" || return 1
+	make_container_toolbin "$toolbin" 1
+	mkdir -p "$etc"
+	PATH="$toolbin" BASES_MCP_SUBID_DIR="$etc" "$BASH" "$ROOT/scripts/container-suite.sh" >"$out" 2>&1 || status=$?
+	assert_eq "$status" "1" || return 1
+	assert_contains "$out" "needs a subuid entry for testuser" || return 1
+	# Half a mapping is no mapping.
+	echo "testuser:100000:65536" >"$etc/subuid"
+	status=0
+	PATH="$toolbin" BASES_MCP_SUBID_DIR="$etc" "$BASH" "$ROOT/scripts/container-suite.sh" >"$out" 2>&1 || status=$?
+	assert_eq "$status" "1" || return 1
+	assert_contains "$out" "needs a subgid entry for testuser" || return 1
+	# With both, the script gets as far as podman.
+	echo "1000:100000:65536" >"$etc/subgid"
+	PATH="$toolbin" BASES_MCP_SUBID_DIR="$etc" "$BASH" "$ROOT/scripts/container-suite.sh" >"$out" 2>&1
+	assert_contains "$out" "stub podman must not be reached" || return 1
 }
 
 case_run container-suite-without-newuidmap container_without_newuidmap
-case_run container-suite-without-subuid-entry container_without_subuid_entry
+case_run container-suite-without-subid-entry container_without_subid_entry
 
 # ── parity-if-up ─────────────────────────────────────────────────────
 
@@ -639,14 +659,21 @@ make_probe_stub() {
 	local dir="$1" mode="$2"
 	mkdir -p "$dir/debug"
 	cat >"$dir/stubserver.py" <<'PY'
+import json
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class Handler(BaseHTTPRequestHandler):
     def _empty(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
+        body = self.rfile.read(length) if length else b"{}"
+        if len(sys.argv) > 2:
+            answer = {"jsonrpc": "2.0", "id": json.loads(body).get("id"), "error": {"code": -32601, "message": "no"}}
+            self.send_response(200)
+            self.send_header("Mcp-Session-Id", "stub")
+            self.end_headers()
+            self.wfile.write(b"data: " + json.dumps(answer).encode() + b"\n\n")
+            return
         self.send_response(204)
         self.end_headers()
     do_POST = _empty
@@ -672,6 +699,19 @@ case "\$mode" in
 	exits)
 		echo "stub boom" >&2
 		exit 3
+		;;
+	exits-http)
+		if [[ "\$transport" == "http" ]]; then echo "stub boom" >&2; exit 3; else exit 0; fi
+		;;
+	errors)
+		if [[ "\$transport" == "http" ]]; then
+			here="\$(cd "\$(dirname "\$0")/.." && pwd)"
+			exec python3 "\$here/stubserver.py" "\${MCP_HTTP_PORT:-8765}" errors
+		fi
+		python3 -c 'import json,sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" in m: print(json.dumps({"jsonrpc":"2.0","id":m["id"],"error":{"code":-32601,"message":"no"}}))'
 		;;
 	never)
 		if [[ "\$transport" == "http" ]]; then exec sleep 30; else exit 0; fi
@@ -705,6 +745,30 @@ probe_server_exits_at_once() {
 	}
 	assert_contains "$out" "FAIL" || return 1
 	assert_contains "$out" "stub boom" || return 1
+}
+
+probe_http_server_exits_at_once() {
+	local stubdir="$TROOT/probe-exits-http" out="$TROOT/probe-exits-http.out" status=0
+	make_probe_stub "$stubdir" exits-http
+	run_probe probe-transport.sh "$stubdir" "$(free_port)" 10 "$out" || status=$?
+	[[ "$status" -ne 0 ]] || return 1
+	assert_contains "$out" "exited before it was ready" || return 1
+	assert_contains "$out" "stub boom" || return 1
+}
+
+# Both sides agree, on the wrong thing: no tool ran.
+probe_agreeing_errors_fail() {
+	local stubdir="$TROOT/probe-errors" out="$TROOT/probe-errors.out" script status
+	make_probe_stub "$stubdir" errors
+	for script in probe-tool-bodies.sh probe-transport.sh; do
+		status=0
+		run_probe "$script" "$stubdir" "$(free_port)" 10 "$out" || status=$?
+		[[ "$status" -ne 0 ]] || {
+			sed -n '1,30p' "$out" >&2
+			return 1
+		}
+		assert_contains "$out" "no result" || return 1
+	done
 }
 
 probe_server_never_listens() {
@@ -780,6 +844,8 @@ PY
 }
 
 case_run probe-server-exits-at-once probe_server_exits_at_once
+case_run probe-http-server-exits-at-once probe_http_server_exits_at_once
+case_run probe-agreeing-errors-fail probe_agreeing_errors_fail
 case_run probe-server-never-listens probe_server_never_listens
 case_run probe-server-answers-nothing probe_server_answers_nothing
 case_run probe-occupied-port-refused probe_occupied_port_refused

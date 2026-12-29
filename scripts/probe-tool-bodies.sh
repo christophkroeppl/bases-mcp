@@ -120,7 +120,9 @@ for id in sorted(expected):
     else:
         result = s.get("result") if isinstance(s, dict) else None
         if not isinstance(result, dict):
-            print(f"id {id}: identical (error={s.get('error')!r})" if isinstance(s, dict) else f"id {id}: identical")
+            # A failed tool still answers with a result. A protocol error on both
+            # sides means that no tool ran, and agreeing on that proves nothing.
+            fail(f"id {id}: no result on either side (error={s.get('error')!r})")
             continue
         content = result.get("structuredContent")
         summary = content.get("health", "?") if isinstance(content, dict) else "?"

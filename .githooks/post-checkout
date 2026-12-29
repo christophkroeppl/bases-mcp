@@ -121,8 +121,9 @@ def valid_path(path, link, label):
     if not isinstance(path, str) or not path:
         reject(link, f"{label} {path!r} is empty or not a string")
         return False
-    if "\n" in path or "\r" in path or "\t" in path:
-        reject(link, f"{label} {path!r} contains a newline or tab")
+    # NUL above all: bash drops it, so ".\0." would pass here and be ".." there.
+    if any(ord(char) < 32 or ord(char) == 127 for char in path):
+        reject(link, f"{label} {path!r} contains a control character")
         return False
     if path.startswith("/"):
         reject(link, f"{label} {path!r} is an absolute path")
@@ -133,6 +134,9 @@ def valid_path(path, link, label):
         return False
     if ".." in parts:
         reject(link, f"{label} {path!r} contains a '..' component")
+        return False
+    if ".git" in parts:
+        reject(link, f"{label} {path!r} is .git or inside it")
         return False
     return True
 
@@ -150,13 +154,11 @@ for link in data.get("links") or []:
     if "to" in link and link.get("to") is not None:
         dst = link.get("to")
     else:
-        dst = src
+        # The manifest schema promises the basename.
+        dst = src.rsplit("/", 1)[-1] if isinstance(src, str) else src
     if not valid_path(src, link, "'from'"):
         continue
     if not valid_path(dst, link, "'to'"):
-        continue
-    if dst == ".git" or dst.startswith(".git/"):
-        reject(link, f"'to' {dst!r} is .git or inside it")
         continue
     print(f"{src}\t{dst}")
 PY
@@ -176,10 +178,6 @@ BARE_ROOT_RESOLVED=$(realpath "$BARE_ROOT" 2>/dev/null) || BARE_ROOT_RESOLVED="$
 changed=0
 while IFS=$'\t' read -r src dst; do
   [[ -n "$src" && -n "$dst" ]] || continue
-  if [[ "$dst" == ".git" || "$dst" == ".git/"* ]]; then
-    log "manifest 'to' '$dst' is .git or inside it — skipping"
-    continue
-  fi
   if [[ ! -e "$PRIMARY_WT/$src" && ! -L "$PRIMARY_WT/$src" ]]; then
     log "manifest names '$src' but $PRIMARY_WT has no such file — skipping $dst"
     continue

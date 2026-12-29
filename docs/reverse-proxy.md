@@ -308,12 +308,12 @@ what stops a single late keep-alive from closing a session that is still live.
 
 ## Timeouts and connection limits belong at the edge
 
-**The listener has no connection-level limits.** There is no header-read, body-read
-or request timeout, no connection cap and no rate limit in `src/`, and no knob to set
+**The listener has no connection-level limits.** There is no header-read or
+request timeout, no connection cap and no rate limit in `src/`, and no knob to set
 one. An unauthenticated client that opens connections and dribbles headers
 holds them indefinitely, which is a slowloris / file-descriptor exhaustion exposure.
 
-What the server does bound is the request body (4 MiB), the number of open sessions
+What the server does bound is the request body (4 MiB, sent within 60 seconds), the number of open sessions
 (256) and an idle session's life (5 minutes); see "Limits of the listener" in
 `docs/tooling.md`. A body limit in the proxy must therefore be **at least** 4 MiB, or a
 large `write_note` fails at the proxy — nginx's `client_max_body_size` defaults to 1 MiB.

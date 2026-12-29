@@ -17,7 +17,7 @@ read_manifest_version() {
 	awk '
         /^\[package\]/ { in_package = 1; next }
         /^\[/          { in_package = 0 }
-        in_package && match($0, /(^|[[:space:]])version[[:space:]]*=[[:space:]]*"[^"]*"/) {
+        in_package && match($0, /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]*"/) {
             line = substr($0, RSTART, RLENGTH)
             sub(/^[^"]*"/, "", line)
             sub(/"$/, "", line)
@@ -31,7 +31,7 @@ read_lock_version() {
 	awk '
         /^\[\[package\]\]/ { found = 0; next }
         /^name[[:space:]]*=[[:space:]]*"bases-mcp"/ { found = 1; next }
-        found && match($0, /(^|[[:space:]])version[[:space:]]*=[[:space:]]*"[^"]*"/) {
+        found && match($0, /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]*"/) {
             line = substr($0, RSTART, RLENGTH)
             sub(/^[^"]*"/, "", line)
             sub(/"$/, "", line)

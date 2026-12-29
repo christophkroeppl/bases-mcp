@@ -41,6 +41,12 @@ pub const SESSION_IDLE: Duration = Duration::from_secs(5 * 60);
 /// closing them could grow the manager without bound; see [`router`].
 pub const MAX_SESSIONS: usize = 256;
 
+/// How long a client may take to send one request body.
+///
+/// Enough for the largest body over a slow link. Without it a request that never
+/// finishes is held for as long as its socket stays open.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A variable read lossily, so a non-UTF-8 value reaches the refusals
 /// naming it instead of looking unset — `std::env::var` errs on one, and
 /// treating that as absent would silently serve the default.
@@ -244,9 +250,54 @@ where
     S: rmcp::ServerHandler + Send + 'static,
 {
     let state = Arc::new(SessionCapState::new(manager, max_sessions));
+    // The last layer runs first: a body has arrived in full before its request
+    // takes a session slot, so an unfinished one cannot hold a slot.
     axum::Router::new()
         .nest_service(HTTP_PATH, service)
         .layer(axum::middleware::from_fn_with_state(state, cap_sessions))
+        .layer(axum::middleware::from_fn_with_state(
+            BODY_TIMEOUT,
+            read_body,
+        ))
+}
+
+/// Read a POST body in full, within a size and a time.
+async fn read_body(
+    axum::extract::State(within): axum::extract::State<Duration>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.method() != http::Method::POST {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let read = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES);
+    match tokio::time::timeout(within, read).await {
+        Ok(Ok(bytes)) => {
+            let request = axum::extract::Request::from_parts(parts, bytes.into());
+            next.run(request).await
+        }
+        // The other way to fail is a client that hung up, which reads no answer.
+        Ok(Err(_)) => refuse(
+            http::StatusCode::PAYLOAD_TOO_LARGE,
+            "the request body is over 4 MiB\n",
+        ),
+        Err(_) => refuse(
+            http::StatusCode::REQUEST_TIMEOUT,
+            "the request body did not arrive in time\n",
+        ),
+    }
+}
+
+/// A one-line plain-text refusal.
+fn refuse(status: http::StatusCode, message: &'static str) -> axum::response::Response {
+    let mut response = axum::response::Response::new(message.into());
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
 }
 
 async fn cap_sessions(
@@ -271,12 +322,15 @@ async fn cap_sessions(
     let sessions = state.manager.sessions.read().await.len();
     let in_flight = state.in_flight.load(Ordering::SeqCst);
     if sessions + in_flight > state.max {
-        return axum::response::Response::builder()
-            .status(http::StatusCode::SERVICE_UNAVAILABLE)
-            .header(http::header::RETRY_AFTER, "30")
-            .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(axum::body::Body::from("too many sessions; retry later\n"))
-            .expect("a refusal response builds");
+        let mut response = refuse(
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "too many sessions; retry later\n",
+        );
+        response.headers_mut().insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("30"),
+        );
+        return response;
     }
     next.run(request).await
 }
@@ -534,6 +588,31 @@ mod tests {
             Some(SESSION_IDLE),
             "the idle timeout reaches the session config"
         );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_never_finishes_is_refused_in_time() {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route("/", axum::routing::post(|| async { "reached" }))
+            .layer(axum::middleware::from_fn_with_state(
+                Duration::from_millis(50),
+                read_body,
+            ));
+        let post = |body| {
+            axum::extract::Request::builder()
+                .method("POST")
+                .uri("/")
+                .body(body)
+                .expect("a request builds")
+        };
+        let stalled = axum::body::Body::from_stream(futures::stream::pending::<
+            Result<&'static [u8], std::io::Error>,
+        >());
+        let response = app.clone().oneshot(post(stalled)).await.expect("answers");
+        assert_eq!(response.status(), http::StatusCode::REQUEST_TIMEOUT);
+        let response = app.oneshot(post("done".into())).await.expect("answers");
+        assert_eq!(response.status(), http::StatusCode::OK);
     }
 
     #[test]

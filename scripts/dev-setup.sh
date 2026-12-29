@@ -11,6 +11,15 @@
 # testing vault is not registered.
 set -uo pipefail
 
+# A wedged CLI must not hang this script. macOS has no `timeout`; there, wait.
+bounded() {
+	if command -v timeout >/dev/null 2>&1; then
+		timeout 20 "$@"
+	else
+		"$@"
+	fi
+}
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 vault_path="$repo_root/test/vault"
 obsidian_bin="${OBSIDIAN_BIN:-obsidian}"
@@ -31,14 +40,14 @@ echo
 
 cli_found=""
 if [[ "$obsidian_bin" == */* ]]; then
-	[[ -x "$obsidian_bin" ]] && cli_found="$obsidian_bin"
+	[[ -f "$obsidian_bin" && -x "$obsidian_bin" ]] && cli_found="$obsidian_bin"
 else
 	cli_found="$(command -v "$obsidian_bin" 2>/dev/null || true)"
 fi
 
 if [[ -n "$cli_found" ]]; then
 	echo "  CLI binary    $cli_found"
-	echo "  CLI version   $("$obsidian_bin" version 2>/dev/null || echo 'unavailable')"
+	echo "  CLI version   $(bounded "$obsidian_bin" version 2>/dev/null || echo 'unavailable')"
 else
 	echo "  CLI binary    NOT FOUND"
 	echo
@@ -52,7 +61,7 @@ fi
 # pipe would hide the exit status behind the last command in it.
 vaults_output=""
 vaults_status=0
-vaults_output="$(timeout 20 "$obsidian_bin" vaults 2>&1)" || vaults_status=$?
+vaults_output="$(bounded "$obsidian_bin" vaults 2>&1)" || vaults_status=$?
 
 # The CLI exits 0 with a dead bridge and prints an error line, so the exit
 # status alone cannot tell a failed query from an empty vault list.

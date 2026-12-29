@@ -199,6 +199,7 @@ What the server bounds by itself, all of it fixed in `src/transport.rs`:
 | Limit | Value | What the client sees |
 |---|---|---|
 | Request body | 4 MiB | `413 Payload Too Large` |
+| Time to send the body | 60 seconds | `408 Request Timeout` |
 | Open sessions | 256 | `503` with `Retry-After`, for a `POST` that carries no `Mcp-Session-Id` |
 | Idle session | closed after 5 minutes without a message | `404` on the next request; an MCP client then sends `initialize` again |
 | Shutdown | open requests get 3 seconds, then streams are closed | the stream ends |
@@ -208,7 +209,7 @@ sends every 15 seconds are not messages. A sessionless request still being answe
 towards the 256, so a burst of `initialize` cannot overshoot it.
 
 What it does **not** bound: requests per second, connections, and how long a client may
-take to send its headers or body. There is no rate limit, and 256 idle sessions opened by one
+take to send its headers. There is no rate limit, and 256 idle sessions opened by one
 caller lock out every new one until they expire. All of that belongs to the proxy in
 front of it; `docs/reverse-proxy.md` has the settings.
 

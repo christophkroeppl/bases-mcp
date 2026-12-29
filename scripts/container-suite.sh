@@ -43,25 +43,21 @@ if [[ "$(uname -s)" == "Linux" && "$(id -u)" != "0" ]]; then
 	if [[ "${#missing_helpers[@]}" -ne 0 ]]; then
 		die "rootless podman needs newuidmap and newgidmap to map more than one uid. Not on PATH: ${missing_helpers[*]}. The image creates uid 1000 and apt drops privileges, so neither the build nor --userns=keep-id can work without them. Install the distribution's uidmap (Debian/Ubuntu) or shadow-utils (Fedora) package and make sure /etc/subuid and /etc/subgid have an entry for $current_user."
 	fi
-	subuid_file="${BASES_MCP_SUBUID_FILE:-/etc/subuid}"
-	has_subuid_entry=0
-	if [[ -f "$subuid_file" ]] && awk -F: -v user="$current_user" -v uid="$current_uid" '$1 == user || $1 == uid { found = 1 } END { exit !found }' "$subuid_file"; then
-		has_subuid_entry=1
-	fi
-	if [[ "$has_subuid_entry" -eq 0 ]]; then
-		getsubids_says_yes=0
-		if command -v getsubids >/dev/null 2>&1; then
-			getsubids_out="$(getsubids "$current_user" 2>/dev/null || true)"
-			[[ -n "$getsubids_out" ]] && getsubids_says_yes=1
-			if [[ "$getsubids_says_yes" -eq 0 ]]; then
-				getsubids_out="$(getsubids "$current_uid" 2>/dev/null || true)"
-				[[ -n "$getsubids_out" ]] && getsubids_says_yes=1
-			fi
-		fi
-		if [[ "$getsubids_says_yes" -eq 0 ]]; then
-			die "rootless podman needs a subuid entry for $current_user (uid $current_uid): none was found in $subuid_file, and getsubids does not provide sub-ids either (entries may come from NSS, which is why getsubids was asked). Add one, e.g. sudo usermod --add-subuids 100000-165535 $current_user and sudo usermod --add-subgids 100000-165535 $current_user, and make sure the matching entry exists in /etc/subgid too."
-		fi
-	fi
+	# Entries may also come from NSS, which only getsubids can see.
+	has_subids() {
+		local file="$1" flag="${2:-}"
+		awk -F: -v user="$current_user" -v uid="$current_uid" \
+			'$1 == user || $1 == uid { found = 1 } END { exit !found }' "$file" 2>/dev/null && return
+		command -v getsubids >/dev/null 2>&1 || return
+		[[ -n "$(getsubids $flag "$current_user" 2>/dev/null)" ]]
+	}
+	for kind in subuid subgid; do
+		file="${BASES_MCP_SUBID_DIR:-/etc}/$kind"
+		flag=""
+		[[ "$kind" == subgid ]] && flag=-g
+		has_subids "$file" "$flag" ||
+			die "rootless podman needs a $kind entry for $current_user (uid $current_uid): there is none in $file, and getsubids knows none either. Add one, e.g. sudo usermod --add-${kind}s 100000-165535 $current_user"
+	done
 fi
 
 podman_cmd=(podman)
@@ -72,7 +68,7 @@ build() { "$@" build -f Containerfile -t "$image" . >&2; }
 starts() { "$@" run --rm --entrypoint /bin/true "$image" >/dev/null 2>&1; }
 run_cells() {
 	BASES_MCP_CONTAINER_IMAGE="$image" \
-		BASES_MCP_CONTAINER_RUNTIME="$1" \
+	BASES_MCP_CONTAINER_RUNTIME="$1" \
 		cargo test --test container_matrix -- --ignored --test-threads=1
 }
 

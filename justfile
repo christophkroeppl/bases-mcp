@@ -34,6 +34,7 @@ check-all:
     cargo clippy --all-targets -- -D warnings
     cargo test --features parity --all-targets -- --test-threads=1
     @just check-versions
+    @just test-scripts
 
 # -- test tiers --------------------------------------------------------------
 
