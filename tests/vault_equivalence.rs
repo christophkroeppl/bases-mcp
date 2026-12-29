@@ -51,7 +51,7 @@ use bases_mcp::error::BasesError;
 use bases_mcp::value::BasesValue;
 use bases_mcp::vault::{
     FileStat, FsVaultSource, PathIndex, SourceKind, Vault, VaultSource, coerce_frontmatter,
-    content_hash, fold_key, is_indexable, match_path, points_at,
+    content_hash, fold_key, is_indexable, match_path,
 };
 use common::manifest::assert_vault_matches_manifest;
 use common::memory::{
@@ -1184,7 +1184,7 @@ fn file_links_carry_embeds_too_and_a_base_region_is_not_a_backlink() {
         vault
             .backlinks_for("Root Project.md")
             .iter()
-            .all(|source| { source != &BasesValue::String("Root Project.md".to_string()) })
+            .all(|source| source.link_target() != Some("Root Project.md"))
     );
 }
 
@@ -1214,8 +1214,6 @@ fn file_links_keeps_every_distinct_link() {
         ]
     );
 
-    // A repeated link is still one link: `dedupe` is what the original reached
-    // for, and the fix is to key it on the link's own text rather than to drop it.
     assert_eq!(vault.links_for("Root Ticket.md").len(), 1);
 }
 
@@ -1228,13 +1226,11 @@ fn file_links_carry_the_resolved_target_so_link_identity_comparison_works() {
     let links = vault.links_for("Tickets/Fix login redirect.md");
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].link_target(), Some("Projects/SomeProject.md"));
-    assert_eq!(links[0].to_display_string(), "[[SomeProject]]");
+    assert_eq!(links[0].to_display_string(), "[[SomeProject|SomeProject]]");
 }
 
 #[test]
-fn file_links_includes_a_body_link_and_a_frontmatter_link_without_duplicating_them() {
-    // One link from the body and one from `project`, which is the same note, so
-    // the list has one element and the element is a LINK rather than a string.
+fn file_links_includes_a_frontmatter_link_as_a_link() {
     let vault = loaded();
     let links = vault.links_for("Root Ticket.md");
     assert_eq!(links.len(), 1);
@@ -1251,23 +1247,28 @@ fn file_backlinks_are_the_notes_that_link_here_in_both_directions() {
     // Every ticket links its project, and the project hosts their base, so the
     // vault has backlinks in both directions.
     let vault = loaded();
+    let backlink = |path: &str, title: &str| BasesValue::Link {
+        target: path.to_string(),
+        display: Some(title.to_string()),
+        resolved: Some(path.to_string()),
+    };
     assert_eq!(
         vault.backlinks_for("Root Project.md"),
-        [BasesValue::String("Root Ticket.md".to_string())]
+        [backlink("Root Ticket.md", "Root Ticket")]
     );
     let project_backlinks = vault.backlinks_for("Projects/SomeProject.md");
     assert_eq!(
         project_backlinks,
         [
-            BasesValue::String("Tickets/Add offline mode.md".to_string()),
-            BasesValue::String("Tickets/Fix login redirect.md".to_string()),
+            backlink("Tickets/Add offline mode.md", "Add offline mode"),
+            backlink("Tickets/Fix login redirect.md", "Fix login redirect"),
         ]
     );
-    // A host note is not its own backlink, even though it embeds a base.
     assert!(
         !vault
             .backlinks_for("Root Project.md")
-            .contains(&BasesValue::String("Root Project.md".to_string()))
+            .iter()
+            .any(|value| value.link_target() == Some("Root Project.md"))
     );
 }
 
@@ -1487,35 +1488,6 @@ fn a_markdown_link_property_stays_a_string_and_a_url_property_becomes_a_url() {
 fn a_vault_rooted_at_the_filesystem_root_is_refused() {
     let error = FsVaultSource::new("/").expect_err("`/` is not a vault");
     assert!(error.message().contains("filesystem root"), "{error}");
-}
-
-/// `points_at` is the link-equality rule the docs state as "equivalent as long
-/// as they point to the same file": equal, or one is a PATH-SUFFIX of the other
-/// with a separator at the join, compared folded and without extensions.
-#[test]
-fn points_at_accepts_a_bare_name_a_path_and_either_extension() {
-    for (link, path) in [
-        ("SomeProject", "Projects/SomeProject.md"),
-        ("SomeProject.md", "Projects/SomeProject.md"),
-        ("Projects/SomeProject", "Projects/SomeProject.md"),
-        ("Projects/SomeProject.md", "SomeProject"),
-        ("SomeProject.md", "projects/someproject"),
-        ("SÓMEPROJECT", "Projects/SomeProject.md"),
-    ] {
-        assert!(points_at(link, path), "{link} should point at {path}");
-    }
-}
-
-#[test]
-fn points_at_refuses_a_name_that_is_only_a_prefix_of_the_path() {
-    // The separator is what makes it a path rather than a longer word: `Some` does
-    // not name `Projects/SomeProject.md`.
-    assert!(!points_at("Some", "Projects/SomeProject.md"));
-    assert!(!points_at(
-        "Projects/SomeProject",
-        "Projects/OtherProject.md"
-    ));
-    assert!(!points_at("SomeProjectX", "Projects/SomeProject.md"));
 }
 
 /// A symlink inside the vault must not become a write outside it.

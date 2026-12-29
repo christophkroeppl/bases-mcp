@@ -65,6 +65,7 @@ fn view(view_type: &str) -> BaseView {
         filters: None,
         order: Some(vec!["file.name".to_string(), "status".to_string()]),
         group_by: None,
+        group_order: None,
         sort: None,
         summaries: None,
         extra: Mapping::new(),

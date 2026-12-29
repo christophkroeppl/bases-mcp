@@ -459,9 +459,11 @@ impl Resolver {
             .backlinks_for(&resolved)
             .iter()
             .filter_map(|value| match value {
-                BasesValue::String(path) => Some(Backlink {
-                    path: path.clone(),
-                    title: title_of(path),
+                BasesValue::Link {
+                    target, display, ..
+                } => Some(Backlink {
+                    path: target.clone(),
+                    title: display.clone().unwrap_or_else(|| title_of(target)),
                 }),
                 _ => None,
             })

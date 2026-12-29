@@ -191,7 +191,7 @@ fn a_sort_over_mixed_values_is_total_and_keeps_nulls_last() {
 
 #[test]
 fn a_group_keeps_the_order_the_view_sorted_into() {
-    let base = "filters: 'file.ext == \"md\"'\nviews:\n  - type: table\n    name: V\n    order: [file.name]\n    groupBy: {property: g}\n    sort:\n      - {property: n, direction: DESC}\n";
+    let base = "filters: 'file.ext == \"md\"'\nviews:\n  - type: table\n    name: V\n    order: [file.name]\n    groupBy: {property: g, direction: ASC}\n    sort:\n      - {property: n, direction: DESC}\n";
     let (_dir, resolver) = vault(&[
         ("T.base", base),
         ("a.md", "---\ng: x\nn: 1\n---\n"),

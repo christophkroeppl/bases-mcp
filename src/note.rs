@@ -563,15 +563,19 @@ fn yaml_properties(value: &Yaml) -> Properties {
         .iter()
         .map(|(key, item)| {
             let key = yaml_key(key);
-            let value = yaml_value(item);
-            let value = if key.eq_ignore_ascii_case("tags") {
-                tag_list(value)
-            } else {
-                value
-            };
-            (key, value)
+            (key.clone(), yaml_property_value(&key, item))
         })
         .collect()
+}
+
+/// One property value, which its KEY can type: `tags` holds tags.
+pub(crate) fn yaml_property_value(key: &str, value: &Yaml) -> BasesValue {
+    let value = yaml_value(value);
+    if key.eq_ignore_ascii_case("tags") {
+        tag_list(value)
+    } else {
+        value
+    }
 }
 
 /// A `tags` property as Obsidian types it: a list of tags.
@@ -899,7 +903,7 @@ pub fn extract_links(text: &str) -> Vec<WikiLink> {
         // A markdown href is a URL, so `My%20Note.md` names `My Note.md`.
         let target = percent_decode(target);
         out.push(WikiLink {
-            target: target.strip_suffix(".md").unwrap_or(&target).to_string(),
+            target: target.to_string(),
             subpath,
             display: caps
                 .get(1)

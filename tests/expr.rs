@@ -73,9 +73,19 @@ fn make_ctx(options: Option<AccessorsOptions>) -> EvalContext {
         mtime: Arc::new(move || mtime.clone()),
         size: Arc::new(|| 42),
         tasks: Arc::new(Vec::new),
-        resolve: Arc::new(|target: &str| {
-            Some(FileValue::new(target.to_string(), accessors_shim()))
-        }),
+        resolve: {
+            let known = opts.links.clone();
+            Arc::new(move |target: &str| {
+                let found = known.iter().find(|path| {
+                    let bare = path.strip_suffix(".md").unwrap_or(path);
+                    bare == target || bare.rsplit('/').next() == Some(target)
+                });
+                Some(FileValue::new(
+                    found.map_or_else(|| target.to_string(), String::clone),
+                    accessors_shim(),
+                ))
+            })
+        },
         links_to: Arc::new(|_: &str| false),
     };
     let file = FileValue::new(

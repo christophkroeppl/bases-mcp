@@ -13,6 +13,7 @@
 //!     reference another ([`query::order_formulas`]);
 //!   - an unsorted view orders by `file.name`, not by path ([`query::query_base`]).
 
+pub mod group;
 pub mod parse;
 pub mod query;
 

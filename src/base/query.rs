@@ -25,6 +25,7 @@ use crate::value::{BasesDate, BasesValue};
 use crate::vault::Vault;
 use crate::vault::source::BASE_EXT;
 
+use super::group::{apply_limit, group_order_index, group_rows, typed_group_order};
 use super::parse::{BaseFile, BaseView, Direction, FilterNode, SortEntry, select_view};
 
 /// One note that matched, with everything the pipeline computed for it.
@@ -159,8 +160,6 @@ pub fn query_base(
         });
     }
 
-    let total = rows.len();
-
     // Cache the property values each row needs, after filtering: a note that
     // matched nothing never pays for them.
     let needed = collect_properties(base, view);
@@ -177,26 +176,38 @@ pub fn query_base(
         }
     }
 
+    // `groupOrder` is a filter as much as an order: a row whose group is not
+    // listed is not in the view, so it goes before the count and the limit.
+    let resolve = |target: &str| vault.resolve(target);
+    let group_order = view
+        .group_by
+        .as_ref()
+        .zip(view.group_order.as_ref())
+        .map(|(group, keys)| typed_group_order(&group.property, keys));
+    if let (Some(group), Some(keys)) = (&view.group_by, &group_order) {
+        let id = canonical(&group.property);
+        rows.retain(|row| {
+            let value = row.values.get(&id).unwrap_or(&BasesValue::Null);
+            group_order_index(value, keys, &resolve).is_some()
+        });
+    }
+
+    let total = rows.len();
+
     // Sort. `sort` is authoritative; `groupBy` then applies within groups.
     sort_rows(&mut rows, &sort_spec(view));
 
-    // Limit. Obsidian's `limit` is a NUMBER and only a POSITIVE one counts:
-    // `limit: 0` is not "keep nothing", it is "no limit at all". And the
-    // truncation is applied to the SORTED list, BEFORE the grouping, so the
-    // budget is spent in sort order rather than in group order.
-    let budget = view
-        .limit
-        .filter(|limit| *limit > 0.0)
-        .map(|limit| limit as usize);
-    let rows = match budget {
-        Some(budget) => rows.into_iter().take(budget).collect(),
-        None => rows,
-    };
+    let rows = apply_limit(rows, view.limit);
 
-    let groups = view
-        .group_by
-        .as_ref()
-        .map(|group| group_rows(&rows, &group.property, group.direction));
+    let groups = view.group_by.as_ref().map(|group| {
+        group_rows(
+            &rows,
+            &group.property,
+            group.direction,
+            group_order.as_deref(),
+            &resolve,
+        )
+    });
 
     Ok(QueryResult {
         base_path: base_path.to_string(),
@@ -654,60 +665,4 @@ fn sort_rows(rows: &mut Vec<ResolvedRow>, sort: &[SortEntry]) {
         a.path.cmp(&b.path)
     });
     rows.extend(keyed.into_iter().map(|(_, row)| row));
-}
-
-fn group_rows(rows: &[ResolvedRow], property: &str, direction: Direction) -> Vec<QueryGroup> {
-    let id = canonical(property);
-    // A `BTreeMap` keys the groups, and `direction` reverses afterwards. Insertion
-    // order is therefore irrelevant: the sort is total over distinct keys.
-    let mut map: BTreeMap<String, Vec<ResolvedRow>> = BTreeMap::new();
-    for row in rows {
-        map.entry(group_key(row.values.get(&id)))
-            .or_default()
-            .push(row.clone());
-    }
-    let mut groups: Vec<QueryGroup> = map
-        .into_iter()
-        // Rows arrive in the view's sort order and keep it within their group.
-        .map(|(key, rows)| QueryGroup { key, rows })
-        .collect();
-    if direction == Direction::Desc {
-        groups.reverse();
-    }
-    groups
-}
-
-/// The group key for a value, as a display string.
-///
-/// `groupBy` ordering is over these strings, so a null and an empty string must
-/// land on the same key: they are both "this row has no value here", and putting
-/// them in different groups would show one bucket with a header and one without.
-fn group_key(value: Option<&BasesValue>) -> String {
-    let Some(value) = value else {
-        return "(empty)".to_string();
-    };
-    match value {
-        BasesValue::Null => "(empty)".to_string(),
-        BasesValue::String(text) if text.is_empty() => "(empty)".to_string(),
-        BasesValue::List(items) if items.is_empty() => "(empty)".to_string(),
-        BasesValue::List(items) => {
-            let mut keys = items
-                .iter()
-                .map(|item| group_key(Some(item)))
-                .collect::<Vec<_>>();
-            keys.sort();
-            keys.join(", ")
-        }
-        // A link groups by where it points, so two spellings of one target share a
-        // group. Falling back to the written target when unresolved keeps the row
-        // somewhere rather than dropping it into "(empty)".
-        BasesValue::Link {
-            target, resolved, ..
-        } => resolved.clone().unwrap_or_else(|| target.clone()),
-        // A namespace has no label of its own, so it renders as its content. The
-        // TypeScript original stringified it as `[object Object]`, which is a
-        // property of `Object.prototype.toString` rather than a decision; the same
-        // repair is already recorded for `file.links` in `vault.rs`.
-        other => other.to_display_string(),
-    }
 }

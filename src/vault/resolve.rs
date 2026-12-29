@@ -153,11 +153,3 @@ pub fn match_path(target: &str, by_path: &PathIndex) -> Option<String> {
 fn link_length(path: &str) -> usize {
     path.chars().map(char::len_utf16).sum()
 }
-
-/// Whether a link target points at `path`. Used for link equality, which the
-/// docs define as "equivalent as long as they point to the same file".
-pub fn points_at(link_target: &str, path: &str) -> bool {
-    let a = fold_key(&strip_extension(link_target));
-    let b = fold_key(&strip_extension(path));
-    a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
-}

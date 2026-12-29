@@ -37,7 +37,7 @@ pub mod source;
 pub mod webdav;
 
 pub use fs::{FsVaultSource, content_hash};
-pub use resolve::{PathIndex, fold_key, match_path, points_at};
+pub use resolve::{PathIndex, fold_key, match_path};
 pub use source::{
     FileStat, SourceKind, VaultSource, is_base_path, is_indexable, is_note_path,
     normalise_line_endings,
@@ -436,27 +436,14 @@ impl Vault {
         let Some(note) = self.note(path) else {
             return Vec::new();
         };
-        let mut out: Vec<BasesValue> = Vec::new();
-        // `tags` may be a single string or a list.
-        for tag in note
-            .frontmatter
-            .get("tags")
-            .map(BasesValue::to_list)
-            .unwrap_or_default()
-        {
-            // A frontmatter `tags` property is already a list of TAGS by the
-            // time it reaches here; a value that is not a tag is not a tag.
-            let BasesValue::Tag(text) = &tag else {
-                continue;
-            };
-            let clean = text.trim();
-            if clean.len() > 1 {
-                out.push(BasesValue::Tag(clean.to_string()));
-            }
-        }
-        for tag in &note.parsed.inline_tags {
-            out.push(BasesValue::Tag(format!("#{tag}")));
-        }
+        // The body's come first. Measured on 1.16.2.
+        let mut out: Vec<BasesValue> = note
+            .parsed
+            .inline_tags
+            .iter()
+            .map(|tag| BasesValue::Tag(format!("#{tag}")))
+            .collect();
+        out.extend(frontmatter_tags(&note.parsed.frontmatter));
         dedupe(out)
     }
 
@@ -470,10 +457,13 @@ impl Vault {
         let Some(note) = self.note(path) else {
             return Vec::new();
         };
+        let index = self.index();
         note.parsed
             .embeds
             .iter()
-            .map(|embed: &WikiLink| self.link_value(&embed.target, embed.display.as_deref()))
+            .map(|embed: &WikiLink| {
+                index.link_value_for(path, &full_target(embed), embed.display.as_deref())
+            })
             .collect()
     }
 
@@ -485,7 +475,11 @@ impl Vault {
             .map(|sources| {
                 sources
                     .iter()
-                    .map(|source| BasesValue::String(source.clone()))
+                    .map(|source| BasesValue::Link {
+                        target: source.clone(),
+                        display: Some(strip_extension(source.rsplit('/').next().unwrap_or(source))),
+                        resolved: Some(source.clone()),
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -539,6 +533,25 @@ impl Index {
         }
     }
 
+    /// A link as an element of `source`'s `file.links` or `file.embeds`.
+    ///
+    /// `[[#Heading]]` has no target of its own: it leads back into `source`,
+    /// which makes the note its own backlink.
+    fn link_value_for(&self, source: &str, target: &str, alias: Option<&str>) -> BasesValue {
+        let before = target.split('#').next().unwrap_or(target);
+        BasesValue::Link {
+            target: target.to_string(),
+            display: link_display(target, alias),
+            resolved: if before.is_empty() {
+                Some(source.to_string())
+            } else {
+                self.resolve(before)
+            },
+        }
+    }
+
+    /// Repeats are kept: a note that links somewhere twice holds two links.
+    ///
     /// Measured on 1.16.2 with one note holding each shape: a wikilink under ANY
     /// frontmatter key counts, at any depth and in a list; plain text naming a
     /// note does not; and an embed is a link.
@@ -548,30 +561,94 @@ impl Index {
         };
         let mut out: Vec<BasesValue> = Vec::new();
         for value in note.frontmatter.values() {
-            self.collect_links(value, &mut out);
+            self.collect_links(path, value, &mut out);
         }
         let (embeds, links): (Vec<_>, Vec<_>) =
             note.parsed.links.iter().partition(|link| link.embedded);
         for link in links.into_iter().chain(embeds) {
-            out.push(self.link_value(&link.target, link.display.as_deref()));
+            out.push(self.link_value_for(path, &full_target(link), link.display.as_deref()));
         }
-        dedupe(out)
+        out
     }
 
-    fn collect_links(&self, value: &BasesValue, out: &mut Vec<BasesValue>) {
+    fn collect_links(&self, source: &str, value: &BasesValue, out: &mut Vec<BasesValue>) {
         match value {
             BasesValue::Link {
                 target, display, ..
-            } => out.push(self.link_value(target, display.as_deref())),
+            } => out.push(self.link_value_for(source, target, display.as_deref())),
             BasesValue::List(items) => {
-                items.iter().for_each(|item| self.collect_links(item, out));
+                items
+                    .iter()
+                    .for_each(|item| self.collect_links(source, item, out));
             }
             BasesValue::Namespace(map) => {
-                map.values().for_each(|item| self.collect_links(item, out));
+                map.values()
+                    .for_each(|item| self.collect_links(source, item, out));
             }
             _ => {}
         }
     }
+}
+
+/// The target as written, `#subpath` included, which is the link's data.
+fn full_target(link: &WikiLink) -> String {
+    match &link.subpath {
+        Some(subpath) => format!("{}#{subpath}", link.target),
+        None => link.target.clone(),
+    }
+}
+
+/// The text Obsidian gives a link it found in a note: the alias, or the target
+/// with its subpath spelled `Note > Heading`. An empty alias is no text at all.
+///
+/// Only elements of `file.links` have it. The same link read as a PROPERTY keeps
+/// no display of its own.
+fn link_display(target: &str, alias: Option<&str>) -> Option<String> {
+    if let Some(alias) = alias {
+        let alias = alias.trim();
+        return if alias.is_empty() {
+            None
+        } else {
+            Some(alias.to_string())
+        };
+    }
+    let parts: Vec<&str> = target.split('#').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" > "))
+    }
+}
+
+/// The frontmatter half of `file.tags`.
+///
+/// Looser than the property itself: a list that holds a number is not a tag
+/// list, but its STRINGS are still tags of the note. A comma is not a separator,
+/// and an element with a space in it is not a tag. Measured on 1.16.2.
+///
+/// Reads the frontmatter BEFORE coercion, which would have made a date of a tag
+/// that spells one.
+fn frontmatter_tags(frontmatter: &BTreeMap<String, BasesValue>) -> Vec<BasesValue> {
+    let Some((_, value)) = frontmatter
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("tags"))
+    else {
+        return Vec::new();
+    };
+    value
+        .to_list()
+        .iter()
+        .filter_map(|item| match item {
+            // An all-string list was typed already, which put the `#` in front
+            // of whatever spacing the author left.
+            BasesValue::Tag(text) => Some(text.strip_prefix('#').unwrap_or(text)),
+            BasesValue::String(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && !text.contains(' '))
+        .map(|text| BasesValue::tag(text.to_string()))
+        .collect()
 }
 
 /// First registration wins, which is what breaks a tie in link resolution.

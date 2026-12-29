@@ -329,56 +329,172 @@ fn as_date(v: &BasesValue, fn_name: &str) -> Result<BasesDate> {
     })
 }
 
-/// Whether a link's text points at `path`, tolerating extension and depth.
-///
-/// This is the comparison that makes `[[Note]]`, `Note` and `folder/Note` all
-/// equal to the same file, which link equality depends on.
-pub fn matches_link_text(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    let na = normalise_link(a);
-    let nb = normalise_link(b);
-    if na == nb {
-        return true;
-    }
-    na.ends_with(&format!("/{nb}")) || nb.ends_with(&format!("/{na}"))
-}
-
-fn normalise_link(s: &str) -> String {
-    crate::value::strip_extension(s.trim()).to_lowercase()
-}
-
-fn link_points_at(l: &BasesValue, path: &str) -> bool {
-    match l {
-        BasesValue::Link {
-            target, resolved, ..
-        } => matches_link_text(resolved.as_deref().unwrap_or(target), path),
-        BasesValue::String(s) => matches_link_text(s, path),
-        _ => false,
+/// Where in the note a link leads, case folded: `[[A#Sec]]` and `[[A#sec]]` are
+/// one place, `[[A]]` is another.
+pub(crate) fn link_subpath(target: &str) -> String {
+    match target.split_once('#') {
+        Some((_, subpath)) => subpath.to_lowercase(),
+        None => String::new(),
     }
 }
 
-fn linkish_path(v: &BasesValue) -> Option<String> {
-    match v {
-        BasesValue::File(f) => Some(f.path.clone()),
-        BasesValue::Link {
-            target, resolved, ..
-        } => Some(resolved.clone().unwrap_or_else(|| target.clone())),
-        BasesValue::String(s) => Some(s.clone()),
-        _ => None,
+/// The note a link leads to. A frontmatter link is stored unresolved, so this is
+/// where the vault gets asked.
+pub(crate) fn link_resolved_path(
+    target: &str,
+    resolved: &Option<String>,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(resolved) = resolved {
+        return Some(resolved.clone());
     }
+    let before = target.split('#').next().unwrap_or(target);
+    if before.is_empty() {
+        return None;
+    }
+    resolve(before)
 }
 
-fn values_equal_loose(a: &BasesValue, b: &BasesValue) -> bool {
-    if let (Some(pa), Some(pb)) = (linkish_path(a), linkish_path(b)) {
-        let either_is_linkish = matches!(a, BasesValue::Link { .. } | BasesValue::File(_))
-            || matches!(b, BasesValue::Link { .. } | BasesValue::File(_));
-        if either_is_linkish {
-            return matches_link_text(&pa, &pb);
+/// Two links are equal when they lead to the same place, and links that lead
+/// nowhere only when they are spelled alike. Measured on 1.16.2:
+/// `link("Nope/X") == link("X")` is false.
+fn links_equal(
+    a_target: &str,
+    a_resolved: &Option<String>,
+    b_target: &str,
+    b_resolved: &Option<String>,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    match (
+        link_resolved_path(a_target, a_resolved, resolve),
+        link_resolved_path(b_target, b_resolved, resolve),
+    ) {
+        (Some(a_path), Some(b_path)) => {
+            a_path == b_path && link_subpath(a_target) == link_subpath(b_target)
         }
+        _ => a_target == b_target,
     }
-    values_equal(a, b)
+}
+
+/// The target of a string that spells a wikilink. The LAST pipe splits off the
+/// alias here, which is Obsidian's rule for a value rather than for a note body.
+fn parse_link_text(s: &str) -> Option<String> {
+    let inner = s.strip_prefix("[[")?.strip_suffix("]]")?;
+    Some(match inner.rsplit_once('|') {
+        Some((target, _)) => target.to_string(),
+        None => inner.to_string(),
+    })
+}
+
+/// `==` as Bases defines it, which `contains` and grouping share.
+///
+/// On top of [`values_equal`] because a link compares by where it leads, and only
+/// the context can say where that is.
+pub fn loose_equals(a: &BasesValue, b: &BasesValue, ctx: &EvalContext) -> bool {
+    loose_equals_with_resolve(a, b, &ctx_resolve(ctx))
+}
+
+pub(crate) fn loose_equals_with_resolve(
+    a: &BasesValue,
+    b: &BasesValue,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    match (a, b) {
+        (BasesValue::Null, BasesValue::Null) => true,
+        (BasesValue::Null, _) | (_, BasesValue::Null) => false,
+        (
+            BasesValue::Link {
+                target: a_target,
+                resolved: a_resolved,
+                ..
+            },
+            BasesValue::Link {
+                target: b_target,
+                resolved: b_resolved,
+                ..
+            },
+        ) => links_equal(a_target, a_resolved, b_target, b_resolved, resolve),
+        (
+            BasesValue::Link {
+                target, resolved, ..
+            },
+            BasesValue::File(f),
+        )
+        | (
+            BasesValue::File(f),
+            BasesValue::Link {
+                target, resolved, ..
+            },
+        ) => link_resolved_path(target, resolved, resolve).is_some_and(|path| path == f.path),
+        (
+            BasesValue::Link {
+                target, resolved, ..
+            },
+            BasesValue::String(s),
+        )
+        | (
+            BasesValue::String(s),
+            BasesValue::Link {
+                target, resolved, ..
+            },
+        ) => match parse_link_text(s) {
+            Some(parsed) => links_equal(target, resolved, &parsed, &None, resolve),
+            None => s == target,
+        },
+        (BasesValue::File(f), BasesValue::String(s))
+        | (BasesValue::String(s), BasesValue::File(f)) => s == &f.path,
+        (BasesValue::List(x), BasesValue::List(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|(xa, ya)| loose_equals_with_resolve(xa, ya, resolve))
+        }
+        (BasesValue::List(x), other) => match x.as_slice() {
+            [only] => loose_equals_with_resolve(only, other, resolve),
+            _ => false,
+        },
+        (other, BasesValue::List(y)) => match y.as_slice() {
+            [only] => loose_equals_with_resolve(other, only, resolve),
+            _ => false,
+        },
+        _ => values_equal(a, b),
+    }
+}
+
+fn ctx_resolve(ctx: &EvalContext) -> impl Fn(&str) -> Option<String> + '_ {
+    move |target: &str| (ctx.file.accessors.resolve)(target).map(|f| f.path)
+}
+
+/// `file.hasLink`: by the note a link resolves to, ignoring its subpath; a needle
+/// that resolves to nothing matches an equally spelled link.
+fn file_has_link(
+    links: &[BasesValue],
+    needle: &BasesValue,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let (text, path) = match needle {
+        BasesValue::File(f) => (f.path.as_str(), Some(f.path.clone())),
+        BasesValue::Link {
+            target, resolved, ..
+        } => (
+            target.as_str(),
+            link_resolved_path(target, resolved, resolve),
+        ),
+        BasesValue::String(s) => (s.as_str(), link_resolved_path(s, &None, resolve)),
+        _ => return false,
+    };
+    links.iter().any(|link| {
+        let BasesValue::Link {
+            target, resolved, ..
+        } = link
+        else {
+            return false;
+        };
+        match &path {
+            Some(path) => link_resolved_path(target, resolved, resolve).as_ref() == Some(path),
+            None => target == text,
+        }
+    })
 }
 
 fn compare_loose(a: &BasesValue, b: &BasesValue) -> std::cmp::Ordering {
@@ -1756,7 +1872,7 @@ fn as_number(v: &BasesValue, fn_name: &str) -> Result<f64> {
 fn m_list_contains(
     target: &BasesValue,
     args: &[BasesValue],
-    _ctx: &EvalContext,
+    ctx: &EvalContext,
 ) -> Result<BasesValue> {
     let items = as_list(target, "contains")?;
     let needle = args
@@ -1768,7 +1884,7 @@ fn m_list_contains(
     // A Date used to fall into one; Obsidian compares it by the same day rule
     // `==` uses, so it reaches `dates_equal` through this path too.
     Ok(BasesValue::Bool(
-        items.iter().any(|item| values_equal_loose(item, needle)),
+        items.iter().any(|item| loose_equals(item, needle, ctx)),
     ))
 }
 
@@ -1803,9 +1919,9 @@ fn list_has_tag(items: &[BasesValue], needle: &BasesValue) -> Option<bool> {
 
 /// Whether a list holds the needle, by the tag rule if it holds tags and by
 /// loose equality otherwise.
-fn list_includes(items: &[BasesValue], needle: &BasesValue) -> bool {
+fn list_includes(items: &[BasesValue], needle: &BasesValue, ctx: &EvalContext) -> bool {
     list_has_tag(items, needle)
-        .unwrap_or_else(|| items.iter().any(|item| values_equal_loose(item, needle)))
+        .unwrap_or_else(|| items.iter().any(|item| loose_equals(item, needle, ctx)))
 }
 
 /// The needles of a `containsAll`/`containsAny` call.
@@ -1839,26 +1955,26 @@ fn m_tag_list_contains(
 fn m_list_contains_all(
     target: &BasesValue,
     args: &[BasesValue],
-    _ctx: &EvalContext,
+    ctx: &EvalContext,
 ) -> Result<BasesValue> {
     let items = as_list(target, "containsAll")?;
     Ok(BasesValue::Bool(
         needles(args)
             .iter()
-            .all(|needle| list_includes(items, needle)),
+            .all(|needle| list_includes(items, needle, ctx)),
     ))
 }
 
 fn m_list_contains_any(
     target: &BasesValue,
     args: &[BasesValue],
-    _ctx: &EvalContext,
+    ctx: &EvalContext,
 ) -> Result<BasesValue> {
     let items = as_list(target, "containsAny")?;
     Ok(BasesValue::Bool(
         needles(args)
             .iter()
-            .any(|needle| list_includes(items, needle)),
+            .any(|needle| list_includes(items, needle, ctx)),
     ))
 }
 
@@ -1880,15 +1996,12 @@ fn m_list_join(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
 fn m_list_unique(
     target: &BasesValue,
     _args: &[BasesValue],
-    _ctx: &EvalContext,
+    ctx: &EvalContext,
 ) -> Result<BasesValue> {
     let items = as_list(target, "unique")?;
     let mut out: Vec<BasesValue> = Vec::new();
     for item in items {
-        if !out
-            .iter()
-            .any(|existing| values_equal_loose(existing, item))
-        {
+        if !out.iter().any(|existing| loose_equals(existing, item, ctx)) {
             out.push(item.clone());
         }
     }
@@ -2136,18 +2249,18 @@ fn m_link_links_to(
     if matches!(other, BasesValue::Null) {
         return Ok(BasesValue::Bool(false));
     }
-    let Some(to) = linkish_path(&other) else {
-        return Ok(BasesValue::Bool(false));
+    let resolve = ctx_resolve(ctx);
+    let own = link_resolved_path(target, resolved, &resolve);
+    let hit = match &other {
+        BasesValue::File(f) => own.as_deref() == Some(f.path.as_str()),
+        BasesValue::Link {
+            target: other_target,
+            resolved: other_resolved,
+            ..
+        } => own.is_some() && own == link_resolved_path(other_target, other_resolved, &resolve),
+        _ => false,
     };
-    // "Does the file this link points at itself link onward to `to`?"
-    let from = resolved.as_deref().unwrap_or(target);
-    let Some(from_file) = (ctx.file.accessors.resolve)(from) else {
-        return Ok(BasesValue::Bool(false));
-    };
-    let links = (from_file.accessors.links)();
-    Ok(BasesValue::Bool(
-        links.iter().any(|l| link_points_at(l, &to)),
-    ))
+    Ok(BasesValue::Bool(hit))
 }
 
 /// `subcategory.contains(link("Note#Heading", "Alias"))` is a documented
@@ -2168,10 +2281,8 @@ fn m_link_contains(
         return Ok(BasesValue::Null);
     };
     match needle {
-        BasesValue::Link { .. } | BasesValue::File(_) => Ok(BasesValue::Bool(matches_link_text(
-            &s,
-            &linkish_path(needle).unwrap_or_default(),
-        ))),
+        BasesValue::Link { target, .. } => Ok(BasesValue::Bool(str_contains(&s, target))),
+        BasesValue::File(f) => Ok(BasesValue::Bool(str_contains(&s, &f.path))),
         BasesValue::Namespace(_) | BasesValue::List(_) => Ok(BasesValue::Bool(false)),
         other => Ok(BasesValue::Bool(str_contains(
             &s,
@@ -2277,7 +2388,7 @@ fn m_file_has_property(
 fn m_file_has_link(
     target: &BasesValue,
     args: &[BasesValue],
-    _ctx: &EvalContext,
+    ctx: &EvalContext,
 ) -> Result<BasesValue> {
     let BasesValue::File(f) = target else {
         return Ok(BasesValue::Bool(false));
@@ -2286,19 +2397,15 @@ fn m_file_has_link(
     if matches!(other, BasesValue::Null) {
         return Ok(BasesValue::Bool(false));
     }
-    let Some(to) = linkish_path(&other) else {
-        return Ok(BasesValue::Bool(false));
-    };
     let links = (f.accessors.links)();
-    Ok(BasesValue::Bool(
-        links.iter().any(|l| link_points_at(l, &to)),
-    ))
+    let resolve = ctx_resolve(ctx);
+    Ok(BasesValue::Bool(file_has_link(&links, &other, &resolve)))
 }
 
 fn m_file_contains(
     target: &BasesValue,
     args: &[BasesValue],
-    _ctx: &EvalContext,
+    ctx: &EvalContext,
 ) -> Result<BasesValue> {
     let BasesValue::File(f) = target else {
         return Ok(BasesValue::Bool(false));
@@ -2307,11 +2414,9 @@ fn m_file_contains(
     if !matches!(needle, BasesValue::Link { .. } | BasesValue::File(_)) {
         return Ok(BasesValue::Bool(false));
     }
-    let to = linkish_path(&needle).unwrap_or_default();
     let links = (f.accessors.links)();
-    Ok(BasesValue::Bool(
-        links.iter().any(|l| link_points_at(l, &to)),
-    ))
+    let resolve = ctx_resolve(ctx);
+    Ok(BasesValue::Bool(file_has_link(&links, &needle, &resolve)))
 }
 
 fn m_object_keys(

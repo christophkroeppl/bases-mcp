@@ -385,7 +385,7 @@ fn links_are_extracted_in_document_order_with_byte_offsets() {
             ("A", None, None, false),
             ("B", Some("sub"), Some("C"), false),
             ("Tickets.base", None, None, true),
-            ("Target", None, Some("D"), false),
+            ("Target.md", None, Some("D"), false),
         ]
     );
     // A span covers the link syntax, not just the target, and offsets are bytes.
@@ -685,10 +685,14 @@ fn a_markdown_link_is_a_url_and_an_image_is_an_embed() {
     assert_eq!(
         links,
         [
-            ("My Note".to_string(), Some("Some Part".to_string()), false),
-            ("R S".to_string(), None, false),
+            (
+                "My Note.md".to_string(),
+                Some("Some Part".to_string()),
+                false
+            ),
+            ("R S.md".to_string(), None, false),
             ("P.png".to_string(), None, true),
-            ("50%".to_string(), None, false),
+            ("50%.md".to_string(), None, false),
         ]
     );
 }

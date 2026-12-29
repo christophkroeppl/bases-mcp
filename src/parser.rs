@@ -18,6 +18,17 @@ use crate::error::{BasesError, Result};
 use crate::lexer::{Tok, Token, lex};
 
 pub fn parse(input: &str) -> Result<Node> {
+    // An empty expression is null in Obsidian, not a syntax error: an empty
+    // formula is a blank column and an empty filter matches nothing.
+    if input.trim().is_empty() {
+        return Ok(Node::new(
+            NodeKind::Literal(Literal::Null),
+            Span {
+                start: 0,
+                end: input.len(),
+            },
+        ));
+    }
     let mut parser = Parser {
         tokens: lex(input)?,
         pos: 0,

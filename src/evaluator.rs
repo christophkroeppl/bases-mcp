@@ -17,8 +17,8 @@ use crate::ast::{BinOp, Node, NodeKind, UnaryOp};
 use crate::depth::{Depth, EXPRESSION};
 use crate::error::{BasesError, MissingThisContext, Result};
 use crate::parser::parse;
-use crate::stdlib::{MethodFn, ValueBudget, get_global, get_method};
-use crate::value::{BasesDate, BasesValue, Duration, FileValue, compare, values_equal};
+use crate::stdlib::{MethodFn, ValueBudget, get_global, get_method, loose_equals};
+use crate::value::{BasesDate, BasesValue, Duration, FileValue, compare};
 
 /// The host note `this` binds to.
 #[derive(Debug, Clone)]
@@ -478,8 +478,8 @@ fn evaluate_binary(
 
     use std::cmp::Ordering;
     Ok(match op {
-        BinOp::Eq => BasesValue::Bool(values_equal(&l, &r)),
-        BinOp::NotEq => BasesValue::Bool(!values_equal(&l, &r)),
+        BinOp::Eq => BasesValue::Bool(loose_equals(&l, &r, ctx)),
+        BinOp::NotEq => BasesValue::Bool(!loose_equals(&l, &r, ctx)),
         BinOp::Gt | BinOp::Lt | BinOp::GtEq | BinOp::LtEq => {
             // An incomparable pair is falsy rather than an error, matching
             // Obsidian's behaviour of treating a mismatched type as "not
