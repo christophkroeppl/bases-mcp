@@ -816,6 +816,12 @@ fn a_name_two_notes_share_leads_to_the_one_near_the_link_and_then_to_the_shortes
         ("./Dup", "b/sub/Note.md", Some("b/sub/Dup.md")),
         ("../../a/Dup", "b/sub/Note.md", Some("a/Dup.md")),
         ("/ccc/Dup", "a/Note.md", Some("ccc/Dup.md")),
+        // Relative to a folder that has none: looked for by what the path came to.
+        ("./Dup", "Root.md", Some("a/Dup.md")),
+        ("../Dup", "Root.md", Some("a/Dup.md")),
+        ("./sub/Dup", "Root.md", Some("b/sub/Dup.md")),
+        ("./Dup", "sub/Note.md", Some("b/sub/Dup.md")),
+        ("./Dup", "else/Note.md", None),
         ("/Dup", "a/Note.md", None),
     ] {
         assert_eq!(
@@ -837,7 +843,7 @@ fn an_accent_counts_in_a_link_and_not_in_a_name_an_agent_gives() {
         Some("Archive/AAA/Cafe.md")
     );
     assert_eq!(
-        match_name("zz/cafe", &index).as_deref(),
+        match_name("archive/zz/cafe", &index).as_deref(),
         Some("Archive/ZZ/Café.md")
     );
     // The same letters in another encoding are the same letters.
@@ -1508,4 +1514,33 @@ fn a_write_through_a_symlinked_directory_is_refused() {
         !outside.path().join("pwned.md").exists(),
         "the write must not land outside the vault"
     );
+}
+
+/// `write_note` finds its note by this, so a near miss would overwrite another one.
+#[test]
+fn a_name_an_agent_gives_is_a_whole_path_or_a_file_name_and_never_the_end_of_a_path() {
+    let index = index_of(&["Projects/Note.md", "a/sub/Deep.md"]);
+    assert_eq!(
+        match_path("s/Note", "", &index).as_deref(),
+        Some("Projects/Note.md")
+    );
+    for name in [
+        "s/Note",
+        "s/Note.md",
+        "sub/Deep",
+        "/Note",
+        "./Note",
+        "../Note",
+        "Note/",
+        "",
+    ] {
+        assert_eq!(match_name(name, &index), None, "{name}");
+    }
+    for name in ["Note", "note.md", "Projects/Note", "PROJECTS/note.MD"] {
+        assert_eq!(
+            match_name(name, &index).as_deref(),
+            Some("Projects/Note.md"),
+            "{name}"
+        );
+    }
 }

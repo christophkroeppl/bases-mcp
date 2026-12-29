@@ -583,10 +583,7 @@ fn frontmatter_link(text: &str) -> Option<(String, Option<String>)> {
         .strip_prefix("[[")
         .and_then(|rest| rest.strip_suffix("]]"));
     let (target, display) = if let Some(inner) = inner {
-        match inner.split_once('|') {
-            Some((target, display)) => (target.to_string(), Some(display.to_string())),
-            None => (inner.to_string(), None),
-        }
+        split_wikilink(inner)
     } else {
         let caps = frontmatter_md_link_re().captures(text)?;
         let href = caps.get(2)?.as_str();
@@ -599,10 +596,11 @@ fn frontmatter_link(text: &str) -> Option<(String, Option<String>)> {
             return None;
         }
         let display = caps.get(1).map(|display| display.as_str().to_string());
-        (percent_decode(href), display)
+        // Unlike the body, the frontmatter keeps an href it cannot decode.
+        let href = decode_uri(href).unwrap_or_else(|| href.to_string());
+        (link_target_text(&href), display)
     };
-    let target = target.trim();
-    (!target.is_empty()).then(|| (target.to_string(), display))
+    (!target.is_empty()).then_some((target, display))
 }
 
 /// Whether a markdown href names something in the vault: anything with a colon is
@@ -935,14 +933,11 @@ pub fn extract_links(text: &str) -> Vec<WikiLink> {
     for caps in wiki_link_re().captures_iter(text) {
         let whole = caps.get(0).expect("group 0 of a match always participates");
         let inner = caps.get(2).expect("group 2 is the link body").as_str();
-        let (target_with_subpath, display) = match inner.split_once('|') {
-            Some((target, display)) => (target, Some(display.to_string())),
-            None => (inner, None),
-        };
+        let (target_with_subpath, display) = split_wikilink(inner);
         // A subpath may also appear before the pipe.
         let (target, subpath) = match target_with_subpath.split_once('#') {
             Some((target, subpath)) => (target.to_string(), Some(subpath.to_string())),
-            None => (target_with_subpath.to_string(), None),
+            None => (target_with_subpath, None),
         };
         out.push(WikiLink {
             target,
@@ -966,12 +961,14 @@ pub fn extract_links(text: &str) -> Vec<WikiLink> {
         if !is_vault_href(href) {
             continue;
         }
-        let (target, subpath) = match href.split_once('#') {
-            Some((target, subpath)) => (target, Some(percent_decode(subpath))),
-            None => (href, None),
-        };
         // A markdown href is a URL, so `My%20Note.md` names `My Note.md`.
-        let target = percent_decode(target);
+        let Some(href) = decode_uri(href) else {
+            continue;
+        };
+        let (target, subpath) = match href.split_once('#') {
+            Some((target, subpath)) => (target, Some(subpath.to_string())),
+            None => (href.as_str(), None),
+        };
         out.push(WikiLink {
             target: target.to_string(),
             subpath,
@@ -990,29 +987,51 @@ pub fn extract_links(text: &str) -> Vec<WikiLink> {
     out
 }
 
-/// `%20` and its kin decoded. A sequence that is not UTF-8 once decoded is kept as
-/// written, because a guess would name a file nobody linked to.
-fn percent_decode(text: &str) -> String {
-    if !text.contains('%') {
-        return text.to_string();
-    }
+/// The target and the alias of what stands between `[[` and `]]`.
+///
+/// The first `|` divides them, and a backslash before it belongs to neither:
+/// `[[Note\|Alias]]` is how a link is written inside a table. A `|` at the very start
+/// divides nothing. Measured on 1.16.2, in the body and in the frontmatter.
+fn split_wikilink(inner: &str) -> (String, Option<String>) {
+    let (target, display) = match inner.split_once('|') {
+        Some((target, display)) if !target.is_empty() => (target, Some(display.to_string())),
+        _ => (inner, None),
+    };
+    let target = target.trim();
+    let target = target.strip_suffix('\\').unwrap_or(target);
+    (link_target_text(target), display)
+}
+
+/// A non-breaking space is a space in a link, as Obsidian has it in a file name.
+fn link_target_text(text: &str) -> String {
+    text.replace('\u{a0}', " ").trim().to_string()
+}
+
+/// JavaScript's `decodeURI`: `%20` and its kin decoded, but not an escape that stands
+/// for a character with a meaning in a URL, so `A%23B.md` is no link into `A`.
+///
+/// `None` when an escape is not one or does not come to UTF-8.
+fn decode_uri(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let digit = |at: usize| bytes.get(at).and_then(|&b| char::from(b).to_digit(16));
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'%'
-            && let (Some(high), Some(low)) = (digit(at + 1), digit(at + 2))
-        {
-            // Two hex digits are at most 255.
-            out.push((high * 16 + low) as u8);
-            at += 3;
+        if bytes[at] != b'%' {
+            out.push(bytes[at]);
+            at += 1;
             continue;
         }
-        out.push(bytes[at]);
-        at += 1;
+        // Two hex digits are at most 255.
+        let byte = (digit(at + 1)? * 16 + digit(at + 2)?) as u8;
+        if b";/?:@&=+$,#".contains(&byte) {
+            out.extend_from_slice(&bytes[at..at + 3]);
+        } else {
+            out.push(byte);
+        }
+        at += 3;
     }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+    String::from_utf8(out).ok()
 }
 
 /// Inline `#tags`, deduplicated in document order.

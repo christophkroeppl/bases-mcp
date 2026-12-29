@@ -310,7 +310,12 @@ const PROBE_NOTES: &[(&str, &str)] = &[
     ),
     (
         "ZzParityH.md",
-        "---\ntwin: \"[[ZzTwin]]\"\n---\n[[O/ZzTwin]]\n",
+        "---\ntwin: \"[[ZzTwin]]\"\n---\n[[O/ZzTwin]] [[./ZzTwin]] [[../ZzTwin]]\n",
+    ),
+    (
+        "ZzParityI.md",
+        "---\nesc: '[[ZzParityH\\|al]]'\nhref: '[x](ZzParityH%23B.md)'\nodd: '[x](50%.md)'\n---\n| h |\n\
+         | --- |\n| [[ZzParityH\\|al]] |\n\n[x](ZzParityH.md%23Sec) [x](50%.md) [x](ZzParityH%2Emd)\n",
     ),
 ];
 

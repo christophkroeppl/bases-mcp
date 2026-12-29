@@ -369,7 +369,10 @@ impl Vault {
     /// A full path, or a bare file name for a Base in any folder. The `.base` is
     /// required, because without it the name is a note's.
     pub fn resolve_base(&self, target: &str) -> Option<String> {
-        self.resolve_base_from(target, "")
+        if !target.to_lowercase().ends_with(source::BASE_EXT) {
+            return None;
+        }
+        match_name(target, &self.index().bases_by_path)
     }
 
     /// The same for an embed in the note at `source`, which prefers the Bases near it.
@@ -942,13 +945,11 @@ fn dedupe(values: Vec<BasesValue>) -> Vec<BasesValue> {
 /// - The `tags` key is typed **before** this runs: the YAML reader builds a
 ///   tag list (`BasesValue::Tag`, `#` forced on) for a `tags` property that is
 ///   a string or a list of strings, at any depth and case-insensitively. A tag
-///   is therefore never a Link, a URL or a Date, and a mixed list is left
-///   exactly as written. See `note::tag_list`.
+///   is therefore never a Link, a URL or a Date. A mixed list is an ordinary
+///   list and is coerced. See `note::tag_list`.
 ///
-/// A Link made here is left UNRESOLVED, and `file.links` resolves the same target
-/// at query time. The parity suite was calibrated against that, and it has to be
-/// the same on every build: resolving against whatever index happened to exist
-/// would give a property one value on the first load and another after a reload.
+/// A Link made here is left UNRESOLVED: where it leads depends on the other notes, so
+/// [`build_index`] settles that once it has all of them, and again when they change.
 pub fn coerce_frontmatter(data: &BTreeMap<String, BasesValue>) -> BTreeMap<String, BasesValue> {
     data.iter()
         .map(|(key, value)| (key.clone(), coerce_value(value)))

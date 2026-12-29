@@ -1379,3 +1379,24 @@ fn a_property_link_follows_when_a_nearer_note_of_that_name_appears() {
     assert_eq!(destination().as_deref(), Some("b/Dup.md"));
     assert!(vault.backlinks_for("a/Dup.md").is_empty());
 }
+
+#[test]
+fn a_link_reads_the_same_in_a_table_in_the_body_and_in_the_frontmatter() {
+    for (text, shown) in [
+        (r"[[T\|Alias]]", "[[T|Alias]]"),
+        (r"[[T\|a|b]]", "[[T|a|b]]"),
+        ("[[T\u{a0}B]]", "[[T B|T B]]"),
+        ("[[ T ]]", "[[T|T]]"),
+        ("[[|alias]]", "[[|alias||alias]]"),
+        ("[x](T%20B.md)", "[[T B.md|x]]"),
+        ("[x](T%23B.md)", "[[T%23B.md|x]]"),
+        ("[x](T.md%23Sec)", "[[T.md%23Sec|x]]"),
+    ] {
+        let (_dir, vault) = loaded_vault(&[
+            ("Table.md", &format!("| h |\n| --- |\n| {text} |\n")),
+            ("Property.md", &format!("---\nk: '{text}'\n---\n")),
+        ]);
+        assert_eq!(displays(&vault.links_for("Table.md")), [shown], "{text}");
+        assert_eq!(displays(&vault.links_for("Property.md")), [shown], "{text}");
+    }
+}

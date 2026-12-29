@@ -693,7 +693,7 @@ fn a_markdown_link_is_a_url_and_an_image_is_an_embed() {
             ),
             ("R S.md".to_string(), None, false),
             ("P.png".to_string(), None, true),
-            ("50%.md".to_string(), None, false),
-        ]
+        ],
+        "`50%.md` is not a URL, and Obsidian makes no link of it"
     );
 }

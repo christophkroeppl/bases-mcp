@@ -611,7 +611,7 @@ Measured on 1.16.2 with one note holding each shape, read back through
 | A `#` inside `[[...]]` | Never a tag: not in `[[#Own]]`, not in an alias. The text of a markdown link can hold one. |
 | Before the `#` | Start of line, whitespace, or inline markup (`*`, `_`, `~`, `=`, `[`, `]`, the `>` of a quote or an HTML tag, the `\|` of a table). **Not** a letter or other punctuation: `(#x)` and `,#x` are not tags. |
 | Code | Nothing in a fence (backtick, tilde or quoted), an indented block or an inline span is a tag or a link. A `%% comment %%` does count; an HTML comment does not. |
-| Markdown links | A percent-encoded href is decoded, and `![alt](x.png)` is an embed. |
+| Markdown links | A percent-encoded href is decoded, except for `%23`, `%2F` and the other characters with a meaning in a URL, and `![alt](x.png)` is an embed. |
 | `tags: [x, 42, "a,b", "sp ace", null]` | `#x` and `#a,b`. An entry that is not text, or holds a space, is not a tag; a comma does not split a list entry. |
 | `tags: [[nest]]`, or a map | No tags. |
 | Order and repeats in `file.tags` | The body's tags first, then the frontmatter's. Repeats go only when spelt the same: `#body` and `#Body` both stay. |
@@ -619,7 +619,8 @@ Measured on 1.16.2 with one note holding each shape, read back through
 | Order and repeats in `file.links` | Frontmatter, then links, then embeds. Repeats are kept. Frontmatter links come as written, nested ones too, except that whole-number keys go first. |
 | Links in frontmatter strings | Only when the whole string is one link, `[[wiki]]` or `[text](href)`, under `tags` too. `see [[x]]` is none. The markdown form counts for `file.links` and backlinks although the property stays text. |
 | An href with a colon | A URL, not a link, unless it starts with `./` or `../`. `[x](#Own)` links to its own note. |
-| `./`, `../` and `/` in a link | Relative to the note's folder, and to the root. |
+| `./`, `../` and `/` in a link | Relative to the note's folder, and to the root. A relative path that names no file is then looked for by what it came to, so `[[./Note]]` at the root reaches `a/Note.md`. |
+| `[[Note\|Alias]]`, as written in a table | A link to `Note`: a backslash before the pipe is not part of the target. |
 | The extension in a link | Only `.md` may be left out. `[[Foo.base]]` and `[[Foo.pdf]]` do not reach `Foo.md`; `[[v1.2]]` reaches `v1.2.md`. |
 | A link with a subpath | `[[ZzB#Sec]]` shows as `[[ZzB#Sec\|ZzB > Sec]]`, `[[#Own]]` as `[[#Own\|Own]]`. |
 | A note that links to itself | Is in its own `file.links` AND its own `file.backlinks`. |

@@ -17,8 +17,8 @@ use crate::vault::coerce_frontmatter;
 use super::parse::Direction;
 use super::query::{QueryGroup, ResolvedRow, canonical};
 
-/// Where a link target leads, or `None`. Frontmatter links are stored
-/// unresolved, so comparing two of them needs the vault.
+/// Where a link target leads, or `None`. A `groupOrder` entry is text in the Base, so
+/// comparing it with a link needs the vault.
 type Resolve<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// The header of the group of rows that have no value.

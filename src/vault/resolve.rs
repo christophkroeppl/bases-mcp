@@ -127,7 +127,7 @@ pub fn match_path(target: &str, source: &str, index: &PathIndex) -> Option<Strin
     }
 
     let source = link_key(source);
-    let here = folder(&source);
+    let mut here = folder(&source).to_string();
     let exactly = |path: &str| {
         candidates
             .iter()
@@ -135,10 +135,11 @@ pub fn match_path(target: &str, source: &str, index: &PathIndex) -> Option<Strin
             .find(|file| file.key == path)
             .map(|file| file.path.clone())
     };
-    if let Some(relative) = relative_to(&wanted, here)
-        && let Some(hit) = exactly(&relative)
-    {
-        return Some(hit);
+    // A relative path that names no file is not given up: what it came to is then
+    // looked for like any other, so `./Note` can still reach `else/where/Note.md`.
+    if let Some((base, rest)) = relative_to(&wanted, &here) {
+        here = base;
+        wanted = format!("{here}{rest}");
     }
     let absolute = wanted.strip_prefix('/');
     if let Some(hit) = exactly(absolute.unwrap_or(&wanted)) {
@@ -153,57 +154,55 @@ pub fn match_path(target: &str, source: &str, index: &PathIndex) -> Option<Strin
         .iter()
         .map(|&at| &index.files[at])
         .filter(|file| file.key.ends_with(&wanted))
-        .min_by_key(|file| (!file.key.starts_with(here), utf16_length(&file.path)))
+        .min_by_key(|file| (!file.key.starts_with(&here), utf16_length(&file.path)))
         .map(|file| file.path.clone())
 }
 
-/// `./x` and `../x` as a path from the root; `None` for any other target.
-fn relative_to(target: &str, here: &str) -> Option<String> {
+/// The folder `./x` or `../x` starts from, with its slash, and the `x`; `None` for a
+/// target that is not relative.
+fn relative_to<'a>(target: &'a str, here: &str) -> Option<(String, &'a str)> {
     let mut here = here;
-    let mut rest = match target.strip_prefix("./") {
-        Some(rest) if !rest.starts_with("../") => return Some(join(here, rest)),
-        Some(rest) => rest,
-        None => target,
-    };
-    if !rest.starts_with("../") {
+    let mut rest = target;
+    if let Some(below) = target.strip_prefix("./") {
+        rest = below;
+    } else if !target.starts_with("../") {
         return None;
     }
     while let Some(above) = rest.strip_prefix("../") {
         rest = above;
         here = folder(here);
     }
-    Some(join(here, rest))
-}
-
-fn join(folder: &str, rest: &str) -> String {
-    if folder.is_empty() {
-        rest.to_string()
+    let base = if here.is_empty() {
+        String::new()
     } else {
-        format!("{folder}/{rest}")
-    }
+        format!("{here}/")
+    };
+    Some((base, rest))
 }
 
-/// The file an agent means by `name`: what a link from the root would reach, or
-/// else the shortest path whose name differs only in its accents.
+/// The file an agent means by `name`: a whole path, or a file name alone, with case,
+/// accents and `.md` not counting. Of several, the one spelt alike, then the
+/// shortest path.
 ///
-/// A link is not read this leniently, or `[[Pagina]]` would be a backlink of
+/// Stricter than a link about folders, because a note is WRITTEN by this name:
+/// `s/Note` ends `Projects/Note` and reaches it as a link, and must not overwrite it.
+/// Looser about accents, which `[[Pagina]]` is not, or it would be a backlink of
 /// `Página.md` that Obsidian does not show.
 pub fn match_name(name: &str, index: &PathIndex) -> Option<String> {
-    if let Some(hit) = match_path(name, "", index) {
-        return Some(hit);
-    }
-    let folded = |path: &str| fold_key(strip_note_extension(path));
-    let wanted = folded(name);
+    let spelt = link_key(name);
+    let spelt = strip_note_extension(&spelt);
+    let wanted = fold_key(spelt);
     index
         .by_folded_name
         .get(file_name(&wanted))?
         .iter()
         .map(|&at| &index.files[at])
-        .filter(|file| {
-            let key = folded(&file.key);
-            key == wanted || key.ends_with(&format!("/{wanted}"))
+        .filter(|file| !wanted.contains('/') || fold_key(strip_note_extension(&file.key)) == wanted)
+        .min_by_key(|file| {
+            let key = strip_note_extension(&file.key);
+            let alike = key == spelt || file_name(key) == spelt;
+            (!alike, utf16_length(&file.path))
         })
-        .min_by_key(|file| utf16_length(&file.path))
         .map(|file| file.path.clone())
 }
 
