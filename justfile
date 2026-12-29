@@ -16,6 +16,7 @@ check:
     cargo clippy --all-targets -- -D warnings
     OBSIDIAN_BIN=/nonexistent/obsidian cargo test --all-targets
     @just check-versions
+    @just test-scripts
 
 # -- tests -------------------------------------------------------------------
 
@@ -61,7 +62,10 @@ test-full:
 #
 # Parity against the live CLI, or a stated skip.
 parity-if-up:
-    @if [[ -n "${BASES_MCP_ALLOW_SKIP:-}" ]] || ! "${OBSIDIAN_BIN:-obsidian}" vault=vault base:query path=AllNotes.base format=json 2>/dev/null | grep -q '^\['; then \
+    @if [[ -n "${BASES_MCP_ALLOW_SKIP:-}" ]]; then \
+        echo "parity: skipped on request (BASES_MCP_ALLOW_SKIP is set)"; \
+        BASES_MCP_ALLOW_SKIP=1 cargo test --features parity --test parity -- --nocapture; \
+    elif ! "${OBSIDIAN_BIN:-obsidian}" vault=vault base:query path=AllNotes.base format=json 2>/dev/null | grep -q '^\['; then \
         echo "parity: the CLI is not answering -- skipped deliberately"; \
         BASES_MCP_ALLOW_SKIP=1 cargo test --features parity --test parity -- --nocapture; \
     else \
@@ -87,11 +91,11 @@ probe-tool-bodies:
 # -- Obsidian CLI ------------------------------------------------------------
 
 cli-version:
-    @command -v obsidian >/dev/null || { echo "obsidian CLI not on PATH"; exit 1; }
-    @obsidian version
+    @command -v "${OBSIDIAN_BIN:-obsidian}" >/dev/null || { echo "obsidian CLI not on PATH"; exit 1; }
+    @"${OBSIDIAN_BIN:-obsidian}" version
 
 cli-vaults:
-    @obsidian vaults
+    @"${OBSIDIAN_BIN:-obsidian}" vaults
 
 record *ARGS:
     cargo run --quiet --bin parity-record -- record {{ARGS}}
@@ -106,6 +110,10 @@ corpus-check *ARGS:
 
 check-versions:
     @./scripts/check-versions.sh
+
+# The script tests: fast, and they need neither a built binary nor Obsidian.
+test-scripts:
+    @./scripts/test-scripts.sh
 
 # Dependency advisories. Needs `cargo install cargo-audit` once.
 audit:

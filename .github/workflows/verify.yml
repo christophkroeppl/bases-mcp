@@ -19,32 +19,34 @@ env:
   # One build directory shared by every step, so nothing is compiled twice.
   CARGO_TARGET_DIR: target
 
+# Actions are pinned to a commit: a tag can be moved, and a moved tag runs someone
+# else's code with this workflow's token. The comment is the release the commit is.
 jobs:
   verify:
     name: fmt, clippy, tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # commitlint's --from/--to need full history, and so does a reviewer
           # reading the diff.
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           # Pinned to the crate's declared floor (`rust-version` in Cargo.toml)
           # so CI, the image and a developer machine agree.
           toolchain: 1.99.1
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The task runner. NOT `uv tool install just`: there is a Python package
       # of that name, it is a different project, and it crashes on import
       # (`No module named 'dateutil'`) -- which is a 20-second job failure that
       # looks like a test failure.
-      - uses: extractions/setup-just@v3
+      - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3.1.0
 
       - name: Install podman (full tier only)
         if: github.ref == 'refs/heads/main'
@@ -83,10 +85,10 @@ jobs:
       contents: read
       checks: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # A known-vulnerable dependency is a build failure, not a note. The
       # action reads Cargo.lock and reports against the RustSec advisory DB.
-      - uses: rustsec/audit-check@v2
+      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -98,17 +100,18 @@ jobs:
     # push: `--from "" --to ""` is "both ends are the same commit" and exit 9.
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
-      - run: npm install --no-save @commitlint/cli @commitlint/config-conventional
+      # Exact versions, so a new release cannot change the rules under an open PR.
+      - run: npm install --no-save @commitlint/cli@21.3.0 @commitlint/config-conventional@21.3.0
       - name: Lint the commits in this pull request
         # Through the environment, so the event's values reach the shell as data
         # and never as script.
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: npx commitlint --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
+        run: npx --no commitlint --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
