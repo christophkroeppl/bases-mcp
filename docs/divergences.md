@@ -138,8 +138,9 @@ row edits simply do not apply: the same outcome as any other unsupported
 Base-region edit.
 
 DELETING a region is still refused loudly — `health: partial-with-errors`, an
-explicit "The base region was removed" refusal, and the region restored in
-place. The difference is deliberate. A deletion is an unambiguous destructive
+explicit "The base region was removed" refusal, and the region restored in its
+order among the note's other regions: directly before the next one that
+survived, or at the end of the note when none follows. The difference is deliberate. A deletion is an unambiguous destructive
 request, and an agent that removed a region has to learn that the write put it
 back; a rendered fence is an artifact this server produced itself, so refusing
 it would be refusing our own output.
@@ -1118,6 +1119,8 @@ writes, so an edit made in Obsidian was invisible until then. The interval exist
 for WebDAV, where a listing is one request per folder. One query always sees one
 index: a refresh swaps in a new one and never edits the old one under a reader.
 After one of our own writes the next tool call re-lists at once.
+`add_note_to_base` judges a draft against that same index, so a draft may be
+accepted or refused on an outside edit that is up to ten seconds old.
 
 ---
 

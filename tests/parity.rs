@@ -168,8 +168,8 @@ fn our_markdown_matches_the_cli_byte_for_byte() {
             .query_markdown("AllNotes.base", Some(view))
             .expect("the CLI answers");
         assert_eq!(
-            ours.trim(),
-            theirs.trim(),
+            ours,
+            theirs.strip_suffix('\n').unwrap_or(&theirs),
             "AllNotes.base [{view}] markdown"
         );
     }
@@ -617,8 +617,15 @@ fn temporary_bases_answer_as_the_cli_answers() {
     }
     for (name, _) in &refused {
         let path = format!("ZzParity{name}.base");
-        if let Ok(rows) = cli.query_json(&path, None) {
-            failures.push(format!("{name}: the CLI answered {} rows", rows.len()));
+        let answer = cli
+            .query_markdown(&path, None)
+            .unwrap_or_else(|error| format!("no answer: {error}"));
+        let is_error = |line: &str| {
+            line.split_once(": ")
+                .is_some_and(|(kind, _)| kind.ends_with("Error"))
+        };
+        if !answer.lines().any(is_error) {
+            failures.push(format!("{name}: the CLI did not refuse it: {answer:?}"));
         }
         if futures_block_on(resolver.load_base(&path)).is_ok() {
             failures.push(format!("{name}: ours accepted it"));

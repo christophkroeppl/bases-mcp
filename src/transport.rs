@@ -122,9 +122,13 @@ impl HttpEndpoint {
             Some(value) => parse_port(&value)?,
             None => 8765,
         };
+        let name = match &host {
+            Host::Name(name) => Some(name.clone()),
+            Host::Ip(_) => None,
+        };
         let addresses = Self::resolve(host, port)?;
         Ok(Self {
-            allowed_hosts: allowed_hosts_for(&addresses),
+            allowed_hosts: allowed_hosts_for(name.as_deref(), &addresses),
             addresses,
         })
     }
@@ -431,7 +435,7 @@ fn bad_port(value: &str) -> String {
 /// the list has to be built at startup from the one thing that does know: the
 /// address the operator told us to bind.
 ///
-/// Three cases, and the third is the reason this is a list rather than a
+/// Four cases, and the last is the reason this is a list rather than a
 /// constant:
 ///
 ///  - **Loopback.** `localhost`, `127.0.0.1` and `::1` — rmcp's own default,
@@ -439,6 +443,8 @@ fn bad_port(value: &str) -> String {
 ///  - **A specific interface address.** That address, plus `localhost`: a client
 ///    that connects to `192.168.1.50:8791` must send that in `Host`, and a
 ///    client that reaches it as `localhost` is still a client on this host.
+///  - **A name.** The addresses it resolves to, as above, plus the name itself:
+///    a client told to use `nas.local` sends `nas.local`.
 ///  - **`0.0.0.0` / `::`.** Binding every interface means the address the
 ///    request arrived on is not knowable here, so **every host is allowed** —
 ///    the list is empty, which is exactly what rmcp's `disable_allowed_hosts`
@@ -446,7 +452,7 @@ fn bad_port(value: &str) -> String {
 ///    operator's explicit choice, it is printed at startup, and it is recorded
 ///    as a Divergence in `docs/divergences.md`. No other case opens the server
 ///    to a name it was not told to serve.
-fn allowed_hosts_for(addresses: &[SocketAddr]) -> Vec<String> {
+fn allowed_hosts_for(name: Option<&str>, addresses: &[SocketAddr]) -> Vec<String> {
     // `localhost` is always served: a client that reaches this host by name is
     // a client on this host, whatever the listener was bound to.
     let mut allowed = vec!["localhost".to_string()];
@@ -458,6 +464,9 @@ fn allowed_hosts_for(addresses: &[SocketAddr]) -> Vec<String> {
         .any(|address| address.ip().to_canonical().is_unspecified())
     {
         return Vec::new();
+    }
+    if let Some(name) = name.filter(|name| *name != "localhost") {
+        allowed.push(name.to_string());
     }
     for address in addresses {
         let ip = address.ip();
@@ -683,7 +692,7 @@ mod tests {
         let bound = SocketAddr::from(([192, 168, 1, 50], 8791));
         let endpoint = HttpEndpoint {
             addresses: vec![bound],
-            allowed_hosts: allowed_hosts_for(&[bound]),
+            allowed_hosts: allowed_hosts_for(None, &[bound]),
         };
         assert!(
             endpoint
@@ -711,7 +720,7 @@ mod tests {
         let bound = SocketAddr::from(([0, 0, 0, 0], 8765));
         let endpoint = HttpEndpoint {
             addresses: vec![bound],
-            allowed_hosts: allowed_hosts_for(&[bound]),
+            allowed_hosts: allowed_hosts_for(None, &[bound]),
         };
         assert!(
             endpoint.allowed_hosts().is_empty(),
@@ -834,9 +843,9 @@ mod tests {
     fn an_ipv4_mapped_wildcard_is_every_interface_too() {
         let bound: SocketAddr = "[::ffff:0.0.0.0]:8765".parse().expect("a mapped wildcard");
         assert!(
-            allowed_hosts_for(&[bound]).is_empty(),
+            allowed_hosts_for(None, &[bound]).is_empty(),
             "an IPv4-mapped wildcard allows every Host: {:?}",
-            allowed_hosts_for(&[bound])
+            allowed_hosts_for(None, &[bound])
         );
     }
 
@@ -855,13 +864,37 @@ mod tests {
 
     #[test]
     fn the_loopback_of_the_bound_family_is_allowed_and_the_other_is_not() {
-        let v4 = allowed_hosts_for(&[SocketAddr::from(([192, 168, 1, 50], 8791))]);
+        let v4 = allowed_hosts_for(None, &[SocketAddr::from(([192, 168, 1, 50], 8791))]);
         assert!(v4.contains(&"127.0.0.1".to_string()), "{v4:?}");
         assert!(!v4.contains(&"::1".to_string()), "{v4:?}");
 
-        let v6 = allowed_hosts_for(&[SocketAddr::from(([0xfd00, 0, 0, 0, 0, 0, 0, 1], 8791))]);
+        let v6 = allowed_hosts_for(
+            None,
+            &[SocketAddr::from(([0xfd00, 0, 0, 0, 0, 0, 0, 1], 8791))],
+        );
         assert!(v6.contains(&"::1".to_string()), "{v6:?}");
         assert!(!v6.contains(&"127.0.0.1".to_string()), "{v6:?}");
+    }
+
+    #[test]
+    fn a_name_the_server_is_bound_by_is_served_as_a_host() {
+        let bound = SocketAddr::from(([192, 168, 1, 50], 8791));
+        let allowed = allowed_hosts_for(Some("nas.local"), &[bound]);
+        assert_eq!(
+            allowed,
+            ["localhost", "nas.local", "192.168.1.50", "127.0.0.1"]
+        );
+
+        let wildcard = SocketAddr::from(([0, 0, 0, 0], 8791));
+        assert!(allowed_hosts_for(Some("nas.local"), &[wildcard]).is_empty());
+
+        let endpoint = HttpEndpoint::from_values(Some("LOCALHOST".to_string()), None)
+            .expect("the loopback name resolves");
+        assert!(
+            endpoint.allowed_hosts().contains(&"LOCALHOST".to_string()),
+            "the configured name reaches the list: {:?}",
+            endpoint.allowed_hosts()
+        );
     }
 
     #[test]

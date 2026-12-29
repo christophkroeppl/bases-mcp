@@ -191,11 +191,14 @@ impl ToolSurface {
                 // became of it. A trail that says a call happened but not how
                 // it ended is half a trail.
                 let (call_status, construct) = outcome_of(&outcome.result);
+                let target = outcome
+                    .target
+                    .or_else(|| self.resolved_argument(name, arguments));
                 self.record(
                     name,
                     caller,
                     call_status,
-                    outcome.target.as_deref(),
+                    target.as_deref(),
                     construct.as_deref(),
                     started,
                 );
@@ -213,6 +216,20 @@ impl ToolSurface {
                     None,
                 ))
             }
+        }
+    }
+
+    /// The vault file a failed call named, or `None` when it named none that exists.
+    fn resolved_argument(&self, tool: &str, arguments: &Map<String, Json>) -> Option<String> {
+        let argument = |key: &str| arguments.get(key).and_then(Json::as_str);
+        match tool {
+            "resolve_base" | "add_note_to_base" => {
+                self.resolver.resolve_base_path(argument("base")?).ok()
+            }
+            "get_note" | "write_note" | "backlinks" => {
+                self.resolver.resolve_note_path(argument("path")?).ok()
+            }
+            _ => None,
         }
     }
 

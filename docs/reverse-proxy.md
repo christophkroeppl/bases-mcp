@@ -19,7 +19,7 @@ that connects and then produces nothing.
 |---|---|---|
 | Upstream address | `bases-mcp:8765` (same compose network) — or `127.0.0.1:8765` when the proxy runs on the host | `MCP_HTTP_PORT`, default `8765` (`src/transport.rs`) |
 | Upstream path | `/mcp`, **unchanged** | `HTTP_PATH` — `src/transport.rs`, mounted by `nest_service` in `src/main.rs` |
-| `Host` the server accepts | any, if the container binds `0.0.0.0`; otherwise `localhost` / the bound address | `allowed_hosts_for` — `src/transport.rs` |
+| `Host` the server accepts | any, if the container binds `0.0.0.0`; otherwise `localhost` / the bound address or name | `allowed_hosts_for` — `src/transport.rs` |
 | TLS termination | at the proxy | there is nothing to terminate in the server |
 
 ## What the server accepts as `Host`
@@ -31,7 +31,8 @@ is also not optional: rmcp rejects a `Host` it does not recognise with a bare
 | `MCP_HTTP_HOST` | `Host` that is served |
 |---|---|
 | `127.0.0.1` (default) | `localhost`, `127.0.0.1` |
-| a specific address | that address, plus `localhost` |
+| a specific address | that address, plus `localhost` and the loopback of its family |
+| a name | that name, plus the same for every address it resolves to |
 | `0.0.0.0` / `::` | **any** — every interface, so no address is knowable |
 
 The port is not part of the match. Every entry `allowed_hosts_for` builds has no

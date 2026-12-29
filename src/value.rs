@@ -727,12 +727,26 @@ pub fn tag_matches(tag: &str, needle: &str) -> bool {
     tag_lower.len() == needle_lower.len() || tag_lower.as_bytes()[needle_lower.len()] == b'/'
 }
 
-/// A number as Obsidian spells it: integral values have no `.0`.
+/// A number as Obsidian spells it, which is JavaScript's `Number.prototype.toString`: `1`, `1e+21`,
+/// `1e-7`, `Infinity`. Measured on 1.16.2.
 pub fn format_number(n: f64) -> String {
-    if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{}", n as i64)
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    if n.is_nan() {
+        return "NaN".to_string();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    if (1e-6..1e21).contains(&n.abs()) {
+        return format!("{n}");
+    }
+    let exponential = format!("{n:e}");
+    if n.abs() < 1.0 {
+        exponential
     } else {
-        format!("{n}")
+        exponential.replace('e', "e+")
     }
 }
 

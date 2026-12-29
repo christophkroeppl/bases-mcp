@@ -711,10 +711,12 @@ fn the_two_trust_models_are_separate_and_documented_as_such() {
     // may NAME them in its usage text — it has to, or the operator is not told
     // where the vault comes from — but it never READS one.
     let transport = read("src/transport.rs");
-    assert!(
-        !transport.contains("env::var(\"BASES_MCP_WEBDAV"),
-        "the transport never reads a storage credential: it has no business with one"
-    );
+    for reader in ["env::var(\"", "env::var_os(\"", "env_lossy(\""] {
+        assert!(
+            !transport.contains(&format!("{reader}BASES_MCP_WEBDAV")),
+            "the transport never reads a storage credential: it has no business with one"
+        );
+    }
     assert!(
         !transport.contains("BASES_MCP_WEBDAV_USER"),
         "the transport never reads a storage username"

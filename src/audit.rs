@@ -22,7 +22,9 @@
 //! `session` and `peer` are the HTTP transport's, and are absent over stdio.
 //! `target` is the vault path the call acted on, RESOLVED rather than as
 //! asked for — so the trail says which file was touched, not which spelling
-//! of the name the caller used.
+//! of the name the caller used. A failed call records the note or Base its
+//! arguments named; for `add_note_to_base` that is the Base, because the note
+//! was not created. It is absent when they named nothing in the vault.
 //!
 //! The opening record is the same shape with `tool` = `initialize`: written
 //! when the client completes the handshake, with no target. It is what makes

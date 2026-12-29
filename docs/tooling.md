@@ -130,7 +130,8 @@ which address a connection arrived on:
 | Bind | Served `Host` |
 |---|---|
 | `127.0.0.1` (default) | `localhost`, `127.0.0.1` |
-| a specific address | that address, plus `localhost` |
+| a specific address | that address, plus `localhost` and the loopback of its family |
+| a name | that name, plus the same for every address it resolves to |
 | `::1` | `localhost`, `::1` |
 | `0.0.0.0` / `::` | **any** — every interface, so no address is knowable |
 

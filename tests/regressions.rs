@@ -529,3 +529,45 @@ fn text_with_no_leading_number_is_refused_rather_than_read_as_one() {
         assert!(value(&format!("number(\"{text}\")")).is_err(), "{text}");
     }
 }
+
+#[test]
+fn a_number_outside_the_plain_range_is_spelled_as_obsidian_spells_it() {
+    // Measured.
+    for (text, spelled) in [
+        ("Infinity", "Infinity"),
+        ("-Infinity", "-Infinity"),
+        ("1e20", "100000000000000000000"),
+        ("123456789012345680000", "123456789012345680000"),
+        ("1e21", "1e+21"),
+        ("1.5e300", "1.5e+300"),
+        ("0.000001", "0.000001"),
+        ("0.0000001", "1e-7"),
+        ("-1.25e-9", "-1.25e-9"),
+        ("-0", "0"),
+    ] {
+        let answer = value(&format!("number(\"{text}\")")).expect("a number");
+        assert_eq!(answer.as_deref(), Some(spelled), "{text}");
+    }
+}
+
+#[test]
+fn to_fixed_rounds_an_exact_half_away_from_zero() {
+    // Measured.
+    for (expression, fixed) in [
+        ("(2.5).toFixed(0)", "3"),
+        ("(0.5).toFixed(0)", "1"),
+        ("(-2.5).toFixed(0)", "-3"),
+        ("(1.25).toFixed(1)", "1.3"),
+        ("(-1.25).toFixed(1)", "-1.3"),
+        ("(1.005).toFixed(2)", "1.00"),
+        ("(1.45).toFixed(1)", "1.4"),
+        ("(8.345).toFixed(2)", "8.35"),
+        ("(-0.4).toFixed(0)", "-0"),
+        ("(0 * -1).toFixed(1)", "0.0"),
+        ("number(\"1e20\").toFixed(1)", "100000000000000000000.0"),
+        ("number(\"1e21\").toFixed(2)", "1e+21"),
+    ] {
+        let answer = value(expression).expect("a string");
+        assert_eq!(answer.as_deref(), Some(fixed), "{expression}");
+    }
+}

@@ -21,7 +21,7 @@ use chrono::{
 use crate::error::{BasesError, Result};
 use crate::evaluator::{EvalContext, coerce_date, to_number_loose};
 use crate::lexer::RegexLiteral;
-use crate::value::{BasesDate, BasesValue, Duration, local_datetime, values_equal};
+use crate::value::{BasesDate, BasesValue, Duration, format_number, local_datetime, values_equal};
 
 /// Which receiver type a value dispatches on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1921,13 +1921,38 @@ fn m_num_to_fixed(
         );
     }
     let value = as_number(target, "toFixed")?;
-    Ok(BasesValue::String(if value.is_nan() {
-        "NaN".to_string()
-    } else if value.is_infinite() {
-        if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string()
+    Ok(BasesValue::String(to_fixed(value, digits as usize)))
+}
+
+/// JavaScript's `Number.prototype.toFixed`: an exact half rounds away from zero, so `(2.5).toFixed(0)`
+/// is `3`, where Rust's formatter rounds it to the even `2`. Measured on 1.16.2.
+fn to_fixed(value: f64, digits: usize) -> String {
+    if !value.is_finite() || value.abs() >= 1e21 {
+        return format_number(value);
+    }
+    if value == 0.0 {
+        return format!("{:.digits$}", 0.0);
+    }
+    let away_from_zero = if value > 0.0 {
+        value.next_up()
     } else {
-        format!("{:.*}", digits as usize, value)
-    }))
+        value.next_down()
+    };
+    let rounded = if is_exact_half(value, digits) {
+        away_from_zero
+    } else {
+        value
+    };
+    format!("{rounded:.digits$}")
+}
+
+fn is_exact_half(value: f64, digits: usize) -> bool {
+    const LONGEST_F64_FRACTION: usize = 1074;
+    let exact = format!("{value:.LONGEST_F64_FRACTION$}");
+    exact
+        .split_once('.')
+        .and_then(|(_, fraction)| fraction.get(digits..))
+        .is_some_and(|rest| rest.trim_end_matches('0') == "5")
 }
 
 fn as_number(v: &BasesValue, fn_name: &str) -> Result<f64> {
