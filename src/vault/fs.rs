@@ -301,12 +301,9 @@ async fn stage(target: &Path, data: &str) -> Result<PathBuf> {
     let stem: String = name.chars().take(32).collect();
     let temp = target.with_file_name(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4().simple()));
     let staged = async {
-        write_exclusive(&temp, data).await?;
         // The replacement keeps the mode the note had.
-        if let Ok(meta) = tokio::fs::metadata(target).await {
-            tokio::fs::set_permissions(&temp, meta.permissions()).await?;
-        }
-        Ok(())
+        let mode = tokio::fs::metadata(target).await.ok();
+        write_exclusive(&temp, data, mode.map(|meta| meta.permissions())).await
     };
     if let Err(error) = staged.await {
         let _ = tokio::fs::remove_file(&temp).await;
@@ -316,12 +313,25 @@ async fn stage(target: &Path, data: &str) -> Result<PathBuf> {
 }
 
 /// Create `path`, failing if it exists, and flush it to the disk.
-async fn write_exclusive(path: &Path, data: &str) -> std::io::Result<()> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await?;
+///
+/// `permissions` are in force before the first byte is written. Applied
+/// afterwards, a note only its owner may read sat beside itself under the
+/// process's default mode for as long as the write took.
+async fn write_exclusive(
+    path: &Path,
+    data: &str,
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if permissions.is_some() {
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).await?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions).await?;
+    }
     tokio::io::AsyncWriteExt::write_all(&mut file, data.as_bytes()).await?;
     file.sync_all().await
 }
@@ -498,7 +508,7 @@ impl VaultSource for FsVaultSource {
         {
             // Not every filesystem has hard links. `O_EXCL` keeps the guarantee
             // that matters here and gives up only the atomic content.
-            linked = write_exclusive(&abs, data).await;
+            linked = write_exclusive(&abs, data, None).await;
         }
         match linked {
             Ok(()) => {

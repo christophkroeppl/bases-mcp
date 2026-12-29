@@ -128,6 +128,10 @@ fn no_expression_can_end_the_process() {
         r#"date("2026-01-01é10:00")"#,
         r#"date("9999999999999-01-01")"#,
         "date(1e300)",
+        r#""a".repeat(60000).split("").reduce([acc], 0)"#,
+        r#""a".repeat(16000000).split("")"#,
+        r#""a".repeat(60000).split("").join("b".repeat(1000000))"#,
+        r#""a".repeat(8000000).replace(/a+/, "$&$&$&$&$&$&$&$&")"#,
         &deep,
         &calls,
         &nested,
@@ -138,6 +142,30 @@ fn no_expression_can_end_the_process() {
             assert!(!error.message().is_empty(), "{shown}");
         }
     }
+}
+
+#[test]
+fn a_result_too_large_or_too_deep_is_refused_by_name() {
+    for (expression, named) in [
+        (r#""a".repeat(200).split("").reduce([acc], 0)"#, "levels"),
+        (r#""a".repeat(70000).split("")"#, "`split`"),
+        (
+            r#""a".repeat(60000).split("").join("b".repeat(1000))"#,
+            "`join`",
+        ),
+        (
+            r#""a".repeat(8000000).replace(/a+/, "$&$&$&")"#,
+            "`replace`",
+        ),
+    ] {
+        let error = value(expression).expect_err(expression);
+        assert!(error.message().contains(named), "{}", error.message());
+    }
+    // The limit argument is applied before the cap, not after.
+    assert_eq!(
+        text(r#""a".repeat(70000).split("", 2).join("-")"#).as_deref(),
+        Some("a-a")
+    );
 }
 
 #[test]

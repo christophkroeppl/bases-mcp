@@ -1504,18 +1504,22 @@ fn m_str_split(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
         return Ok(BasesValue::Null);
     };
     let limit = optional_arg(args, 1).and_then(to_number_loose);
-    let mut parts: Vec<BasesValue> = match sep {
+    // Truncated toward zero, and a negative count is none.
+    let wanted = limit.map_or(usize::MAX, |n| n.max(0.0) as usize);
+    // One past the cap is enough to know the list was too long.
+    let take = wanted.min(MAX_LIST_ELEMENTS + 1);
+    let owned = |part: &str| BasesValue::String(part.to_string());
+    let parts: Vec<BasesValue> = match sep {
         BasesValue::String(sep) if sep.is_empty() => s
             .chars()
+            .take(take)
             .map(|c| BasesValue::String(c.to_string()))
             .collect(),
-        BasesValue::String(sep) => s
-            .split(sep.as_str())
-            .map(|p| BasesValue::String(p.to_string()))
-            .collect(),
+        BasesValue::String(sep) => s.split(sep.as_str()).take(take).map(owned).collect(),
         BasesValue::Regex(sep) => compile_regex(sep)?
             .split(&s)
-            .map(|p| BasesValue::String(p.to_string()))
+            .take(take)
+            .map(owned)
             .collect(),
         other => {
             return Err(BasesError::new(format!(
@@ -1525,8 +1529,8 @@ fn m_str_split(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
             .with_construct("split"));
         }
     };
-    if let Some(n) = limit {
-        parts.truncate(n.max(0.0) as usize);
+    if parts.len() > MAX_LIST_ELEMENTS {
+        return Err(too_many_elements("split"));
     }
     Ok(BasesValue::List(parts))
 }
@@ -1603,9 +1607,7 @@ fn replace_regex(text: &str, pattern: &RegexLiteral, replacement: &str) -> Resul
     for found in compiled.captures_iter(text).take(limit) {
         let whole = found.get(0).expect("group 0 is the match");
         out.push_str(&text[tail..whole.start()]);
-        let before = out.len();
-        expand_replacement(replacement, &found, &mut out);
-        budget.spend_units(out.len() - before)?;
+        expand_replacement(replacement, &found, &mut out, &mut budget)?;
         tail = whole.end();
     }
     out.push_str(&text[tail..]);
@@ -1616,7 +1618,19 @@ fn replace_regex(text: &str, pattern: &RegexLiteral, replacement: &str) -> Resul
 ///
 /// Not `Captures::expand`: the `regex` crate reads `$1st` as a group NAMED
 /// `1st` and drops it, where JavaScript reads group 1 followed by `st`.
-fn expand_replacement(template: &str, found: &regex::Captures<'_>, out: &mut String) {
+fn expand_replacement(
+    template: &str,
+    found: &regex::Captures<'_>,
+    out: &mut String,
+    budget: &mut ValueBudget,
+) -> Result<()> {
+    // Spent before each push: `$&` repeated in the template multiplies a long
+    // match, so one expansion alone can outgrow the limit.
+    let mut push = |text: &str| -> Result<()> {
+        budget.spend_units(text.len())?;
+        out.push_str(text);
+        Ok(())
+    };
     let group = |digits: &str| {
         digits
             .parse::<usize>()
@@ -1625,7 +1639,7 @@ fn expand_replacement(template: &str, found: &regex::Captures<'_>, out: &mut Str
     };
     let mut rest = template;
     while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
+        push(&rest[..at])?;
         let after = &rest[at + 1..];
         let digits = after.bytes().take(2).take_while(u8::is_ascii_digit).count();
         // Two digits when that group exists, one otherwise.
@@ -1633,20 +1647,20 @@ fn expand_replacement(template: &str, found: &regex::Captures<'_>, out: &mut Str
             .rev()
             .find_map(|len| group(&after[..len]).map(|n| (n, len)));
         rest = if let Some(after) = after.strip_prefix('$') {
-            out.push('$');
+            push("$")?;
             after
         } else if let Some(after) = after.strip_prefix('&') {
-            out.push_str(&found[0]);
+            push(&found[0])?;
             after
         } else if let Some((n, len)) = numbered {
-            out.push_str(found.get(n).map_or("", |m| m.as_str()));
+            push(found.get(n).map_or("", |m| m.as_str()))?;
             &after[len..]
         } else {
-            out.push('$');
+            push("$")?;
             after
         };
     }
-    out.push_str(rest);
+    push(rest)
 }
 
 fn m_regex_matches(
@@ -1868,13 +1882,18 @@ fn m_list_join(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
         None | Some(BasesValue::Null) => String::new(),
         Some(v) => v.to_display_string(),
     };
-    Ok(BasesValue::String(
-        items
-            .iter()
-            .map(|i| i.to_display_string())
-            .collect::<Vec<_>>()
-            .join(&sep),
-    ))
+    let mut budget = ValueBudget::new("join");
+    budget.spend_units(sep.len().saturating_mul(items.len()))?;
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        let text = item.to_display_string();
+        budget.spend_units(text.len())?;
+        if i > 0 {
+            out.push_str(&sep);
+        }
+        out.push_str(&text);
+    }
+    Ok(BasesValue::String(out))
 }
 
 fn m_list_unique(
@@ -2412,11 +2431,26 @@ impl ValueBudget {
     }
 
     pub fn spend(&mut self, value: &BasesValue) -> Result<()> {
+        self.spend_within(value, &crate::depth::Depth::new())
+    }
+
+    /// Depth is weighed as well as size. `reduce([acc], 0)` adds one level per
+    /// element and almost no weight, and every walk over the result -- this one,
+    /// `Clone`, `Drop` -- recurses, so a deep value ends the process.
+    fn spend_within(&mut self, value: &BasesValue, depth: &crate::depth::Depth) -> Result<()> {
+        let _level = depth.enter("List")?;
         match value {
-            BasesValue::String(s) | BasesValue::Tag(s) => self.spend_units(s.len() + 1),
+            BasesValue::String(s) | BasesValue::Tag(s) | BasesValue::Url { text: s } => {
+                self.spend_units(s.len() + 1)
+            }
+            BasesValue::Link {
+                target, display, ..
+            } => self.spend_units(target.len() + display.as_ref().map_or(0, String::len) + 1),
             BasesValue::List(items) => {
                 self.spend_units(1)?;
-                items.iter().try_for_each(|item| self.spend(item))
+                items
+                    .iter()
+                    .try_for_each(|item| self.spend_within(item, depth))
             }
             _ => self.spend_units(1),
         }

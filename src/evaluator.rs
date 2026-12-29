@@ -121,8 +121,13 @@ fn evaluate_within(node: &Node, ctx: &EvalContext, depth: &Depth) -> Result<Base
         NodeKind::Literal(l) => Ok(l.clone().into()),
         NodeKind::List(items) => {
             let mut out = Vec::with_capacity(items.len());
+            // Spent as each element arrives: `[acc, acc, …]` in a `reduce` holds
+            // that many copies before anything downstream could weigh them.
+            let mut budget = ValueBudget::new("[]");
             for item in items {
-                out.push(evaluate_within(item, ctx, depth)?);
+                let value = evaluate_within(item, ctx, depth)?;
+                budget.spend(&value)?;
+                out.push(value);
             }
             Ok(BasesValue::List(out))
         }
@@ -550,23 +555,26 @@ fn add(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
         return shift_date(date, span, Sign::Forward);
     }
     if matches!(a, BasesValue::String(_)) || matches!(b, BasesValue::String(_)) {
-        let joined = BasesValue::String(format!(
+        // Both sides are weighed before the result is allocated.
+        let mut budget = ValueBudget::new("+");
+        budget.spend(a)?;
+        budget.spend(b)?;
+        return Ok(BasesValue::String(format!(
             "{}{}",
             a.to_display_string(),
             b.to_display_string()
-        ));
-        ValueBudget::new("+").spend(&joined)?;
-        return Ok(joined);
+        )));
     }
     if matches!(a, BasesValue::Duration(_)) || matches!(b, BasesValue::Duration(_)) {
         return combine_durations(a, b, i64::checked_add);
     }
     if matches!(a, BasesValue::List(_)) || matches!(b, BasesValue::List(_)) {
+        let mut budget = ValueBudget::new("+");
+        budget.spend(a)?;
+        budget.spend(b)?;
         let mut out = a.to_list();
         out.extend(b.to_list());
-        let joined = BasesValue::List(out);
-        ValueBudget::new("+").spend(&joined)?;
-        return Ok(joined);
+        return Ok(BasesValue::List(out));
     }
     Ok(BasesValue::Number(to_number(a, "+")? + to_number(b, "+")?))
 }
