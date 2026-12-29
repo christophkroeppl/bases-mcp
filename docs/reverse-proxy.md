@@ -37,7 +37,7 @@ is also not optional: rmcp rejects a `Host` it does not recognise with a bare
 
 The port is not part of the match. Every entry `allowed_hosts_for` builds has no
 port in it, and rmcp treats a portless allowed entry as matching any port
-(`host_is_allowed` in `rmcp-3.5.0`'s `streamable_http_server/tower.rs`). So
+(`host_is_allowed` in `rmcp-3.17.1`'s `streamable_http_server/tower.rs`). So
 `Host: 127.0.0.1:8765` and `Host: 127.0.0.1` are both accepted on a loopback
 bind. A proxy that forwards `Host: mcp.example.com` is **refused** on that bind
 and **accepted** only on the `0.0.0.0` bind.
@@ -302,7 +302,7 @@ what stops a single late keep-alive from closing a session that is still live.
   is written, and HTTP/1.0 has no chunked encoding for the stream to travel on.
 - **No buffering and no response compression.** Every response that matters is
   `text/event-stream` — rmcp sends it with `Cache-Control: no-cache` and
-  `X-Accel-Buffering: no` (`rmcp-3.5.0`, `common/server_side_http.rs`), and the
+  `X-Accel-Buffering: no` (`rmcp-3.17.1`, `common/server_side_http.rs`), and the
   POST replies are SSE too, not a single JSON body. A buffering proxy holds a
   frame until the buffer fills and the client sees a connected stream that
   produces nothing.
@@ -315,7 +315,7 @@ one. An unauthenticated client that opens connections and dribbles headers
 holds them indefinitely, which is a slowloris / file-descriptor exhaustion exposure.
 
 What the server does bound is the request body (4 MiB, sent within 60 seconds), the number of open sessions
-(256) and an idle session's life (5 minutes); see "Limits of the listener" in
+(256) and an idle session's life (5 minutes, not counted while its stream is open); see "Limits of the listener" in
 `docs/tooling.md`. A body limit in the proxy must therefore be **at least** 4 MiB, or a
 large `write_note` fails at the proxy — nginx's `client_max_body_size` defaults to 1 MiB.
 

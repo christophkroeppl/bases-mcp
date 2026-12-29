@@ -301,7 +301,7 @@ trusted on.
 The trail landed with this entry: **every tool call is now recorded** — who
 claimed to call it, from where, what it acted on, and what came of it — and so
 is the session's opening, so a caller that connects and calls nothing still
-leaves a record. See `docs/tooling.md` for the record's shape and
+leaves a record, except over MCP `2026-07-28`, which has no opening to record. See `docs/tooling.md` for the record's shape and
 `src/audit.rs` for the rules.
 
 It closes the "and no record of who called what" half of this entry. It does
@@ -358,9 +358,9 @@ Four things are not left to the operator, and are pinned by tests in
   stdin/stdout, so a change that broke the default transport while every HTTP
   test stayed green would fail there rather than ship.
 - **Sessions and request bodies are bounded.** A body is capped at 4 MiB and 60 seconds,
-  open sessions at 256, and a session idle for 5 minutes is closed. That is not rate
-  limiting, and connections are not capped: 256 idle sessions still lock out every new
-  client until they expire.
+  open sessions at 256, and a session idle for 5 minutes is closed unless its stream is
+  open. That is not rate limiting, and connections are not capped: 256 sessions still lock
+  out every new client until they expire, or for as long as their streams are held.
 
 The remaining gap is the network, not the transport: the endpoints above are
 about *which* client reaches the server, and nothing here decides *whether* the
@@ -1152,8 +1152,8 @@ accepted or refused on an outside edit that is up to ten seconds old.
 | **Construct** | `sort: [{property: note.rank, direction: DESC}]` in a view whose `order` does not list `note.rank` |
 | **Ours** | The rows are sorted by it, on both surfaces. |
 | **Obsidian** | The app sorts by it. The CLI ignores the entry: it hands the query only the ordered properties. |
-| **Evidence** | probe on 1.16.2, and the shipped bundle: the CLI passes `order` as the list of known properties, the app's view passes all of them. |
-| **verify-in-obsidian** | yes: the app half is read from the bundle, not watched |
+| **Evidence** | probes on 1.16.2: the open Base shows the rows in the order of the unlisted property, `base:query` on the same file does not. In the bundle the CLI passes `order` as the list of known properties, the app's view passes all of them. |
+| **verify-in-obsidian** | no |
 
 The app is what an author looked at when writing the sort. This is the one place
 where `flat` can differ from the CLI in row ORDER; add the property to `order` and

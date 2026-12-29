@@ -121,7 +121,8 @@ MCP_HTTP_PORT    bind port (default 8765)
 The endpoint is `http://HOST:PORT/mcp`, and it is Streamable HTTP with SSE
 responses: `POST` carries a request, `GET` opens the SSE stream, `DELETE` closes
 a session. Each `initialize` returns an `Mcp-Session-Id` the client echoes on
-every later request.
+every later request. A client of MCP `2026-07-28` is served as well: that version has no
+`initialize` and no sessions, and every request names its own client.
 
 `allowed_hosts` is derived from the bind address, because rmcp rejects a `Host`
 header it does not recognise with a bare `403 Forbidden` and has no way to know
@@ -202,20 +203,22 @@ What the server bounds by itself, all of it fixed in `src/transport.rs`:
 | Request body | 4 MiB | `413 Payload Too Large` |
 | Time to send the body | 60 seconds | `408 Request Timeout` |
 | Open sessions | 256 | `503` with `Retry-After`, for a `POST` that carries no `Mcp-Session-Id` |
-| Idle session | closed after 5 minutes without a message | `404` on the next request; an MCP client then sends `initialize` again |
+| Idle session | closed after 5 minutes without a message, an open stream or a running request | `404` on the next request; an MCP client then sends `initialize` again |
 | Shutdown | open requests get 3 seconds, then streams are closed | the stream ends |
 
 A body is read before anything else about the request is checked, so that an unfinished
 one cannot hold a session slot. An oversized request with a refused `Host` therefore gets
 the `413`, not the `403`.
 
-An open SSE stream does not keep a session alive: the keep-alive comments the server
-sends every 15 seconds are not messages. A sessionless request still being answered counts
+An open SSE stream keeps its session, so a client that only listens is not cut off. The
+server writes a keep-alive comment every 15 seconds, which is how it notices a client that
+went away. A sessionless request still being answered counts
 towards the 256, so a burst of `initialize` cannot overshoot it.
 
 What it does **not** bound: requests per second, connections, and how long a client may
-take to send its headers. There is no rate limit, and 256 idle sessions opened by one
-caller lock out every new one until they expire. All of that belongs to the proxy in
+take to send its headers. There is no rate limit, and 256 sessions opened by one
+caller lock out every new one until they expire, or for as long as it holds their streams
+open. All of that belongs to the proxy in
 front of it; `docs/reverse-proxy.md` has the settings.
 
 #### The container's non-root user is a containment control, not an access control
@@ -263,7 +266,8 @@ HTTP transport has one. The trail says who CLAIMED to call what, from where.
 `notifications/initialized` that the server answers, and it names the session
 before any tool is called. `tools/list` is not recorded — the tool list is
 fixed, public and identical for every caller, so the handshake already says
-who read it.
+who read it. MCP `2026-07-28` has no handshake: its calls are recorded with the client's
+name and peer but no session, and a client that only lists the tools leaves no record.
 
 **A line's position is its FINISH time, not its arrival.** Calls are served
 concurrently and `ts` is written when the call ends, so a slow call appears
