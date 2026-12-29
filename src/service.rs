@@ -667,38 +667,11 @@ fn cell<'a>(
 /// every value the same way. Two copies would be free to drift, and the drift
 /// would only show up as an `includeAllFormulas` response disagreeing with the
 /// columns beside it in the same row.
-pub fn stringified(value: Option<&BasesValue>) -> Option<String> {
-    match value? {
-        BasesValue::Null => None,
-        BasesValue::List(items) => Some(
-            items
-                .iter()
-                .map(|item| stringified(Some(item)).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
-        // A namespace is a record, and a record has no display form of its own.
-        // It is JSON, which is what the TypeScript original emitted — see the
-        // note on `to_json_value`.
-        other => Some(json_text(other)),
-    }
-}
-
-/// The JSON text for one value, as `format=json` emits a cell.
 ///
-/// Every Bases value except a namespace and a list is a scalar to JSON, and the
-/// TypeScript original reached `JSON.stringify` for exactly those two shapes —
-/// a `LinkValue`, `DateValue`, `DurationValue` and `FileValue` are all class
-/// instances, so `typeof value === "object"` caught them too. The field names
-/// below are the ones those classes had, which is what makes the output
-/// comparable with the original rather than merely plausible.
-fn json_text(value: &BasesValue) -> String {
-    match value {
-        BasesValue::Namespace(_) => {
-            serde_json::to_string(&to_json_value(value)).unwrap_or_else(|_| String::from("{}"))
-        }
-        other => other.to_display_string(),
-    }
+/// `None` is JSON null, and Obsidian writes that for every cell with no text: an
+/// empty string and an empty list as well as a missing value. Measured on 1.16.2.
+pub fn stringified(value: Option<&BasesValue>) -> Option<String> {
+    Some(value?.to_display_string()).filter(|text| !text.is_empty())
 }
 
 /// One value as JSON.

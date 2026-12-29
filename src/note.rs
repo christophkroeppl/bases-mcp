@@ -1006,6 +1006,10 @@ pub fn extract_inline_tags(text: &str) -> Vec<String> {
             })
             .into_owned();
     }
+    // A wikilink's `#` opens a subpath or belongs to its alias, never a tag.
+    let stripped = wikilink_span_re().replace_all(&stripped, |caps: &regex::Captures<'_>| {
+        blank_out(caps[0].as_bytes())
+    });
     let mut out: Vec<String> = Vec::new();
     for caps in tag_re().captures_iter(&stripped) {
         let whole = caps.get(0).expect("group 0 of a match always participates");
@@ -1039,6 +1043,8 @@ fn opens_a_tag(before: &str) -> bool {
     let line = &before[before.rfind('\n').map_or(0, |at| at + 1)..];
     match line.chars().next_back() {
         None => true,
+        // A wikilink that was never closed.
+        Some('[') if line.ends_with("[[") => false,
         Some(c) if c.is_whitespace() => true,
         Some('*' | '_' | '~' | '=' | '[' | ']') => true,
         // A blockquote marker, or the end of an HTML tag.
@@ -1306,6 +1312,7 @@ macro_rules! pattern {
     };
 }
 
+pattern!(wikilink_span_re, r"\[\[[^\[\]\n]*\]\]");
 pattern!(
     frontmatter_re,
     r"^(?:\u{FEFF})?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)"

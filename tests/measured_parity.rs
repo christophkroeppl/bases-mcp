@@ -1145,3 +1145,39 @@ fn a_duration_formula_read_from_another_formula_uses_the_clock_too() {
         ["12", "1"]
     );
 }
+
+#[test]
+fn a_hash_inside_a_wikilink_is_not_a_tag() {
+    let (_dir, vault) = loaded_vault(&[(
+        "T.md",
+        "[[#Own]] [[A#Sec|#alias]] [[A| #al2]] ![[#emb]] [[#open [md #intext](A.md) [ #sp ] [#br]\n",
+    )]);
+    assert_eq!(displays(&vault.tags_for("T.md")), ["#intext", "#sp", "#br"]);
+}
+
+#[test]
+fn a_cell_without_text_is_null_and_a_null_inside_a_value_is_spelt_out() {
+    let base = "formulas:\n  empty: '\"\"'\n  none: '[]'\n  nested: '[[]]'\n  held: '[1, null]'\n  joined: '[1, null].join(\"-\")'\nviews:\n  - type: table\n    name: V\n    order: [note.m, formula.empty, formula.none, formula.nested, formula.held, formula.joined]\n";
+    let (_dir, resolver) = vault(&[
+        ("T.base", base),
+        ("a.md", "---\nm: {a: null, b: 2, c: [null], d: x}\n---\n"),
+    ]);
+    let rows = run(async {
+        let base = resolver.load_base("T.base").await?;
+        let result = resolver.query("T.base", &QueryOptions::default()).await?;
+        Ok::<_, bases_mcp::error::BasesError>(resolver.to_json(&result, &base))
+    })
+    .expect("the Base answers");
+    assert_eq!(
+        rows[0],
+        serde_json::json!({
+            "path": "a.md",
+            "m": r#"{"a":"null","b":"2","c":"null","d":"x"}"#,
+            "empty": null,
+            "none": null,
+            "nested": null,
+            "held": "1, null",
+            "joined": "1-null",
+        })
+    );
+}

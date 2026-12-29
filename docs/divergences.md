@@ -542,6 +542,9 @@ rule are pinned by `expressions_answer_what_obsidian_answers` in
 | A month or year that overflows | Runs on, as JavaScript's `setMonth` does: Mar 31 − 1M is Mar 3, Feb 29 + 1y is Mar 1. |
 | `(1).toFixed(101)` | A range error. |
 | A duration as text | Humanised: `a month`, `2 days` for 36 hours, `a few seconds` for zero. |
+| Null inside a list or a map | Spelt out: `[1, null]` reads `1, null`, and joins as `1-null`. |
+| A map as text | JSON of each value's text: `{b: 2}` is `{"b":"2"}`. |
+| A cell with no text | null in `format=json`, for an empty string and an empty list too. |
 | Sorting a mixed list or column | Numbers, then text, then null. Text compares numerically where it holds numbers, and ignores case and accents. |
 | Null in a sorted view | Last, whether the sort is ascending or descending. In a column that is all checkboxes it ties with false. |
 
@@ -599,6 +602,7 @@ Measured on 1.16.2 with one note holding each shape, read back through
 |---|---|
 | Characters in a tag | Any script, emoji, `-`, `_` and `/`. ASCII punctuation and the General Punctuation block end it: `#a.b` is `#a`. |
 | A tag of digits | `#2024` is not a tag; `#1a` and `#00ff00` are. |
+| A `#` inside `[[...]]` | Never a tag: not in `[[#Own]]`, not in an alias. The text of a markdown link can hold one. |
 | Before the `#` | Start of line, whitespace, or inline markup (`*`, `_`, `~`, `=`, `[`, `]`, the `>` of a quote or an HTML tag, the `\|` of a table). **Not** a letter or other punctuation: `(#x)` and `,#x` are not tags. |
 | Code | Nothing in a fence (backtick, tilde or quoted), an indented block or an inline span is a tag or a link. A `%% comment %%` does count; an HTML comment does not. |
 | Links in frontmatter | Every wikilink counts, under any key and at any depth. Plain text naming a note does not. |
@@ -1147,6 +1151,7 @@ Each was measured on 1.16.2. None is reachable from a Base the app writes itself
 | A `.base` file whose root is a list | Refused, naming what was expected | Read as an empty Base: one default view of every note |
 | `groupBy` with both empty-string and missing values | One `(empty)` group | Two groups, both without a heading |
 | `note.tags` where the list holds a null | The list, with a null in it | The cell shows an error. `file.tags` is fine in both |
+| A map as text | Keys in sorted order | Keys as written |
 | `[2, "a", 1].unique()` | First appearance decides the order | Whole numbers come first, in ascending order: the values are keys of a JavaScript object |
 
 ---

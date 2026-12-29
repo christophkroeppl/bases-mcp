@@ -561,7 +561,7 @@ impl BasesValue {
             BasesValue::Regex(r) => format!("/{}/{}", r.body, r.flags),
             BasesValue::List(items) => items
                 .iter()
-                .map(|i| i.to_display_string())
+                .map(BasesValue::element_text)
                 .collect::<Vec<_>>()
                 .join(", "),
             BasesValue::Link {
@@ -572,11 +572,24 @@ impl BasesValue {
             },
             BasesValue::Url { text } => text.clone(),
             BasesValue::File(f) => f.path.clone(),
-            BasesValue::Namespace(map) => map
-                .iter()
-                .map(|(k, v)| format!("{k}: {}", v.to_display_string()))
-                .collect::<Vec<_>>()
-                .join(", "),
+            // JSON, but of each value's TEXT: `{a: 2}` reads `{"a":"2"}`.
+            BasesValue::Namespace(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), v.element_text().into()))
+                    .collect(),
+            )
+            .to_string(),
+        }
+    }
+
+    /// The text of a value held in a list or a map.
+    ///
+    /// Null is blank as a cell and `null` in here, so `[1, null]` reads `1, null`.
+    /// Measured on 1.16.2, in cells, `toString()` and `join()` alike.
+    pub fn element_text(&self) -> String {
+        match self {
+            BasesValue::Null => "null".to_string(),
+            other => other.to_display_string(),
         }
     }
 

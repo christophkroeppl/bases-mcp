@@ -1273,13 +1273,15 @@ fn file_tasks_are_the_documented_extension_with_the_clis_shape() {
     assert_eq!(tasks.len(), 3);
     let first = tasks[0].to_display_string();
     assert!(first.contains("reproduce on staging"), "{first}");
-    assert!(first.contains("completed: false"), "{first}");
-    assert!(first.contains("status:  "), "{first}");
+    assert!(first.contains(r#""completed":"false""#), "{first}");
+    assert!(first.contains(r#""status":" ""#), "{first}");
 
     let done = vault.tasks_for("Tickets/Invoice export.md");
     assert_eq!(done.len(), 1);
     assert!(
-        done[0].to_display_string().contains("completed: true"),
+        done[0]
+            .to_display_string()
+            .contains(r#""completed":"true""#),
         "{:?}",
         done[0]
     );

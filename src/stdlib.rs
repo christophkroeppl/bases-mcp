@@ -2051,7 +2051,7 @@ fn m_list_join(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
     let mut out = String::new();
     for (i, item) in items.iter().enumerate() {
         budget.spend(item)?;
-        let text = item.to_display_string();
+        let text = item.element_text();
         if i > 0 {
             out.push_str(&sep);
         }

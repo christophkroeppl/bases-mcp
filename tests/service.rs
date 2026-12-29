@@ -1935,8 +1935,8 @@ fn stringified_renders_the_shapes_obsidian_stringifies() {
     ]);
     assert_eq!(
         stringified(Some(&list)).as_deref(),
-        Some("a, , b"),
-        "lists join with \", \""
+        Some("a, null, b"),
+        "lists join with \", \", and spell out a null"
     );
 
     let link = BasesValue::Link {
@@ -1983,7 +1983,8 @@ fn a_namespace_is_json_because_a_record_has_no_display_form() {
     let namespace = BasesValue::Namespace(Arc::new(map));
     assert_eq!(
         stringified(Some(&namespace)).as_deref(),
-        Some(r#"{"a":[1],"b":"two"}"#)
+        Some(r#"{"a":"1","b":"two"}"#),
+        "a cell holds the text of each value"
     );
     // `serde_json` renders an `f64` as `1.0`; Obsidian renders the same value as
     // `1`, and `format=json` is compared against the CLI byte for byte.
