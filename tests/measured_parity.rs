@@ -6,10 +6,14 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use bases_mcp::base::{BaseFile, Direction, FilterNode, QueryOptions, QueryResult, parse_base};
-use bases_mcp::service::Resolver;
+use bases_mcp::evaluator::{EvalContext, evaluate_expression};
+use bases_mcp::render::markdown::{RenderStyle, render_markdown};
+use bases_mcp::service::{NoteOptions, Resolver};
+use bases_mcp::stdlib::parse_date_loose;
 use bases_mcp::value::BasesValue;
 use bases_mcp::vault::{FsVaultSource, Vault};
 use common::futures_block_on as run;
@@ -737,4 +741,407 @@ fn a_list_of_one_link_groups_with_every_spelling_of_its_target() {
         ("B.md", "---\ng: \"[[P/X]]\"\n---\n"),
     ]);
     assert_eq!(group_keys(&result).len(), 1, "{:?}", group_keys(&result));
+}
+
+#[test]
+fn list_aggregates_count_only_real_numbers() {
+    // Strings, booleans and nulls are IGNORED by the aggregates, never coerced:
+    // `sum` skips them, `mean` still divides by the whole list length, and
+    // `min`/`max` range over the numbers that remain. No numbers is null.
+    let files: &[(&str, &str)] = &[("ZzB.md", ""), ("Host.md", "")];
+    for (expression, expected) in [
+        ("[1,\"2\",true,null].sum()", "1"),
+        ("[].sum()", ""),
+        ("[\"a\"].sum()", ""),
+        ("[1,2,4,null].mean()", "1.75"),
+        ("[1,\"2\",\"x\"].mean()", "0.3333333333333333"),
+        ("[].mean()", ""),
+        ("[3,\"1\",null,2].min()", "2"),
+        ("[3,\"9\",null,2].max()", "3"),
+        ("[\"b\",\"a\"].min()", ""),
+        ("[4,1,2,null,\"9\"].median()", "2"),
+        ("[1,2,3,10].median()", "2.5"),
+        ("[].median()", ""),
+        ("[1,2,4].stddev()", "1.247219128924647"),
+        ("[1].stddev()", "0"),
+        ("[].stddev()", ""),
+        (
+            "[date(\"2024-12-20\"), date(\"2024-01-03\"), null].earliest()",
+            "2024-01-03T00:00:00",
+        ),
+        (
+            "[date(\"2024-12-20\"), \"2025-01-03\", \"x\"].latest()",
+            "2025-01-03T00:00:00",
+        ),
+        ("[].earliest()", ""),
+        // `unique` is strict: 1 and "1" differ, true is its own value, and the
+        // two nulls collapse to one.
+        ("[1,\"1\",true,1,null,null].unique().length", "4"),
+        // Links dedupe by resolved target and subpath: ZzB and ZzB.md are one
+        // place, ZzB#Sec another.
+        (
+            "[link(\"ZzB\"),link(\"ZzB.md\"),link(\"ZzB#Sec\")].unique().length",
+            "2",
+        ),
+    ] {
+        assert_eq!(
+            eval_on(files, "Host.md", expression),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn number_round_scales_only_for_positive_digits() {
+    // `Math.round(x * 10^digits) / 10^digits` for digits > 0, plain
+    // `Math.round` otherwise — halves UP, so the float dust in 1.005 and 1.255
+    // (both just under their half at 2 digits) rounds them down.
+    let files: &[(&str, &str)] = &[("Host.md", "")];
+    for (expression, expected) in [
+        ("(2.345).round(2)", "2.35"),
+        ("(1.005).round(2)", "1"),
+        ("(1.255).round(2)", "1.25"),
+        ("(-1.5).round()", "-1"),
+        ("(12.5).round(-1)", "13"),
+        ("(2.5).round()", "3"),
+    ] {
+        assert_eq!(
+            eval_on(files, "Host.md", expression),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+/// Evaluate `expression` against a pinned clock of 2026-12-29T11:25 local.
+///
+/// Why pinned: duration units are read by adding the span to NOW, so only a
+/// fixed clock makes the answers (month lengths, the February overflow) the
+/// measured ones rather than a function of when the test runs.
+fn eval_at_clock(expression: &str) -> String {
+    let (_dir, vault) = loaded_vault(&[("A.md", "")]);
+    let clock = parse_date_loose("2026-12-29T11:25:00").expect("the pinned clock parses");
+    let ctx = EvalContext::new(vault.file_value("A.md"), clock);
+    evaluate_expression(expression, &ctx)
+        .expect("the expression evaluates")
+        .to_display_string()
+}
+
+#[test]
+fn durations_read_back_in_another_unit_against_the_clock() {
+    // Obsidian adds the duration to now and takes moment's `diff(now, unit)`:
+    // fixed units divide the span, days remove any UTC-offset change, and
+    // months/years go through moment's monthDiff — including for spans with
+    // no calendar part, which is why 36h is 0.05 months.
+    for (expression, expected) in [
+        ("duration(\"1M\").days", "31"),
+        ("duration(\"1M\").hours", "744"),
+        ("duration(\"1M\").milliseconds", "2678400000"),
+        ("duration(\"1M\").years", "0.08333333333333333"),
+        ("duration(\"1M\").weeks", "4.428571428571429"),
+        ("duration(\"1M\")[\"days\"]", "31"),
+        ("duration(\"1y\").months", "12"),
+        ("duration(\"1y\").weeks", "52.142857142857146"),
+        ("duration(\"1y\").days", "365"),
+        ("duration(\"12M\").years", "1"),
+        ("duration(\"-1M\").days", "-30"),
+        ("duration(\"-1M\").months", "-1"),
+        ("duration(\"36h\").months", "0.05"),
+        ("duration(\"36h\").years", "0.004166666666666667"),
+        ("duration(\"36h\").days", "1.5"),
+        ("duration(\"36h\").minutes", "2160"),
+        ("duration(\"1d\").weeks", "0.14285714285714285"),
+    ] {
+        assert_eq!(eval_at_clock(expression), expected, "{expression}");
+    }
+    // 2026-12-29 + 2M overflows February into 1 March (the `setMonth` rule for
+    // ADDING), and monthDiff anchors then clamp: 62 local days, and a month
+    // fraction just over 2 whose exact digits depend on whether the host zone
+    // springs forward in March — so the fraction is bracketed, the days exact.
+    assert_eq!(eval_at_clock("duration(\"2M\").days"), "62");
+    let months: f64 = eval_at_clock("duration(\"2M\").months")
+        .parse()
+        .expect("months is a number");
+    assert!(
+        (2.03..2.04).contains(&months),
+        "2M in months should be just over 2, got {months}"
+    );
+}
+
+/// A Resolver over a fixture vault under `test/fixtures/<name>`.
+///
+/// Why the fixture directory itself: the fixture IS the vault, so pointing the
+/// backend at it exercises the same path a user's vault takes, read-only.
+fn fixture_resolver(name: &str) -> Arc<Resolver> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test")
+        .join("fixtures")
+        .join(name);
+    Arc::new(run(Resolver::open_dir(dir)).expect("the fixture vault opens"))
+}
+
+/// Query `base` in the fixture vault `name`.
+///
+/// Why through the Resolver: the fixture tests are about the whole pipeline
+/// (parse, order, sort, formulas), which is what `query` runs.
+fn fixture_query(name: &str, base: &str) -> QueryResult {
+    run(fixture_resolver(name).query(base, &QueryOptions::default()))
+        .expect("the fixture base resolves")
+}
+
+#[test]
+fn hyphenated_property_ids_work_in_order_sort_summaries_and_properties() {
+    // `note.my-prop` is one Property ID, not a subtraction, in every place a
+    // Base names a column: the declared properties (with its display name),
+    // the view order, the sort, and the summaries key. And `formula.ab` is not
+    // `formula.a` plus a suffix: a -> b -> ab is a chain, not a false cycle.
+    let resolver = fixture_resolver("property-ids");
+    let result =
+        run(resolver.query("PropertyIds.base", &QueryOptions::default())).expect("resolves");
+    let base = run(resolver.load_base("PropertyIds.base")).expect("loads");
+    // Sorted by the hyphenated property ascending: Beta (1) before Alpha (2).
+    assert_eq!(names(&result), ["Notes/Beta.md", "Notes/Alpha.md"]);
+    for row in &result.rows {
+        assert_eq!(
+            row.values["formula.a"].to_display_string(),
+            "1",
+            "{} formula.a",
+            row.path
+        );
+        assert_eq!(
+            row.values["formula.b"].to_display_string(),
+            "1",
+            "{} formula.b",
+            row.path
+        );
+        assert_eq!(
+            row.values["formula.score-code"].to_display_string(),
+            "1",
+            "{} formula.score-code",
+            row.path
+        );
+    }
+    let markdown = render_markdown(&base, &result, RenderStyle::Structured).expect("renders");
+    assert!(
+        markdown.contains("My Prop"),
+        "the configured display name is not the header: {markdown}"
+    );
+    let footer: Vec<&str> = markdown
+        .lines()
+        .last()
+        .expect("a footer line")
+        .split('|')
+        .map(str::trim)
+        .collect();
+    // file.name blank, my-prop Sum 1+2, status-code none, score-code Sum 1+1.
+    assert_eq!(footer[2], "3", "my-prop summary: {markdown}");
+    assert_eq!(footer[4], "2", "score-code summary: {markdown}");
+}
+
+#[test]
+fn mixed_tag_shapes_read_only_the_string_elements() {
+    // Frontmatter `tags` in every shape Obsidian meets: only the STRING
+    // elements become tags (body tags first), commas are not separators, and
+    // a shape with no string elements is simply no tags.
+    let result = fixture_query("mixed-tags", "MixedTags.base");
+    let shown: std::collections::BTreeMap<&str, String> = result
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row.path.as_str(),
+                row.values["formula.t"].to_display_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown["Notes/N1.md"], "#inline1, #x, #a,b",
+        "body tag first, then the string elements"
+    );
+    assert_eq!(shown["Notes/N2.md"], "", "a spaced string is not a tag");
+    assert_eq!(shown["Notes/N3.md"], "", "a nested list holds no tag");
+    assert_eq!(shown["Notes/N4.md"], "", "a bare number is not a tag");
+    assert_eq!(shown["Notes/N5.md"], "", "a mapping is not a tag");
+    assert_eq!(shown["Notes/N6.md"], "#ok", "null elements are dropped");
+}
+
+#[test]
+fn a_note_linking_itself_has_link_to_itself_and_is_its_own_backlink() {
+    // A self-link — spelled `[[Self]]` or `[[#Own]]` — resolves to the note it
+    // sits in, so the note hasLink itself and appears among its own backlinks;
+    // a note that merely links elsewhere does neither.
+    let result = fixture_query("self-links", "SelfLinks.base");
+    let by_path: std::collections::BTreeMap<&str, &bases_mcp::base::ResolvedRow> = result
+        .rows
+        .iter()
+        .map(|row| (row.path.as_str(), row))
+        .collect();
+    assert_eq!(
+        by_path["Notes/Self.md"].values["formula.has_self"].to_display_string(),
+        "true"
+    );
+    assert_eq!(
+        by_path["Notes/Other.md"].values["formula.has_self"].to_display_string(),
+        "false"
+    );
+    assert!(
+        by_path["Notes/Self.md"].values["formula.own_backlinks"]
+            .to_display_string()
+            .contains("[[Notes/Self.md|Self]]"),
+        "Self is not its own backlink: {:?}",
+        by_path["Notes/Self.md"].values["formula.own_backlinks"]
+    );
+}
+
+#[test]
+fn null_and_malformed_filter_children_are_refused() {
+    // A null child is not dropped and a scalar group is not an expression:
+    // both are refused rather than quietly meaning "no filter".
+    for filters in [
+        "and: [null]",
+        "or: [3]",
+        "and: 'file.ext == \"md\"'",
+        "not: []\n      foo: 1",
+    ] {
+        let yaml = format!("filters:\n  {filters}\nviews:\n  - type: table\n    name: V\n");
+        assert!(
+            parse_base("T.base", &yaml).is_err(),
+            "filters {filters:?} is refused"
+        );
+    }
+}
+
+#[test]
+fn limit_applies_to_the_sorted_rows_before_grouping() {
+    // The limit cuts the sorted ROWS, then grouping happens over what is left:
+    // a per-group limit would keep two rows of the second group too.
+    let base = "views:\n  - type: table\n    name: V\n    order: [file.name, g]\n    limit: 2\n    groupBy: {property: g, direction: ASC}\n";
+    let result = query_files(&[
+        ("T.base", base),
+        ("a.md", "---\ng: 1\n---\n"),
+        ("b.md", "---\ng: 1\n---\n"),
+        ("c.md", "---\ng: 2\n---\n"),
+        ("d.md", "---\ng: 2\n---\n"),
+    ]);
+    assert_eq!(names(&result), ["a.md", "b.md"]);
+    let groups = result.groups.as_ref().expect("grouped");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].rows.len(), 2);
+}
+
+#[test]
+fn earliest_summary_keeps_the_local_midnight_the_property_holds() {
+    // A frontmatter date is LOCAL midnight in any timezone; `earliest` must
+    // answer that midnight with a time, not a UTC rebuild that lands on the
+    // previous day east of Greenwich — which is why this asserts the exact
+    // datetime string rather than the day.
+    let (_dir, resolver) = vault(&[
+        (
+            "T.base",
+            "views:\n  - type: table\n    name: V\n    order: [file.name, note.due]\n    summaries:\n      note.due: Earliest\n",
+        ),
+        ("a.md", "---\ndue: 2024-12-20\n---\n"),
+        ("b.md", "---\ndue: 2024-01-03\n---\n"),
+    ]);
+    let base = run(resolver.load_base("T.base")).expect("loads");
+    let result = run(resolver.query("T.base", &QueryOptions::default())).expect("resolves");
+    let markdown = render_markdown(&base, &result, RenderStyle::Structured).expect("renders");
+    assert!(
+        markdown.contains("2024-01-03T00:00:00"),
+        "earliest lost its local midnight: {markdown}"
+    );
+}
+
+#[test]
+fn link_summaries_resolve_through_the_service() {
+    // `Unique` over a link column counts PLACES through the vault: `[[ZzB]]`
+    // and `[[ZzB.md]]` are one link, so the footer answers 1 — a render with
+    // no vault behind it would compare raw spellings and answer 2.
+    let (_dir, resolver) = vault(&[
+        (
+            "T.base",
+            "filters: 'fl != null'\nviews:\n  - type: table\n    name: V\n    order: [file.name, note.fl]\n    summaries:\n      note.fl: Unique\n",
+        ),
+        ("ZzB.md", ""),
+        ("Host.md", "![[T.base]]\n"),
+        ("one.md", "---\nfl: \"[[ZzB]]\"\n---\n"),
+        ("two.md", "---\nfl: \"[[ZzB.md]]\"\n---\n"),
+    ]);
+    let view =
+        run(resolver.read_note("Host.md", NoteOptions::projection())).expect("the host note reads");
+    assert!(
+        view.content.lines().any(|line| {
+            line.split('|')
+                .nth(2)
+                .is_some_and(|cell| cell.trim() == "1")
+        }),
+        "the link Unique summary did not resolve to one place:\n{}",
+        view.content
+    );
+}
+
+#[test]
+fn only_the_md_of_a_link_is_optional() {
+    let (_dir, vault) = loaded_vault(&[
+        ("Foo.md", ""),
+        ("Foo.base", "views: []\n"),
+        ("v1.2.md", ""),
+        ("Dots.md", ""),
+        ("ToBase.md", "[[Foo.base]] ![[Foo.base]] [[foo.BASE]]"),
+        ("ToPdf.md", "[[Foo.pdf]] [[Dots.v3]]"),
+        ("ToNote.md", "[[Foo]]"),
+        ("ToUpper.md", "[[Foo.MD]]"),
+        ("ToVersion.md", "[[V1.2]]"),
+        ("ToPrefix.md", "[[v1]]"),
+    ]);
+    assert_eq!(
+        displays(&vault.backlinks_for("Foo.md")),
+        ["[[ToNote.md|ToNote]]", "[[ToUpper.md|ToUpper]]"]
+    );
+    assert_eq!(
+        displays(&vault.backlinks_for("v1.2.md")),
+        ["[[ToVersion.md|ToVersion]]"]
+    );
+    assert!(vault.backlinks_for("Dots.md").is_empty());
+    assert_eq!(vault.resolve("Foo.base"), None);
+    assert_eq!(vault.resolve("Foo.pdf"), None);
+    assert_eq!(vault.resolve("v1.2").as_deref(), Some("v1.2.md"));
+    assert_eq!(vault.resolve_base("foo.BASE").as_deref(), Some("Foo.base"));
+}
+
+#[test]
+fn frontmatter_links_are_listed_as_written_and_not_by_key() {
+    let (_dir, vault) = loaded_vault(&[(
+        "Host.md",
+        "---\nzeta: \"[[B]]\"\nalpha: \"[[A]]\"\ntags: [\"[[tag]]\"]\nnest:\n  y: \"[[B|ny]]\"\n  b: [\"[[A|n1]]\", \"[[B|n2]]\"]\n  a: \"[[A|na]]\"\n10: \"[[B|ten]]\"\n2: \"[[A|two]]\"\n---\n[[A|body]] ![[B|embed]]\n",
+    )]);
+    assert_eq!(
+        displays(&vault.links_for("Host.md")),
+        [
+            "[[A|two]]",
+            "[[B|ten]]",
+            "[[B|B]]",
+            "[[A|A]]",
+            "[[B|ny]]",
+            "[[A|n1]]",
+            "[[B|n2]]",
+            "[[A|na]]",
+            "[[A|body]]",
+            "[[B|embed]]",
+        ]
+    );
+}
+
+#[test]
+fn a_duration_formula_read_from_another_formula_uses_the_clock_too() {
+    let base = "formulas:\n  d: 'duration(\"1y\")'\n  months: 'formula.d.months'\n  same: '[file, file].unique().length'\nviews:\n  - type: table\n    name: V\n    order: [formula.months, formula.same]\n";
+    let result = query_files(&[("T.base", base), ("a.md", "")]);
+    assert_eq!(
+        displays(&[
+            result.rows[0].values["formula.months"].clone(),
+            result.rows[0].values["formula.same"].clone(),
+        ]),
+        ["12", "1"]
+    );
 }

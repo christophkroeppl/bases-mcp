@@ -59,7 +59,9 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::note::{ParsedNote, TaskItem, WikiLink, parse_note_with_embeds};
-use crate::value::{BasesDate, BasesValue, FileAccessors, FileValue, strip_extension};
+use crate::value::{
+    BasesDate, BasesValue, FileAccessors, FileValue, strip_extension, strip_note_extension,
+};
 
 /// One indexed note, with its frontmatter already coerced.
 #[derive(Debug, Clone)]
@@ -258,10 +260,10 @@ impl Vault {
         // extension.
         for path in index.notes.keys() {
             register(&mut index.by_path, path, path);
-            register(&mut index.by_path, path, &strip_extension(path));
+            register(&mut index.by_path, path, strip_note_extension(path));
             let base = path.rsplit('/').next().unwrap_or(path);
             register(&mut index.by_path, path, base);
-            register(&mut index.by_path, path, &strip_extension(base));
+            register(&mut index.by_path, path, strip_note_extension(base));
         }
         index.bases.sort();
         for path in &index.bases {
@@ -278,16 +280,19 @@ impl Vault {
 
         // Built once, from the same `links_for` the query path reads, so a
         // backlink and a `file.links` entry are the same fact. It resolves
-        // against `by_path`, which is why this runs after the loop above.
+        // against `by_path`, which is why this runs after the loop above. Only a
+        // link that reached a note counts, so the key is that note's path.
         let mut backlinks: HashMap<String, Vec<String>> = HashMap::new();
         for path in index.notes.keys() {
             for link in index.links_for(path) {
-                let Some(hit) = link.link_target() else {
+                let BasesValue::Link {
+                    resolved: Some(hit),
+                    ..
+                } = link
+                else {
                     continue;
                 };
-                let entry = backlinks
-                    .entry(strip_extension(hit).to_string())
-                    .or_default();
+                let entry = backlinks.entry(hit).or_default();
                 // One hit is enough: a note that links here twice is still one
                 // backlink, and the current note's entries are contiguous.
                 if entry.last().map(String::as_str) != Some(path.as_str()) {
@@ -471,7 +476,7 @@ impl Vault {
     pub fn backlinks_for(&self, path: &str) -> Vec<BasesValue> {
         self.index()
             .backlinks
-            .get(&strip_extension(path))
+            .get(path)
             .map(|sources| {
                 sources
                     .iter()
@@ -560,8 +565,10 @@ impl Index {
             return Vec::new();
         };
         let mut out: Vec<BasesValue> = Vec::new();
-        for value in note.frontmatter.values() {
-            self.collect_links(path, value, &mut out);
+        for text in &note.parsed.frontmatter_links {
+            if let Some((target, display)) = wikilink(text) {
+                out.push(self.link_value_for(path, &target, display.as_deref()));
+            }
         }
         let (embeds, links): (Vec<_>, Vec<_>) =
             note.parsed.links.iter().partition(|link| link.embedded);
@@ -569,24 +576,6 @@ impl Index {
             out.push(self.link_value_for(path, &full_target(link), link.display.as_deref()));
         }
         out
-    }
-
-    fn collect_links(&self, source: &str, value: &BasesValue, out: &mut Vec<BasesValue>) {
-        match value {
-            BasesValue::Link {
-                target, display, ..
-            } => out.push(self.link_value_for(source, target, display.as_deref())),
-            BasesValue::List(items) => {
-                items
-                    .iter()
-                    .for_each(|item| self.collect_links(source, item, out));
-            }
-            BasesValue::Namespace(map) => {
-                map.values()
-                    .for_each(|item| self.collect_links(source, item, out));
-            }
-            _ => {}
-        }
     }
 }
 

@@ -167,8 +167,9 @@ pub struct DraftSeed {
 ///
 /// Bounded by TTL rather than by a timer: nothing lives long enough to pile up,
 /// so there is no sweep task to keep alive and no state that survives a restart
-/// by accident. `RefCell` because a server is one vault in one process and
-/// answers one call at a time.
+/// by accident. An `RwLock`, not a `RefCell`, because the store is reached by
+/// `&self` methods on the shared Resolver and drafts may be put and taken from
+/// whichever worker thread a call lands on.
 #[derive(Debug)]
 pub struct DraftStore {
     drafts: RwLock<HashMap<String, StoredDraft>>,

@@ -56,7 +56,9 @@ returns" and byte parity cannot both hold for one output. On `flat` the
 centring is load-bearing, not incidental: the surface is byte-compared against
 `obsidian base:query format=md`, so left-aligning it would be a parity failure.
 `structured` left-aligns deliberately — centred text is harder to scan, and
-nothing diffs that surface against the CLI. The Projection is never written
+nothing diffs that surface against the CLI. Its summaries footer says what the
+app's own footer says (see "Built-in summaries" below), with one addition: `Count`,
+the number of rows, which Obsidian does not have. The Projection is never written
 back to disk — Obsidian would reject it, since a `base` fence must contain live
 YAML — so it carries no parity obligation.
 
@@ -543,6 +545,51 @@ rule are pinned by `expressions_answer_what_obsidian_answers` in
 | Sorting a mixed list or column | Numbers, then text, then null. Text compares numerically where it holds numbers, and ignores case and accents. |
 | Null in a sorted view | Last, whether the sort is ascending or descending. In a column that is all checkboxes it ties with false. |
 
+### What a `.base` file may hold
+
+Measured on 1.16.2 with one Base per row. Pinned in `tests/measured_parity.rs`; the
+live comparison is `temporary_bases_answer_as_the_cli_answers` in `tests/parity.rs`.
+A refusal fails the whole Base, in both.
+
+| Construct | Obsidian's behaviour |
+|---|---|
+| A null, number or boolean inside `and`, `or` or `not` | Refused. |
+| `and`, `or` or `not` holding text or null | Refused. |
+| `filters` as `{}`, a list or a number | Refused. A view's own `filters` may not be null or `0` either. |
+| The Base's `filters` as null, `""` or `0` | No filter. |
+| A view's `filters: ""`, and `""` inside a group | Passes no row: an empty expression is null. |
+| `and: []`, `not: []`, `or: []` | Every row, every row, no row. See D20. |
+| `order` as null or text, or holding anything but text | Refused. |
+| `views: null`, or a view without a name | Refused. |
+| No `views`, `views: []`, or an empty file | One table named `View`. |
+| A formula or summary that is not text; `groupBy` without a direction; a null in `sort` | Refused. |
+| An empty formula | null. |
+| `limit` of 0, below 0, null or text | No limit. |
+| `limit: 2.5` over eight rows | The first two rows AND the last: JavaScript's `splice(2.5, 5.5)`. |
+| `limit` with `groupBy` | The limit is applied first, then the rows are grouped. |
+| A sort `direction` missing or in lower case | That entry is ignored. |
+| `groupBy.groupOrder` | Rows whose group is not listed are dropped, before the limit. A null entry stands for no value, not for `""`. |
+| Order of groups | By value, not by its text; the group without a value is last in both directions. |
+
+### Built-in summaries
+
+A built-in summary is an expression over `values`, the column's cells including the
+empty ones, and a custom one under `summaries:` is the same thing written by the
+author. Read from the shipped bundle; the list functions behind them were measured
+with formulas. Pinned in `tests/measured_parity.rs`.
+
+| Construct | Obsidian's behaviour |
+|---|---|
+| Which set of names applies | The type of the first value that is not null. `Sum` on a column of text is blank. |
+| A column with no values | Blank, except for the counting summaries. |
+| `[1, 2, 4, null].mean()` | `1.75`: a null counts as a zero. |
+| `[1, "2", true, null].sum()` | `1`: only numbers are added. `[].sum()` is null. |
+| `[3, "9", null, 2].max()` | `3`: text that looks like a number is not one. |
+| `[4, 1, 2, null, "9"].median()` | `2`; for an even count, the mean of the middle two. |
+| `[1, 2, 4].stddev()` | `1.247…`: the population deviation. One value gives 0. |
+| `earliest()`, `latest()` | A date AND time, at local midnight for a date-only value. |
+| `(1.005).round(2)`, `(2.345).round(2)`, `(-1.5).round()` | `1`, `2.35`, `-1`: `Math.round` on the scaled number. |
+
 ### What counts as a tag or a link
 
 Measured on 1.16.2 with one note holding each shape, read back through
@@ -556,6 +603,16 @@ Measured on 1.16.2 with one note holding each shape, read back through
 | Code | Nothing in a fence (backtick, tilde or quoted), an indented block or an inline span is a tag or a link. A `%% comment %%` does count; an HTML comment does not. |
 | Links in frontmatter | Every wikilink counts, under any key and at any depth. Plain text naming a note does not. |
 | Markdown links | A percent-encoded href is decoded, and `![alt](x.png)` is an embed. |
+| `tags: [x, 42, "a,b", "sp ace", null]` | `#x` and `#a,b`. An entry that is not text, or holds a space, is not a tag; a comma does not split a list entry. |
+| `tags: [[nest]]`, or a map | No tags. |
+| Order and repeats in `file.tags` | The body's tags first, then the frontmatter's. Repeats go only when spelt the same: `#body` and `#Body` both stay. |
+| `file.hasTag("deep")` | Matches `#deep` and `#deep/er`, in any case; not `"dee"`, `"deep/"` or `""`. |
+| Order and repeats in `file.links` | Frontmatter, then links, then embeds. Repeats are kept. Frontmatter links come as written, nested ones too, except that whole-number keys go first. |
+| The extension in a link | Only `.md` may be left out. `[[Foo.base]]` and `[[Foo.pdf]]` do not reach `Foo.md`; `[[v1.2]]` reaches `v1.2.md`. |
+| A link with a subpath | `[[ZzB#Sec]]` shows as `[[ZzB#Sec\|ZzB > Sec]]`, `[[#Own]]` as `[[#Own\|Own]]`. |
+| A note that links to itself | Is in its own `file.links` AND its own `file.backlinks`. |
+| When two links are equal | Same note and same subpath, ignoring the case of the subpath. `link("Nope/X") == link("X")` is false when neither resolves. |
+| A link and a file | `link("ZzB#Sec") == file` is true on ZzB: the subpath does not count here. |
 
 ### The case rules of the string methods
 
@@ -1003,14 +1060,16 @@ including itself, so one empty denominator would reorder a sorted view.
 
 | | |
 |---|---|
-| **Construct** | Duration strings with several or fractional parts, a Date plus a bare number, and calendar parts read back as another unit |
-| **Ours** | `"1M 2d"`, `"1.5M"` and `"1500ms"` are durations. `date + number` adds milliseconds. `duration("1M").days` is `0` and `duration("1y").months` is `0`: months and years are kept apart from the exact span, because how long a month is depends on where it is added. |
-| **Obsidian** | The three strings are null. `date + number` is an error. `duration("1M").days` is `31`, `duration("1y").months` is `12`. |
+| **Construct** | Duration strings with several or fractional parts, and a Date plus a bare number |
+| **Ours** | `"1M 2d"`, `"1.5M"` and `"1500ms"` are durations. `date + number` adds milliseconds. |
+| **Obsidian** | The three strings are null. `date + number` is an error. |
 | **Evidence** | probe on 1.16.2. |
 | **verify-in-obsidian** | no |
 
-Adding a duration to a date agrees with Obsidian, which is the use that matters;
-only reading a calendar duration back in another unit does not.
+Adding a duration to a date agrees with Obsidian, and so does reading a calendar
+duration back in another unit, which this entry used to list as a difference.
+Obsidian measures a month from NOW: `duration("1M").days` is 31 in December and 28
+in February. Ours does the same from the query's one clock (D13).
 
 ---
 
@@ -1048,6 +1107,50 @@ index: a refresh swaps in a new one and never edits the old one under a reader.
 
 ---
 
+## D19 — A sort on a property the view does not order is honoured
+
+| | |
+|---|---|
+| **Construct** | `sort: [{property: note.rank, direction: DESC}]` in a view whose `order` does not list `note.rank` |
+| **Ours** | The rows are sorted by it, on both surfaces. |
+| **Obsidian** | The app sorts by it. The CLI ignores the entry: it hands the query only the ordered properties. |
+| **Evidence** | probe on 1.16.2, and the shipped bundle: the CLI passes `order` as the list of known properties, the app's view passes all of them. |
+| **verify-in-obsidian** | yes: the app half is read from the bundle, not watched |
+
+The app is what an author looked at when writing the sort. This is the one place
+where `flat` can differ from the CLI in row ORDER; add the property to `order` and
+the two agree.
+
+---
+
+## D20 — Filters mean the same whether or not the Base has filters too
+
+| | |
+|---|---|
+| **Construct** | An empty `or: []`, or a doubled `not`, when the Base AND the view both have filters |
+| **Ours** | `or: []` passes no row, and `not: [{not: [a, b]}]` is `a OR b`, everywhere. |
+| **Obsidian** | The same while only one of the two levels has filters. With both, it merges and simplifies them first: an empty group is dropped, so `or: []` passes every row, and the doubled `not` flattens to `a AND b`. |
+| **Evidence** | probe on 1.16.2, each filter alone and beside a filter of the other level. |
+| **verify-in-obsidian** | no |
+
+The simplification changes what the filter means, depending on a filter somewhere
+else in the file. Copying it would return rows the text of the filter excludes.
+
+---
+
+## D21 — Small differences left in place
+
+Each was measured on 1.16.2. None is reachable from a Base the app writes itself.
+
+| Construct | Ours | Obsidian |
+|---|---|---|
+| A `.base` file whose root is a list | Refused, naming what was expected | Read as an empty Base: one default view of every note |
+| `groupBy` with both empty-string and missing values | One `(empty)` group | Two groups, both without a heading |
+| `note.tags` where the list holds a null | The list, with a null in it | The cell shows an error. `file.tags` is fine in both |
+| `[2, "a", 1].unique()` | First appearance decides the order | Whole numbers come first, in ascending order: the values are keys of a JavaScript object |
+
+---
+
 ## Bugs found in this implementation
 
 Recorded separately from the divergences above, because these are defects we
@@ -1065,8 +1168,9 @@ The cost was not confined to `file.links`: `backlinksFor` is built on
 `linksFor`, so a note whose first link pointed elsewhere could lose a backlink
 entirely.
 
-Fixed in both implementations by keying on the value's own string form. A
-repeated link is still deduplicated, which is what the original reached for.
+Fixed in both implementations by keying on the value's own string form. That still
+dropped a repeated link, and the comparison with 1.16.2 later showed that Obsidian
+keeps repeats, so the Rust tree no longer deduplicates links or embeds at all.
 Pinned by `file_links_keeps_every_distinct_link` on the Rust side and
 `file.links keeps every distinct link` on the TypeScript side.
 

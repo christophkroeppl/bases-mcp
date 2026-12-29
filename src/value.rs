@@ -464,6 +464,18 @@ pub fn strip_extension(path: &str) -> String {
     }
 }
 
+/// A path without the `.md` a link may leave out, in any case.
+///
+/// `.md` and nothing else: `[[Foo.base]]` and `[[Foo.pdf]]` name other files, so
+/// they must not reach `Foo.md`, and the note `v1.2.md` is linked as `[[v1.2]]`,
+/// where the `.2` is part of its name. Measured on 1.16.2.
+pub fn strip_note_extension(path: &str) -> &str {
+    match path.rfind('.') {
+        Some(i) if i > 0 && path[i..].eq_ignore_ascii_case(".md") => &path[..i],
+        _ => path,
+    }
+}
+
 impl BasesValue {
     /// Obsidian's truthiness: an empty list is falsy, a zero is truthy, and
     /// `""` is truthy. Only the empty list and null are falsy among the

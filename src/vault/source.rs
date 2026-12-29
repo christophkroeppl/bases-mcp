@@ -7,12 +7,11 @@
 //!
 //! The trait is `async` because one of its two implementations is: WebDAV is
 //! HTTP, and an interface that cannot express a round trip would force the
-//! filesystem backend to pretend it has one. The futures are `?Send` on purpose.
-//! [`crate::value::FileValue`] is built out of `Rc`s and is therefore `!Send`
-//! already, and the server is a stdio process that answers one call at a time —
-//! requiring `Send` here would buy nothing and cost the borrow checker every
-//! method that has to touch its own caches across an await. rmcp has a `local`
-//! feature for exactly this shape of server.
+//! filesystem backend to pretend it has one. The trait is `Send + Sync` and
+//! `#[async_trait]`'s futures are `Send` by default, matching the values above
+//! this interface: [`crate::value::FileValue`] is built out of `Arc`s carrying
+//! `Send + Sync` accessors, over an `Arc`/`RwLock` index, so nothing here is
+//! thread-confined and no `local` server mode is needed for either.
 
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset};

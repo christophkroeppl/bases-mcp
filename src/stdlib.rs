@@ -501,7 +501,7 @@ fn compare_loose(a: &BasesValue, b: &BasesValue) -> std::cmp::Ordering {
     SortKey::of(a).cmp(&SortKey::of(b))
 }
 
-/// Where a value sorts in `list.sort()`, `min()` and `max()`.
+/// Where a value sorts in `list.sort()`.
 ///
 /// A key rather than a pairwise comparison so the order is TOTAL. Comparing
 /// numbers as numbers, dates as dates and everything else as text gives cycles
@@ -1817,10 +1817,18 @@ fn m_num_floor(
 
 /// JavaScript's `Math.round`: a half goes UP, so `(2.5).round()` is 3 and
 /// `(-2.5).round()` is -2. Measured on 1.16.2.
+///
+/// Only a POSITIVE digit count scales: Obsidian computes
+/// `Math.round(x * 10^digits) / 10^digits` when `digits > 0` and plain
+/// `Math.round(x)` otherwise, so `(12.5).round(-1)` is 13, not 10.
 fn m_num_round(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
     let value = as_number(target, "round")?;
     let digits = to_number_loose(&arg(args, 0)).unwrap_or(0.0);
-    let factor = 10f64.powi(digits as i32);
+    let factor = if digits > 0.0 {
+        10f64.powi(digits as i32)
+    } else {
+        1.0
+    };
     let scaled = value * factor;
     // Past the precision of a double there is nothing to round.
     if factor == 0.0 || !scaled.is_finite() {
@@ -1993,6 +2001,51 @@ fn m_list_join(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
     ))
 }
 
+/// Strict, type-sensitive equality for `unique`: `1` and `"1"` are distinct,
+/// booleans never equal numbers, and nulls collapse to one.
+///
+/// Loose equality would merge those across types because Obsidian's `==`
+/// coerces, but `unique` compares with strict equality, so the type is part of
+/// the answer. Links are the one exception: two links are the same element
+/// when they resolve to the same note and subpath, which is the link rule
+/// `==` uses, because `[link("ZzB"), link("ZzB.md")]` holds one place twice.
+fn strict_equals(a: &BasesValue, b: &BasesValue, ctx: &EvalContext) -> bool {
+    match (a, b) {
+        (BasesValue::Null, BasesValue::Null) => true,
+        (
+            BasesValue::Link {
+                target: a_target,
+                resolved: a_resolved,
+                ..
+            },
+            BasesValue::Link {
+                target: b_target,
+                resolved: b_resolved,
+                ..
+            },
+        ) => links_equal(
+            a_target,
+            a_resolved,
+            b_target,
+            b_resolved,
+            &ctx_resolve(ctx),
+        ),
+        (BasesValue::List(x), BasesValue::List(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(xa, ya)| strict_equals(xa, ya, ctx))
+        }
+        (BasesValue::Bool(x), BasesValue::Bool(y)) => x == y,
+        (BasesValue::Number(x), BasesValue::Number(y)) => x == y,
+        (BasesValue::String(x), BasesValue::String(y)) => x == y,
+        (BasesValue::Tag(x), BasesValue::Tag(y)) => x == y,
+        (BasesValue::Date(x), BasesValue::Date(y)) => x == y,
+        (BasesValue::Duration(x), BasesValue::Duration(y)) => x == y,
+        (BasesValue::Url { text: x }, BasesValue::Url { text: y }) => x == y,
+        (BasesValue::Regex(x), BasesValue::Regex(y)) => x == y,
+        (BasesValue::File(x), BasesValue::File(y)) => x.path == y.path,
+        _ => false,
+    }
+}
+
 fn m_list_unique(
     target: &BasesValue,
     _args: &[BasesValue],
@@ -2001,7 +2054,10 @@ fn m_list_unique(
     let items = as_list(target, "unique")?;
     let mut out: Vec<BasesValue> = Vec::new();
     for item in items {
-        if !out.iter().any(|existing| loose_equals(existing, item, ctx)) {
+        if !out
+            .iter()
+            .any(|existing| strict_equals(existing, item, ctx))
+        {
             out.push(item.clone());
         }
     }
@@ -2066,14 +2122,29 @@ fn m_list_slice(
     Ok(BasesValue::List(slice.to_vec()))
 }
 
+/// The numbers in a list, and nothing else.
+///
+/// The aggregates count only real Numbers: a string that spells one, a boolean
+/// and a null are ignored rather than coerced, because Obsidian's `sum` and
+/// friends skip every element that is not a Number. Coercing would make
+/// `[1, "2", true, null].sum()` answer 4 where Obsidian answers 1.
+fn list_numbers(items: &[BasesValue]) -> Vec<f64> {
+    items
+        .iter()
+        .filter_map(|v| match v {
+            BasesValue::Number(n) => Some(*n),
+            _ => None,
+        })
+        .collect()
+}
+
 fn m_list_sum(target: &BasesValue, _args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
     let items = as_list(target, "sum")?;
-    Ok(BasesValue::Number(
-        items
-            .iter()
-            .map(|v| to_number_loose(v).unwrap_or(0.0))
-            .sum(),
-    ))
+    let numbers = list_numbers(items);
+    if numbers.is_empty() {
+        return Ok(BasesValue::Null);
+    }
+    Ok(BasesValue::Number(numbers.iter().sum()))
 }
 
 fn m_list_mean(
@@ -2082,13 +2153,15 @@ fn m_list_mean(
     _ctx: &EvalContext,
 ) -> Result<BasesValue> {
     let items = as_list(target, "mean")?;
-    if items.is_empty() {
+    let numbers = list_numbers(items);
+    if numbers.is_empty() {
         return Ok(BasesValue::Null);
     }
-    let total: f64 = items
-        .iter()
-        .map(|v| to_number_loose(v).unwrap_or(0.0))
-        .sum();
+    // Divided by the WHOLE list length, ignored elements included: Obsidian
+    // sums the numbers it finds and divides by `values.length`, so
+    // `[1, 2, 4, null].mean()` is 1.75 rather than the 2.33 a numbers-only
+    // divisor would give.
+    let total: f64 = numbers.iter().sum();
     Ok(BasesValue::Number(total / items.len() as f64))
 }
 
@@ -2101,36 +2174,111 @@ fn m_list_count(
 }
 
 fn m_list_min(target: &BasesValue, _args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
-    extremum(as_list(target, "min")?, std::cmp::Ordering::Less)
+    let numbers = list_numbers(as_list(target, "min")?);
+    Ok(numbers
+        .into_iter()
+        .reduce(f64::min)
+        .map_or(BasesValue::Null, BasesValue::Number))
 }
 
 fn m_list_max(target: &BasesValue, _args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
-    extremum(as_list(target, "max")?, std::cmp::Ordering::Greater)
+    let numbers = list_numbers(as_list(target, "max")?);
+    Ok(numbers
+        .into_iter()
+        .reduce(f64::max)
+        .map_or(BasesValue::Null, BasesValue::Number))
 }
 
-fn extremum(items: &[BasesValue], want: std::cmp::Ordering) -> Result<BasesValue> {
-    let Some(first) = items.first() else {
+/// The middle number of a list, or the mean of the two middle ones.
+///
+/// The middle of the NUMBERS only, unlike `mean`'s whole-list divisor, because
+/// a median is a position in the sorted numbers and ignored elements have no
+/// position in one. Null when the list holds no numbers.
+fn m_list_median(
+    target: &BasesValue,
+    _args: &[BasesValue],
+    _ctx: &EvalContext,
+) -> Result<BasesValue> {
+    let mut numbers = list_numbers(as_list(target, "median")?);
+    if numbers.is_empty() {
         return Ok(BasesValue::Null);
+    }
+    numbers.sort_by(f64::total_cmp);
+    let mid = numbers.len() / 2;
+    let median = if numbers.len() % 2 == 1 {
+        numbers[mid]
+    } else {
+        (numbers[mid - 1] + numbers[mid]) / 2.0
     };
-    // A null is "less than" anything here, although `sort()` puts it last.
-    if items.iter().any(|v| matches!(v, BasesValue::Null)) {
-        if want == std::cmp::Ordering::Less {
-            return Ok(BasesValue::Null);
-        }
-        let present: Vec<BasesValue> = items
-            .iter()
-            .filter(|v| !matches!(v, BasesValue::Null))
-            .cloned()
-            .collect();
-        return extremum(&present, want);
+    Ok(BasesValue::Number(median))
+}
+
+/// The POPULATION standard deviation of a list's numbers.
+///
+/// Population rather than sample because Obsidian divides by the count of
+/// numbers, so `[1]` has a spread of 0 and `[1, 2, 4]` is
+/// 1.247219128924647. Null when the list holds no numbers.
+fn m_list_stddev(
+    target: &BasesValue,
+    _args: &[BasesValue],
+    _ctx: &EvalContext,
+) -> Result<BasesValue> {
+    let numbers = list_numbers(as_list(target, "stddev")?);
+    if numbers.is_empty() {
+        return Ok(BasesValue::Null);
     }
-    let mut best = first.clone();
-    for v in &items[1..] {
-        if compare_loose(v, &best) == want {
-            best = v.clone();
-        }
-    }
-    Ok(best)
+    let mean = numbers.iter().sum::<f64>() / numbers.len() as f64;
+    let squared: f64 = numbers.iter().map(|n| (n - mean).powi(2)).sum();
+    Ok(BasesValue::Number((squared / numbers.len() as f64).sqrt()))
+}
+
+/// The dates in a list: the Dates, and the strings that parse as one.
+///
+/// Anything else, numbers included, is ignored rather than coerced to an epoch
+/// instant, because `earliest`/`latest` read what a column holds and a number
+/// in it is not a date someone wrote down.
+fn list_dates(items: &[BasesValue]) -> Vec<BasesDate> {
+    items
+        .iter()
+        .filter_map(|v| match v {
+            BasesValue::Date(d) => Some(d.clone()),
+            BasesValue::String(s) => parse_date_loose(s),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The earliest date in a list, always WITH a time component.
+///
+/// Obsidian answers a datetime even for date-only inputs, so the winner's
+/// `date_only` flag is cleared: a date-only flag would render the bare day and
+/// read as a different answer than the one measured.
+fn m_list_earliest(
+    target: &BasesValue,
+    _args: &[BasesValue],
+    _ctx: &EvalContext,
+) -> Result<BasesValue> {
+    Ok(list_dates(as_list(target, "earliest")?)
+        .into_iter()
+        .min()
+        .map_or(BasesValue::Null, |d| {
+            BasesValue::Date(BasesDate::new(d.at, false))
+        }))
+}
+
+/// The latest date in a list, always WITH a time component. See
+/// [`m_list_earliest`] for why the flag is cleared.
+fn m_list_latest(
+    target: &BasesValue,
+    _args: &[BasesValue],
+    _ctx: &EvalContext,
+) -> Result<BasesValue> {
+    Ok(list_dates(as_list(target, "latest")?)
+        .into_iter()
+        .max()
+        .map_or(BasesValue::Null, |d| {
+            BasesValue::Date(BasesDate::new(d.at, false))
+        }))
 }
 
 fn m_date_format(
@@ -2780,6 +2928,10 @@ fn build() -> Registries {
     define_method(m, ReceiverType::List, "count", m_list_count);
     define_method(m, ReceiverType::List, "min", m_list_min);
     define_method(m, ReceiverType::List, "max", m_list_max);
+    define_method(m, ReceiverType::List, "median", m_list_median);
+    define_method(m, ReceiverType::List, "stddev", m_list_stddev);
+    define_method(m, ReceiverType::List, "earliest", m_list_earliest);
+    define_method(m, ReceiverType::List, "latest", m_list_latest);
 
     define_method(m, ReceiverType::Date, "format", m_date_format);
     define_method(m, ReceiverType::Date, "date", m_date_date);

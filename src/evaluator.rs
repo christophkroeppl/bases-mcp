@@ -13,6 +13,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use chrono::{Datelike, Days, Months, NaiveDate};
+
 use crate::ast::{BinOp, Node, NodeKind, UnaryOp};
 use crate::depth::{Depth, EXPRESSION};
 use crate::error::{BasesError, MissingThisContext, Result};
@@ -225,6 +227,22 @@ fn namespace_map(map: &BTreeMap<String, BasesValue>) -> BasesValue {
 
 fn resolve_property_path(path: &str, ctx: &EvalContext) -> Result<BasesValue> {
     let (head, rest) = path.split_once('.').unwrap_or((path, ""));
+    // A summary binds `file`, `note`, `formula` and `this` to null in its
+    // bindings (see `render::summary`), and that binding must win here too:
+    // `this.x` reaches this function through a special path that never consults
+    // bindings, so without this check a summary mentioning `this` would read
+    // the host note — or fail with MissingThisContext — instead of answering
+    // null like every other identifier a summary cannot see. Ordinary contexts
+    // never bind those names (lambdas bind `value`/`index`/`acc`), so this
+    // leaves every other evaluation untouched.
+    if matches!(head, "this" | "file" | "note" | "formula")
+        && ctx
+            .bindings
+            .as_ref()
+            .is_some_and(|bindings| bindings.contains_key(head))
+    {
+        return Ok(BasesValue::Null);
+    }
     let parts: Vec<&str> = if rest.is_empty() {
         Vec::new()
     } else {
@@ -339,6 +357,7 @@ pub fn read_member(target: &BasesValue, name: &str) -> BasesValue {
             // Fractional, as Obsidian has them: 36 hours is 1.5 days, and
             // `.days.round(1)` depends on the half. Measured on 1.16.2.
             "days" => BasesValue::Number(d.millis as f64 / 86_400_000.0),
+            "weeks" => BasesValue::Number(d.millis as f64 / 604_800_000.0),
             "hours" => BasesValue::Number(d.millis as f64 / 3_600_000.0),
             "minutes" => BasesValue::Number(d.millis as f64 / 60_000.0),
             "seconds" => BasesValue::Number(d.millis as f64 / 1_000.0),
@@ -717,6 +736,111 @@ fn shift_date(date: &BasesValue, span: &BasesValue, sign: Sign) -> Result<BasesV
         .ok_or_else(out_of_range)
 }
 
+/// A duration read back in another unit, as Obsidian's Moment-based reader does.
+///
+/// A duration has no frame of its own, so Obsidian adds it to NOW and takes
+/// Moment's `diff(now, unit, true)`: fixed units divide the millisecond span,
+/// days and weeks first remove the UTC-offset change between the two ends,
+/// and months and years go through [`month_diff`]. Reading against the
+/// context's one clock (rather than the wall clock per read) keeps every row
+/// of a query answering from the same instant, which is what `now()` already
+/// guarantees. An unknown unit, or a span that overflows, reads as null like
+/// every other absent member.
+fn duration_value(duration: &Duration, name: &str, clock: &BasesDate) -> BasesValue {
+    if !matches!(
+        name,
+        "milliseconds" | "seconds" | "minutes" | "hours" | "days" | "weeks" | "months" | "years"
+    ) {
+        return BasesValue::Null;
+    }
+    // The same shift `date + duration` performs, overflow of month-end included:
+    // the span is ADDED to the clock exactly as a date addition would add it.
+    let Ok(end) = shift_date(
+        &BasesValue::Date(clock.clone()),
+        &BasesValue::Duration(*duration),
+        Sign::Forward,
+    ) else {
+        return BasesValue::Null;
+    };
+    let BasesValue::Date(end) = end else {
+        return BasesValue::Null;
+    };
+    let diff = (end.millis() - clock.millis()) as f64;
+    // Moment's zoneDelta: `(that.utcOffset() - this.utcOffset()) * 6e4` with
+    // `this` the end and `that` the clock, so a span crossing a clock change
+    // still counts whole local days rather than 23- or 25-hour ones.
+    let zone_delta =
+        (clock.at.offset().local_minus_utc() - end.at.offset().local_minus_utc()) as f64 * 1000.0;
+    let days = (diff - zone_delta) / 86_400_000.0;
+    let months = month_diff(&end, clock);
+    let value = match name {
+        "milliseconds" => diff,
+        "seconds" => diff / 1_000.0,
+        "minutes" => diff / 60_000.0,
+        "hours" => diff / 3_600_000.0,
+        "days" => days,
+        "weeks" => days / 7.0,
+        "months" => match months {
+            Some(months) => months,
+            None => return BasesValue::Null,
+        },
+        "years" => match months {
+            Some(months) => months / 12.0,
+            None => return BasesValue::Null,
+        },
+        _ => return BasesValue::Null,
+    };
+    BasesValue::Number(value)
+}
+
+/// Moment's `monthDiff(a, b)`: the fractional months from `b` to `a`.
+///
+/// This is the algorithm behind `.months` and `.years` on any duration,
+/// calendar or not, which is why 36 hours reads as 0.05 months. The fractional
+/// part is measured between the whole-month anchors around `b`, and the
+/// anchors are added with [`clamped_add_months`] — Moment's adding, not the
+/// overflowing adding `date + duration` uses, because the two operations
+/// genuinely differ in Obsidian.
+fn month_diff(a: &BasesDate, b: &BasesDate) -> Option<f64> {
+    if a.day() < b.day() {
+        // The negated mirror image, so the whole-month count below always
+        // rounds the same way. `-0` is normalised away further down.
+        return month_diff(b, a).map(|months| if months == 0.0 { 0.0 } else { -months });
+    }
+    let whole = (b.year() - a.year()) * 12 + (b.month() as i32 - a.month() as i32);
+    let anchor = clamped_add_months(a, i64::from(whole))?;
+    let (anchor_ms, b_ms) = (anchor.millis(), b.millis());
+    let adjust = if b_ms < anchor_ms {
+        let before = clamped_add_months(a, i64::from(whole) - 1)?;
+        (b_ms - anchor_ms) as f64 / (anchor_ms - before.millis()) as f64
+    } else {
+        let after = clamped_add_months(a, i64::from(whole) + 1)?;
+        (b_ms - anchor_ms) as f64 / (after.millis() - anchor_ms) as f64
+    };
+    let months = -(f64::from(whole) + adjust);
+    Some(if months == 0.0 { 0.0 } else { months })
+}
+
+/// `a` moved by whole calendar months, the day CLAMPED to the month's end.
+///
+/// Moment's month addition clamps (31 January + 1 month is 28/29 February),
+/// where [`crate::stdlib::add_months`] overflows like JavaScript's `setMonth`
+/// (31 January + 1 month is 3 March). Only `monthDiff`'s anchors clamp; the
+/// shift that finds a duration's end keeps the overflowing rule.
+fn clamped_add_months(d: &BasesDate, months: i64) -> Option<BasesDate> {
+    let wall = d.at.naive_local();
+    let index = (i64::from(wall.year()) * 12 + i64::from(wall.month0())).checked_add(months)?;
+    let year = i32::try_from(index.div_euclid(12)).ok()?;
+    let month = index.rem_euclid(12) as u32 + 1;
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let last_day = first
+        .checked_add_months(Months::new(1))?
+        .checked_sub_days(Days::new(1))?;
+    let day = wall.day().min(last_day.day());
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    d.at_wall_clock(date.and_time(wall.time()))
+}
+
 /// The lambda body and the context it runs in, passed together.
 ///
 /// The body is a borrowed `&Node` rather than something captured, because a
@@ -840,6 +964,12 @@ fn evaluate_member(
         return resolve_property_path(&format!("this.{property}"), ctx);
     }
     let target = evaluate_within(object, ctx, depth)?;
+    // A duration's units are read against the context clock (see
+    // `duration_value`), which `read_member` cannot do: it has no clock, so
+    // the member read that reaches here is the one place the two meet.
+    if let BasesValue::Duration(duration) = &target {
+        return Ok(duration_value(duration, property, &ctx.clock));
+    }
     Ok(read_member(&target, property))
 }
 
@@ -851,7 +981,7 @@ fn evaluate_index(
 ) -> Result<BasesValue> {
     let target = evaluate_within(object, ctx, depth)?;
     let idx = evaluate_within(index, ctx, depth)?;
-    Ok(index_into(&target, &idx))
+    Ok(index_into(&target, &idx, &ctx.clock))
 }
 
 /// A link's target, for the places that index or slice it.
@@ -865,7 +995,7 @@ fn link_text(value: &BasesValue) -> String {
     }
 }
 
-fn index_into(target: &BasesValue, index: &BasesValue) -> BasesValue {
+fn index_into(target: &BasesValue, index: &BasesValue, clock: &BasesDate) -> BasesValue {
     match target {
         BasesValue::List(items) => {
             let Some(i) = to_number_loose(index) else {
@@ -893,13 +1023,19 @@ fn index_into(target: &BasesValue, index: &BasesValue) -> BasesValue {
         }
         // A URL indexes like the string it is. Measured against Obsidian
         // 1.14.4: `url[0]` is the URL's first character.
-        BasesValue::Url { text } => index_into(&BasesValue::String(text.clone()), index),
+        BasesValue::Url { text } => index_into(&BasesValue::String(text.clone()), index, clock),
         // A Link indexes like its TARGET by number, and by member by name.
         // Measured against Obsidian 1.14.4: `link[0]` is the target's first
         // character, while `link["target"]` is a member read.
         BasesValue::Link { .. } => match index {
             BasesValue::String(name) => read_member(target, name),
-            other => index_into(&BasesValue::String(link_text(target)), other),
+            other => index_into(&BasesValue::String(link_text(target)), other, clock),
+        },
+        // `duration["days"]` is the same clock-relative read as `.days`; the
+        // clock has to travel this far because `read_member` has none.
+        BasesValue::Duration(duration) => match index {
+            BasesValue::String(name) => duration_value(duration, name, clock),
+            _ => BasesValue::Null,
         },
         // `file["name"]` is a documented spelling of `file.name`.
         BasesValue::File(_) | BasesValue::Namespace(_) => match index {

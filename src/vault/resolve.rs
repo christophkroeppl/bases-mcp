@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use unicode_normalization::UnicodeNormalization;
 
-use crate::value::strip_extension;
+use crate::value::strip_note_extension;
 
 /// ASCII-fold and lowercase, so `Página` matches `Pagina`.
 ///
@@ -58,7 +58,7 @@ pub struct PathIndex {
     keys: Vec<String>,
     paths: Vec<String>,
     slots: HashMap<String, usize>,
-    /// `fold_key(strip_extension(key))` -> slots, in registration order.
+    /// `fold_key(strip_note_extension(key))` -> slots, in registration order.
     folded: HashMap<String, Vec<usize>>,
 }
 
@@ -77,7 +77,7 @@ impl PathIndex {
         self.keys.push(key.to_string());
         self.paths.push(path.to_string());
         self.folded
-            .entry(fold_key(&strip_extension(key)))
+            .entry(fold_key(strip_note_extension(key)))
             .or_default()
             .push(slot);
     }
@@ -115,7 +115,7 @@ impl PathIndex {
 /// Resolve a link target against the index.
 ///
 /// Handles the forms Obsidian accepts: `Note`, `Note.md`, `folder/Note` and
-/// `folder/Note.md`. Aliases are deliberately NOT consulted — a bare
+/// `folder/Note.md`. No other extension is optional. Aliases are deliberately NOT consulted — a bare
 /// `[[Alias]]` does not resolve in Obsidian.
 pub fn match_path(target: &str, by_path: &PathIndex) -> Option<String> {
     if target.is_empty() {
@@ -124,12 +124,12 @@ pub fn match_path(target: &str, by_path: &PathIndex) -> Option<String> {
     if let Some(direct) = by_path.get(target) {
         return Some(direct.to_string());
     }
-    let without_ext = strip_extension(target);
-    if let Some(found) = by_path.get(&without_ext) {
+    let without_ext = strip_note_extension(target);
+    if let Some(found) = by_path.get(without_ext) {
         return Some(found.to_string());
     }
     // Fall back to a folded comparison so case and diacritics do not matter.
-    let wanted = fold_key(&without_ext);
+    let wanted = fold_key(without_ext);
     let mut best: Option<&str> = None;
     // A lookup, not a fold over every key: a miss used to cost O(vault), which
     // made `file.backlinks` O(vault^2).

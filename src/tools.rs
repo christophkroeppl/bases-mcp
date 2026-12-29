@@ -46,9 +46,10 @@
 //!     tests exercise the real tool surface without a transport, a peer, or a
 //!     `LocalSet`. See `tests/tools.rs`.
 //!
-//! rmcp's `local` feature is enabled in `Cargo.toml` and is not optional: the
-//! Resolver holds an `Arc<Vault>` and every accessor into it is a `RefCell`, so
-//! the handler is `!Send` by construction. `local` is what tells rmcp that.
+//! rmcp's `local` feature is not enabled in `Cargo.toml`, and nothing here
+//! needs it: the handler holds an `Arc<Resolver>`, the vault behind it is
+//! `Arc`/`RwLock` with `Send + Sync` accessors, and `dispatch` is a plain
+//! `async fn` — the whole surface stays `Send` by construction.
 
 use std::borrow::Cow;
 use std::future::Future;

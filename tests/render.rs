@@ -461,18 +461,22 @@ fn every_numeric_builtin_reduces_the_column() {
         numeric_row("C.md", Some(4.0)),
         numeric_row("D.md", None),
     ];
+    // The built-ins are expressions over `values` with the null INCLUDED:
+    // `Average` divides by all four rows (7/4), `Empty` counts the null row,
+    // `Unique` keeps it as a value, and `Count` — our extension — counts rows.
+    // `Stddev` is the expression's `round(2)`, so 1.247… reads as 1.25.
     let expected = [
-        ("Average", "| 2.333 |"),
+        ("Average", "| 1.75 |"),
         ("Sum", "| 7   |"),
         ("Min", "| 1   |"),
         ("Max", "| 4   |"),
         ("Range", "| 3   |"),
         ("Median", "| 2   |"),
-        ("Stddev", "| 1.247 |"),
-        ("Unique", "| 3   |"),
+        ("Stddev", "| 1.25 |"),
+        ("Unique", "| 4   |"),
         ("Filled", "| 3   |"),
-        ("Empty", "| 0   |"),
-        ("Count", "| 3   |"),
+        ("Empty", "| 1   |"),
+        ("Count", "| 4   |"),
     ];
     let base = base();
     for (spec, line) in expected {
@@ -517,8 +521,8 @@ fn booleans_and_dates_summarise_on_their_own_terms() {
     // TypeScript's `DateValue` carried a `dateOnly` flag and rendered a bare
     // `YYYY-MM-DD`. `BasesDate` carries the same flag and a date-only value
     // still renders bare; these two were built from an INSTANT, so they keep
-    // their time component. The SUMMARY cell is a bare date either way:
-    // a summary of timestamps is unreadable at a glance.
+    // their time component. The Earliest SUMMARY is `values.earliest()`, which
+    // always answers WITH a time, so the footer cell carries one too.
     let expected = r#"| flag  | due                 |
 | ----- | ------------------- |
 | true  | 2024-12-20T00:00:00 |
@@ -527,7 +531,7 @@ fn booleans_and_dates_summarise_on_their_own_terms() {
 
 | flag  | due                 |
 | ----- | ------------------- |
-| 1     | 2024-01-03          |"#;
+| 1     | 2024-01-03T00:00:00 |"#;
 
     let result = with_rows("table", &["note.flag", "note.due"], rows.clone());
     let result = summarised_onto(
@@ -540,12 +544,13 @@ fn booleans_and_dates_summarise_on_their_own_terms() {
         ("note.flag", "Checked", "| 1     |                     |"),
         ("note.flag", "Unchecked", "| 1     |                     |"),
         ("note.flag", "Filled", "| 2     |                     |"),
-        ("note.flag", "Empty", "| 0     |                     |"),
-        ("note.due", "Earliest", "|       | 2024-01-03          |"),
-        ("note.due", "Latest", "|       | 2024-12-20          |"),
-        // Not a span: a date is not a number, so a Range over one has nothing to
-        // take the difference of and is blank rather than a millisecond figure.
-        ("note.due", "Range", "|       |                     |"),
+        // `Empty` counts over EVERY row now, so the row with no flag counts.
+        ("note.flag", "Empty", "| 1     |                     |"),
+        ("note.due", "Earliest", "|       | 2024-01-03T00:00:00 |"),
+        ("note.due", "Latest", "|       | 2024-12-20T00:00:00 |"),
+        // A date Range is `(values.latest() - values.earliest())`: a duration,
+        // shown as Obsidian shows one — 352 days humanises to "a year".
+        ("note.due", "Range", "|       | a year              |"),
     ] {
         let result = with_rows("table", &["note.flag", "note.due"], rows.clone());
         let result = summarised_onto(result, &[(column, spec)]);
@@ -575,10 +580,15 @@ fn an_unknown_summary_name_hard_errors() {
     let result = summarised("table", &[("note.status", "NotASummaryName")]);
     let error = render_markdown(&base(), &result, RenderStyle::Structured)
         .expect_err("an unknown summary is not a blank cell");
-    assert!(error.message().contains("not implemented"), "{error}");
     assert!(
         error.message().contains("Average, Min, Max"),
-        "the message must list the built-ins"
+        "the message must list the built-ins: {error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains("must be defined under the Base's `summaries:`"),
+        "the message must say where a custom summary belongs: {error}"
     );
     assert_eq!(
         error.construct(),
@@ -595,6 +605,268 @@ fn a_summary_for_a_column_the_view_does_not_render_is_inert() {
     assert_eq!(
         render(&base(), &result, RenderStyle::Structured),
         SUMMARISED_TABLE
+    );
+}
+
+/// Rows holding one `note.x` column of the given values, nulls included.
+///
+/// Why nulls stay explicit: the whole point of these tests is that a summary
+/// sees EVERY row's value, so dropping them here would test the old renderer.
+fn rows_of(values: Vec<BasesValue>) -> Vec<ResolvedRow> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| ResolvedRow {
+            path: format!("R{index}.md"),
+            formula: BTreeMap::new(),
+            values: BTreeMap::from([("note.x".to_string(), value)]),
+        })
+        .collect()
+}
+
+/// The footer cell of a one-column render, trimmed of its pipes and padding.
+///
+/// Why trim: the table cases below are about WHICH cell a summary produces,
+/// not about the padding around it, which the exact-string tests above pin.
+fn single_summary_cell(markdown: &str) -> String {
+    summary_line(markdown)
+        .trim()
+        .trim_matches('|')
+        .trim()
+        .to_string()
+}
+
+/// Render `values` under `spec` with `custom` as the Base's `summaries:`, and
+/// read back the one footer cell.
+///
+/// Why a helper: the per-type table runs the same render thirty-odd times, and
+/// spelling the result construction out in every row would bury the cases.
+fn rendered_summary(
+    custom: &[(&str, &str)],
+    spec: &str,
+    values: Vec<BasesValue>,
+) -> Result<String, bases_mcp::error::BasesError> {
+    let mut base = base();
+    base.summaries = custom
+        .iter()
+        .map(|(name, expression)| (name.to_string(), expression.to_string()))
+        .collect();
+    let result = with_rows("table", &["note.x"], rows_of(values));
+    let result = summarised_onto(result, &[("note.x", spec)]);
+    let markdown = render_markdown(&base, &result, RenderStyle::Structured)?;
+    Ok(single_summary_cell(&markdown))
+}
+
+#[test]
+fn builtins_choose_their_expression_set_by_the_first_value_type() {
+    // The table in brief B2, as data: numbers get the numeric expressions,
+    // dates the date ones, booleans the checked counts, and anything else the
+    // `any` ones — a name outside the chosen set is a blank cell, and a column
+    // with no non-null value at all blanks even `Empty`.
+    let day = |month: u32, day: u32| {
+        let instant = Utc
+            .with_ymd_and_hms(2024, month, day, 0, 0, 0)
+            .single()
+            .expect("a date in range has one instant in UTC");
+        BasesValue::Date(BasesDate::from_millis(instant.timestamp_millis()))
+    };
+    let numbers = vec![
+        BasesValue::Number(1.0),
+        BasesValue::Number(2.0),
+        BasesValue::Number(4.0),
+        BasesValue::Null,
+    ];
+    let dates = vec![day(12, 20), day(1, 3), BasesValue::Null];
+    let booleans = vec![
+        BasesValue::Bool(true),
+        BasesValue::Bool(false),
+        BasesValue::Null,
+    ];
+    let texts = vec![
+        BasesValue::String("b".to_string()),
+        BasesValue::String("a".to_string()),
+        BasesValue::Null,
+    ];
+    let all_null = vec![BasesValue::Null, BasesValue::Null];
+    let cases = vec![
+        (
+            numbers,
+            vec![
+                ("Average", "1.75"),
+                ("Sum", "7"),
+                ("Min", "1"),
+                ("Max", "4"),
+                ("Range", "3"),
+                ("Median", "2"),
+                ("Stddev", "1.25"),
+                ("Empty", "1"),
+                ("Filled", "3"),
+                ("Unique", "4"),
+                ("Count", "4"),
+                ("Checked", ""),
+                ("Earliest", ""),
+            ],
+        ),
+        (
+            dates,
+            vec![
+                ("Earliest", "2024-01-03T00:00:00"),
+                ("Latest", "2024-12-20T00:00:00"),
+                ("Range", "a year"),
+                ("Average", ""),
+                ("Checked", ""),
+                ("Empty", "1"),
+                ("Filled", "2"),
+                ("Unique", "3"),
+                ("Count", "3"),
+            ],
+        ),
+        (
+            booleans,
+            vec![
+                ("Checked", "1"),
+                ("Unchecked", "1"),
+                ("Empty", "1"),
+                ("Filled", "2"),
+                ("Unique", "3"),
+                ("Count", "3"),
+                ("Average", ""),
+                ("Earliest", ""),
+            ],
+        ),
+        (
+            texts,
+            vec![
+                ("Unique", "3"),
+                ("Filled", "2"),
+                ("Empty", "1"),
+                ("Count", "3"),
+                ("Average", ""),
+                ("Checked", ""),
+                ("Sum", ""),
+            ],
+        ),
+        (
+            all_null,
+            vec![
+                ("Average", ""),
+                ("Empty", ""),
+                ("Filled", ""),
+                ("Unique", ""),
+                ("Checked", ""),
+                ("Count", "2"),
+            ],
+        ),
+    ];
+    for (values, expected) in cases {
+        for (spec, cell) in expected {
+            assert_eq!(
+                rendered_summary(&[], spec, values.clone()).expect("the render resolves"),
+                cell,
+                "{spec} over {values:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_custom_summary_expression_reads_values_and_the_lambdas_inside_it() {
+    // A custom summary is an expression over `values`, lambdas included: the
+    // `value` a filter binds is the element being tested, as everywhere else.
+    let custom = [
+        ("Doubled", "values.sum() * 2"),
+        ("Big", "values.filter(value > 2).length"),
+        ("Host", "this.file.name"),
+        ("Ns", "note.x"),
+        ("Own", "file.name"),
+    ];
+    let values = vec![
+        BasesValue::Number(1.0),
+        BasesValue::Number(2.0),
+        BasesValue::Number(4.0),
+        BasesValue::Null,
+    ];
+    for (spec, cell) in [
+        ("Doubled", "14"),
+        ("Big", "1"),
+        // Every identifier but `values` is null inside a summary: `this`, a
+        // namespace and `file` alike answer blank rather than a host note.
+        ("Host", ""),
+        ("Ns", ""),
+        ("Own", ""),
+    ] {
+        assert_eq!(
+            rendered_summary(&custom, spec, values.clone()).expect("the render resolves"),
+            cell,
+            "{spec}"
+        );
+    }
+    // A custom summary still runs on a column with no non-null value, where
+    // every built-in blanks: it is the author's expression, not a chosen set.
+    assert_eq!(
+        rendered_summary(
+            &[("Span", "values.length")],
+            "Span",
+            vec![BasesValue::Null, BasesValue::Null,]
+        )
+        .expect("the render resolves"),
+        "2"
+    );
+}
+
+#[test]
+fn a_base_summary_overrides_a_builtin_of_the_same_name() {
+    // The Base-level `summaries:` entry is looked up FIRST, so an author can
+    // redefine `Sum` — and, by the same lookup, our own `Count`.
+    let values = vec![BasesValue::Number(1.0), BasesValue::Null];
+    assert_eq!(
+        rendered_summary(&[("Sum", "42")], "Sum", values.clone()).expect("resolves"),
+        "42"
+    );
+    assert_eq!(
+        rendered_summary(&[("Count", "99")], "Count", values).expect("resolves"),
+        "99"
+    );
+}
+
+#[test]
+fn a_custom_summary_runs_once_per_group_over_that_groups_values() {
+    // Grouped tables summarise per group: each footer counts its own group's
+    // rows, not the whole view's, which would answer 2 in both footers.
+    let mut base = base();
+    base.summaries
+        .insert("GroupCount".to_string(), "values.length".to_string());
+    let mut result = grouped("table", Some(groups()));
+    result.view.summaries = Some(BTreeMap::from([(
+        "note.status".to_string(),
+        "GroupCount".to_string(),
+    )]));
+    let markdown = render(&base, &result, RenderStyle::Structured);
+    assert_eq!(
+        markdown.matches("| 1      |").count(),
+        2,
+        "one footer per group, each counting one row: {markdown}"
+    );
+}
+
+#[test]
+fn a_custom_summary_that_fails_hard_errors_naming_the_summary() {
+    // Parse and evaluation failures name the summary as the construct, so the
+    // author is pointed at the entry in their Base that is broken (D4).
+    let values = vec![BasesValue::Number(1.0)];
+    for (name, expression) in [("Boom", "values.nope()"), ("Broken", "values.")] {
+        let error = rendered_summary(&[(name, expression)], name, values.clone())
+            .expect_err("a failing custom summary is not a blank cell");
+        assert_eq!(error.construct(), Some(name), "{expression}");
+    }
+    // The flat style never evaluates summaries, so even a failing one renders.
+    let mut base = base();
+    base.summaries
+        .insert("Boom".to_string(), "values.nope()".to_string());
+    let result = summarised("table", &[("file.name", "Boom")]);
+    assert!(
+        render_markdown(&base, &result, RenderStyle::Flat).is_ok(),
+        "flat must not evaluate summaries"
     );
 }
 

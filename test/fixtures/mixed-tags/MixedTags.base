@@ -1,0 +1,11 @@
+filters:
+  and:
+    - file.ext == "md"
+formulas:
+  t: file.tags
+views:
+  - type: table
+    name: All
+    order:
+      - file.name
+      - formula.t

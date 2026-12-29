@@ -295,6 +295,9 @@ pub struct ParsedNote {
     pub segments: Vec<Segment>,
     /// The note's frontmatter properties, shared with its frontmatter segment.
     pub frontmatter: Arc<Properties>,
+    /// The frontmatter strings that may be wikilinks, in the order `file.links`
+    /// lists them, which [`Properties`] has already lost.
+    pub frontmatter_links: Vec<String>,
     /// Every link in the body, in document order.
     pub links: Vec<WikiLink>,
     /// The embeds among those links, in document order.
@@ -332,10 +335,15 @@ pub fn parse_note(path: impl Into<String>, text: &str) -> ParsedNote {
     // Frontmatter must be the very first thing in the file.
     let mut properties: Arc<Properties> = Arc::new(Properties::new());
     let mut malformed = false;
+    let mut frontmatter_links = Vec::new();
     if let Some(block) = frontmatter_block(text) {
-        let (parsed, is_malformed) = parse_frontmatter(block.yaml);
-        properties = Arc::new(parsed);
-        malformed = is_malformed;
+        match parse_frontmatter(block.yaml) {
+            Some(yaml) => {
+                properties = Arc::new(yaml_properties(&yaml));
+                collect_frontmatter_links(&yaml, &mut frontmatter_links);
+            }
+            None => malformed = true,
+        }
         let span = Span {
             start: 0,
             end: block.raw.len(),
@@ -393,6 +401,7 @@ pub fn parse_note(path: impl Into<String>, text: &str) -> ParsedNote {
         path: path.into(),
         malformed_frontmatter: malformed,
         frontmatter: properties,
+        frontmatter_links,
         // The embeds are the links that are embeds; nothing else produces one.
         embeds: links.iter().filter(|link| link.embedded).cloned().collect(),
         tasks: extract_tasks(text),
@@ -537,18 +546,56 @@ fn frontmatter_block(text: &str) -> Option<FrontmatterBlock<'_>> {
 /// note, matching how loaders generally behave. A block that parses to
 /// something other than a mapping -- a bare list, a scalar -- has no properties
 /// either, and that is not malformed.
-fn parse_frontmatter(yaml: &str) -> (Properties, bool) {
-    match serde_yaml::from_str::<Yaml>(yaml) {
-        Ok(value) => (yaml_properties(&value), false),
-        Err(_) => (Properties::new(), true),
+fn parse_frontmatter(yaml: &str) -> Option<Yaml> {
+    serde_yaml::from_str::<Yaml>(yaml).ok()
+}
+
+/// Every `[[...]]` string in the frontmatter, at any depth, as Obsidian walks it.
+///
+/// That is the written order, except that whole-number keys come first and in
+/// ascending order: Obsidian holds a mapping as a JavaScript object. Measured on
+/// 1.16.2. Whatever `tags` types as a tag is not a link.
+fn collect_frontmatter_links(value: &Yaml, out: &mut Vec<String>) {
+    match value {
+        Yaml::String(text) if text.starts_with("[[") => out.push(text.clone()),
+        Yaml::Sequence(items) => items
+            .iter()
+            .for_each(|item| collect_frontmatter_links(item, out)),
+        Yaml::Mapping(entries) => {
+            let mut entries: Vec<(String, &Yaml)> = entries
+                .iter()
+                .map(|(key, item)| (yaml_key(key), item))
+                .collect();
+            // A stable sort, so every other key keeps its place.
+            entries.sort_by_key(|(key, _)| array_index(key).unwrap_or(u32::MAX));
+            for (key, item) in entries {
+                if !is_tag_list(&yaml_property_value(&key, item)) {
+                    collect_frontmatter_links(item, out);
+                }
+            }
+        }
+        Yaml::Tagged(tagged) => collect_frontmatter_links(&tagged.value, out),
+        _ => {}
     }
+}
+
+/// The number a key spells, when JavaScript would order the key by it.
+fn array_index(key: &str) -> Option<u32> {
+    key.parse::<u32>()
+        .ok()
+        .filter(|index| *index < u32::MAX && index.to_string() == key)
+}
+
+fn is_tag_list(value: &BasesValue) -> bool {
+    matches!(value, BasesValue::List(items) if matches!(items.first(), Some(BasesValue::Tag(_))))
 }
 
 /// A YAML mapping as note properties.
 ///
 /// Keys are taken in sorted order because [`BasesValue`] has no map type but
 /// `BTreeMap`; that is the one place a note's property order is not the order it
-/// was written in.
+/// was written in. `file.links` needs that order, and has
+/// [`collect_frontmatter_links`] for it.
 ///
 /// The `tags` property is special: Obsidian types it as a TAG LIST, and a tag
 /// is a distinct type rather than a plain string. That is load-bearing for

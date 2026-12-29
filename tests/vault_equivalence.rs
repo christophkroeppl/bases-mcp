@@ -768,10 +768,10 @@ fn fold_key_normalises_before_it_lowercases() {
 /// registration wins, and the index is built from a sorted path list.
 fn register(index: &mut PathIndex, path: &str) {
     index.insert_if_absent(path, path);
-    index.insert_if_absent(&strip_extension(path), path);
+    index.insert_if_absent(bases_mcp::value::strip_note_extension(path), path);
     let base = path.rsplit('/').next().unwrap_or(path);
     index.insert_if_absent(base, path);
-    index.insert_if_absent(&strip_extension(base), path);
+    index.insert_if_absent(bases_mcp::value::strip_note_extension(base), path);
 }
 
 #[test]
@@ -1029,13 +1029,6 @@ fn the_memory_source_presents_the_same_async_api_behind_a_trait_object() {
     assert!(!list_of(shared.as_ref()).contains(&"Note.md".to_string()));
 }
 
-fn strip_extension(path: &str) -> String {
-    match path.rfind('.') {
-        Some(cut) if cut > 0 => path[..cut].to_string(),
-        _ => path.to_string(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The vault index
 // ---------------------------------------------------------------------------
@@ -1208,10 +1201,11 @@ fn file_links_keeps_every_distinct_link() {
     assert_eq!(
         targets,
         [
-            Some("Projects".to_string()),
             Some("Geschäftsidee".to_string()),
+            Some("Projects".to_string()),
             Some("Tickets.base".to_string()),
-        ]
+        ],
+        "`type` is written before `categories`"
     );
 
     assert_eq!(vault.links_for("Root Ticket.md").len(), 1);

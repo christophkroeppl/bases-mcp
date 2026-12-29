@@ -6,9 +6,10 @@
 //!
 //! The vault is held as an `Arc<Vault>` rather than owned, for the same reason
 //! every `file.*` accessor in [`crate::vault::Vault`] is: those accessors are
-//! closures that have to reach back into the index from inside the evaluator.
-//! That makes the Resolver `!Send`, which is why the MCP handler is built in
-//! rmcp's `local` mode — see `src/tools.rs`.
+//! closures that have to reach back into the index from inside the evaluator,
+//! so the vault they capture has to be shared. The sharing is `Arc` over
+//! `RwLock` all the way down and the accessors are `Send + Sync`, so the
+//! Resolver is `Send` too — no `local` mode anywhere is needed for it.
 //!
 //! Two rendering surfaces live here and they are NOT interchangeable:
 //! [`Resolver::render`] is the flat, CLI-parity `resolve_base --format markdown`
@@ -28,7 +29,7 @@ use crate::drafts::{AddNoteOptions, AddNoteToBaseResult};
 use crate::error::{BasesError, Result};
 use crate::labels::display_name_for;
 use crate::note::{parse_note_with_embeds, serialise};
-use crate::render::markdown::{RenderStyle, render_markdown};
+use crate::render::markdown::{RenderStyle, render_markdown, render_markdown_in};
 use crate::render::project::{
     BaseRegionRef, FenceProvenance, ReconcileResult, RefusedRegion, RenderedRegion, base_regions,
     project, reconcile_note, wrap_in_fence,
@@ -420,7 +421,11 @@ impl Resolver {
             let inline_path = format!("{note_path}#inline");
             let base = parse_base(&inline_path, yaml)?;
             let result = query_base(&self.vault, &inline_path, &base, &query_options)?;
-            return render_markdown(&base, &result, RenderStyle::Structured);
+            // The vault file carries link resolution into summaries: a summary
+            // comparing links must resolve them through this vault, exactly as
+            // the query that produced the rows did.
+            let file = self.vault.file_value(&inline_path);
+            return render_markdown_in(&base, &result, RenderStyle::Structured, &file);
         };
 
         let target = self.resolve_base_path(base_path)?;
@@ -429,7 +434,9 @@ impl Resolver {
         // the caller overrode it; a region that pinned a view wins over both.
         query_options.view = region.view_name.clone().or(query_options.view);
         let result = query_base(&self.vault, &target, &base, &query_options)?;
-        render_markdown(&base, &result, RenderStyle::Structured)
+        // As above: summaries resolve links through the vault file for this Base.
+        let file = self.vault.file_value(&target);
+        render_markdown_in(&base, &result, RenderStyle::Structured, &file)
     }
 
     /// The vault path of a note, from whatever the caller called it.
