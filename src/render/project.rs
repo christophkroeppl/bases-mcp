@@ -663,7 +663,7 @@ pub fn refuse_reconciled(
     }
     (region_texts(&result.text) != region_texts(original)).then_some(
         "A base region of the note would end up inside a code block and stop working. Close the \
-         code fence above it, or leave the region out of the block.",
+         code fence above it, or keep the list item or paragraph its indentation belongs to.",
     )
 }
 
