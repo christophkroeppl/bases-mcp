@@ -262,6 +262,9 @@ where
 }
 
 /// Read a POST body in full, within a size and a time.
+///
+/// This comes before rmcp's own checks, so a refused `Host` is answered once the
+/// body is here. The refusal itself does not change.
 async fn read_body(
     axum::extract::State(within): axum::extract::State<Duration>,
     request: axum::extract::Request,
@@ -277,10 +280,14 @@ async fn read_body(
             let request = axum::extract::Request::from_parts(parts, bytes.into());
             next.run(request).await
         }
-        // The other way to fail is a client that hung up, which reads no answer.
-        Ok(Err(_)) => refuse(
+        // By its text, as the type belongs to a crate this one does not depend on.
+        Ok(Err(error)) if error.to_string() == "length limit exceeded" => refuse(
             http::StatusCode::PAYLOAD_TOO_LARGE,
             "the request body is over 4 MiB\n",
+        ),
+        Ok(Err(_)) => refuse(
+            http::StatusCode::BAD_REQUEST,
+            "the request body could not be read\n",
         ),
         Err(_) => refuse(
             http::StatusCode::REQUEST_TIMEOUT,
@@ -611,6 +618,12 @@ mod tests {
         >());
         let response = app.clone().oneshot(post(stalled)).await.expect("answers");
         assert_eq!(response.status(), http::StatusCode::REQUEST_TIMEOUT);
+        let broken = axum::body::Body::from_stream(futures::stream::iter([
+            Ok::<_, std::io::Error>(&b"half"[..]),
+            Err(std::io::Error::other("the client went away")),
+        ]));
+        let response = app.clone().oneshot(post(broken)).await.expect("answers");
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
         let response = app.oneshot(post("done".into())).await.expect("answers");
         assert_eq!(response.status(), http::StatusCode::OK);
     }

@@ -80,7 +80,7 @@ def by_id(name):
         except json.JSONDecodeError as exc:
             fail(f"{name}: unparseable line: {exc}")
             continue
-        if "id" not in message:
+        if not isinstance(message, dict) or "id" not in message:
             fail(f"{name}: message without id: {line[:200]}")
             continue
         if message["id"] in out:

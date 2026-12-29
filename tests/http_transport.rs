@@ -1207,6 +1207,36 @@ async fn the_session_cap_refuses_a_new_session_and_a_delete_frees_a_slot() {
     handle.abort();
 }
 
+/// A request whose body never finishes does not take a session slot.
+#[tokio::test]
+async fn an_unfinished_body_holds_no_session_slot() {
+    use tokio::io::AsyncWriteExt;
+
+    let (url, _manager, handle) = in_process_server(1).await;
+    let address = url
+        .trim_start_matches("http://")
+        .trim_end_matches(HTTP_PATH);
+    let mut stalled = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("the server accepts");
+    let head = format!(
+        "POST {HTTP_PATH} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nContent-Length: 1000\r\n\r\n{{"
+    );
+    stalled
+        .write_all(head.as_bytes())
+        .await
+        .expect("the head is sent");
+    // Long enough for the server to have read the head.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (status, _, _) = initialize_once(&url).await;
+    assert_eq!(status.as_u16(), 200, "the only slot is still free");
+
+    drop(stalled);
+    handle.abort();
+}
+
 /// A concurrent burst of initialises never yields more than the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_concurrent_burst_of_initialises_never_exceeds_the_session_cap() {

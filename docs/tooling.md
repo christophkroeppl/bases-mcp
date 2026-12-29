@@ -204,6 +204,10 @@ What the server bounds by itself, all of it fixed in `src/transport.rs`:
 | Idle session | closed after 5 minutes without a message | `404` on the next request; an MCP client then sends `initialize` again |
 | Shutdown | open requests get 3 seconds, then streams are closed | the stream ends |
 
+A body is read before anything else about the request is checked, so that an unfinished
+one cannot hold a session slot. An oversized request with a refused `Host` therefore gets
+the `413`, not the `403`.
+
 An open SSE stream does not keep a session alive: the keep-alive comments the server
 sends every 15 seconds are not messages. A sessionless request still being answered counts
 towards the 256, so a burst of `initialize` cannot overshoot it.

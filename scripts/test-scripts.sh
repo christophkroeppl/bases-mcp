@@ -267,14 +267,16 @@ JSON
 hook_control_character_and_nested_git() {
 	reset_hook_root
 	cat >"$WT/.wt-symlinks.json" <<'JSON'
-{"links": [{"from": "CONTEXT.md", "to": ".\u0000./escape"}, {"from": "CONTEXT.md", "to": "sub/.git"}, {"from": ".git", "to": "evil"}]}
+{"links": [{"from": "CONTEXT.md", "to": ".\u0000./escape"}, {"from": "CONTEXT.md", "to": "sub/.GIT"}, {"from": ".git", "to": "evil"}, {"from": "\ud800"}, {"from": "CONTEXT.md"}]}
 JSON
 	mkdir -p "$BARE_ROOT/sub"
 	run_hook
 	assert_hook_status_zero || return 1
 	assert_contains "$HOOK_OUT" "control character" || return 1
+	assert_contains "$HOOK_OUT" "not valid Unicode" || return 1
+	[[ -L "$BARE_ROOT/CONTEXT.md" ]] || return 1
 	assert_absent "$HOOK_DEST/escape" || return 1
-	assert_absent "$BARE_ROOT/sub/.git" || return 1
+	assert_absent "$BARE_ROOT/sub/.GIT" || return 1
 	assert_absent "$BARE_ROOT/evil" || return 1
 }
 
@@ -594,6 +596,15 @@ container_without_subid_entry() {
 	assert_contains "$out" "needs a subgid entry for testuser" || return 1
 	# With both, the script gets as far as podman.
 	echo "1000:100000:65536" >"$etc/subgid"
+	PATH="$toolbin" BASES_MCP_SUBID_DIR="$etc" "$BASH" "$ROOT/scripts/container-suite.sh" >"$out" 2>&1
+	assert_contains "$out" "stub podman must not be reached" || return 1
+	# Entries that only NSS knows.
+	rm "$etc/subuid" "$etc/subgid"
+	cat >"$toolbin/getsubids" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == "testuser" || "$*" == "-g testuser" ]] && echo "0: testuser 100000 65536"
+EOF
+	chmod +x "$toolbin/getsubids"
 	PATH="$toolbin" BASES_MCP_SUBID_DIR="$etc" "$BASH" "$ROOT/scripts/container-suite.sh" >"$out" 2>&1
 	assert_contains "$out" "stub podman must not be reached" || return 1
 }

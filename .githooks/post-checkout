@@ -125,6 +125,11 @@ def valid_path(path, link, label):
     if any(ord(char) < 32 or ord(char) == 127 for char in path):
         reject(link, f"{label} {path!r} contains a control character")
         return False
+    try:
+        path.encode()
+    except UnicodeEncodeError:
+        reject(link, f"{label} {path!r} is not valid Unicode")
+        return False
     if path.startswith("/"):
         reject(link, f"{label} {path!r} is an absolute path")
         return False
@@ -135,7 +140,8 @@ def valid_path(path, link, label):
     if ".." in parts:
         reject(link, f"{label} {path!r} contains a '..' component")
         return False
-    if ".git" in parts:
+    # Any case: on a case-insensitive filesystem `.GIT` is the same directory.
+    if any(part.casefold() == ".git" for part in parts):
         reject(link, f"{label} {path!r} is .git or inside it")
         return False
     return True

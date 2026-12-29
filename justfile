@@ -92,7 +92,7 @@ probe-tool-bodies:
 # -- Obsidian CLI ------------------------------------------------------------
 
 cli-version:
-    @command -v "${OBSIDIAN_BIN:-obsidian}" >/dev/null || { echo "obsidian CLI not on PATH"; exit 1; }
+    @command -v "${OBSIDIAN_BIN:-obsidian}" >/dev/null || { echo "${OBSIDIAN_BIN:-obsidian}: CLI not found"; exit 1; }
     @"${OBSIDIAN_BIN:-obsidian}" version
 
 cli-vaults:
