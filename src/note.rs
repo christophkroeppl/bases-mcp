@@ -763,6 +763,14 @@ struct Fence<'a> {
     body: &'a str,
 }
 
+/// The info string of every fence, in lists and quotes and with tildes as well.
+pub(crate) fn fence_infos(text: &str) -> Vec<String> {
+    code_blocks(text)
+        .into_iter()
+        .filter_map(|block| block.fence.map(|fence| fence.info))
+        .collect()
+}
+
 /// A fence that has opened and not closed yet.
 struct OpenFence {
     start: usize,

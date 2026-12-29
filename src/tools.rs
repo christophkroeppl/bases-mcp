@@ -1012,7 +1012,9 @@ pub fn tool_definitions() -> Vec<Tool> {
                 "A refusal means that part of your edit did NOT land: the base region was put \
                  back as it was, while the rest of your edit was applied. `health` is \
                  `partial-with-errors` whenever anything was refused, and `isError` stays false \
-                 because the write itself succeeded.\n",
+                 because the write itself succeeded. Nothing at all is written, and `isError` is \
+                 true, when an inline `base` fence was changed or added: where it ends decides \
+                 which text is prose.\n",
                 "Rows come from notes, not from the base file. To add a row, use \
                  add_note_to_base -- it authors a note whose properties satisfy the base's \
                  filter.\n",

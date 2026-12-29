@@ -822,7 +822,9 @@ fn rendered_rows_reach_the_note_in_no_other_shape() {
         content[start..end].to_string()
     };
     type Reshape<'a> = &'a dyn Fn(&str) -> String;
-    let shapes: [Reshape<'_>; 5] = [
+    let shapes: [Reshape<'_>; 7] = [
+        &|fence| format!("- {}", fence.replace(END, "").replace('\n', "\n  ")),
+        &|fence| fence.replace(END, "").replace("```", "~~~"),
         &|fence| format!("- {}", fence.replace('\n', "\n  ")),
         &|fence| format!("1. {}", fence.replace('\n', "\n   ")),
         &|fence| format!("> {}", fence.replace('\n', "\n> ")),
@@ -862,6 +864,42 @@ fn a_row_that_holds_the_end_marker_does_not_get_in_the_way_of_an_edit() {
     let edited = read.content.replace("\nend\n", "\nthe end\n");
     run(resolver.write_note("N.md", &edited, Some(&read.base_hash))).expect("writes");
     assert_eq!(on_disk(&dir, "N.md"), text.replace("end", "the end"));
+}
+
+#[test]
+fn a_changed_inline_base_takes_no_text_with_it() {
+    let inline =
+        "Intro\n\n```base\nviews:\n  - type: table\n    name: V\n```\n\nImportant\n\nend\n";
+    let plain = "Intro\n\nImportant\n\nend\n";
+    let block = "\n```\ncode\n```\n";
+    for (text, edited) in [
+        (inline, inline.replace("V\n```\n", "V\n")),
+        (inline, inline.replace("V\n```\n", "V\n") + block),
+        (inline, inline.replace("name: V", "name: W")),
+        (
+            plain,
+            plain.replace("Intro\n", "Intro\n\n```base\nviews: []\n"),
+        ),
+    ] {
+        let (dir, resolver) = vault(&[("N.md", text)]);
+        let error = run(resolver.write_note("N.md", &edited, None)).expect_err("refuses");
+        assert_eq!(error.construct(), Some("base-rendered"));
+        assert_eq!(on_disk(&dir, "N.md"), text);
+    }
+}
+
+#[test]
+fn text_moved_in_between_rendered_rows_is_reported() {
+    let text = "Important\n\n![[T.base]]\n\nend\n";
+    let (dir, resolver) = vault(&[("T.base", TABLE), ("N.md", text)]);
+    let read = run(resolver.read_note("N.md", NoteOptions::projection())).expect("reads");
+    let opener = "```base-rendered path=\"T.base\"\n";
+    assert!(read.content.contains(opener), "{}", read.content);
+    let edited = format!("{opener}{}", read.content.replacen(opener, "", 1));
+    let written = run(resolver.write_note("N.md", &edited, None)).expect("writes");
+    assert_eq!(on_disk(&dir, "N.md"), "![[T.base]]\n\nend\n");
+    assert_eq!(written.refused.len(), 1, "{:?}", written.refused);
+    assert!(written.refused[0].guidance.ends_with("\nImportant"));
 }
 
 #[test]

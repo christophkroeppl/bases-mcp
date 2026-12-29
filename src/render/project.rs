@@ -22,8 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::Serialize;
 
 use crate::note::{
-    ParsedNote, Segment, escape_attr, fence_attrs, is_base_region, parse_note_with_embeds,
-    serialise,
+    ParsedNote, Segment, escape_attr, fence_attrs, fence_infos, is_base_region,
+    parse_note_with_embeds, serialise,
 };
 
 /// The fence language for a rendered base. Deliberately not `base`.
@@ -357,6 +357,9 @@ pub struct ReconcileResult {
     pub refused: Vec<RefusedRegion>,
     /// True when the agent deleted a Base region outright.
     pub removed_region: bool,
+    /// True when an inline Base was changed or added. Its fence then ends wherever the
+    /// edit made it end, so [`refuse_reconciled`] does not let the text be written.
+    pub changed_inline_base: bool,
 }
 
 /// Reconcile an agent's edited note against the stored original.
@@ -377,7 +380,8 @@ pub struct ReconcileResult {
 pub fn reconcile_note(note_path: &str, original: &str, edited: &str) -> ReconcileResult {
     let before = parse_note_with_embeds(note_path, original);
     let original_regions = base_regions(&before);
-    let edited = &restore_rendered(original, &original_regions, edited);
+    let (edited, restored) = restore_rendered(original, &original_regions, edited);
+    let edited = &edited;
     let after = parse_note_with_embeds(note_path, edited);
     let edited_regions = base_regions(&after);
 
@@ -409,6 +413,7 @@ pub fn reconcile_note(note_path: &str, original: &str, edited: &str) -> Reconcil
     // match and no way to get this wrong by reading the wrong byte of the note.
 
     let mut removed_any = false;
+    let mut changed_inline_base = false;
 
     for segment in &after.segments {
         if !is_base_region(segment) {
@@ -417,6 +422,7 @@ pub fn reconcile_note(note_path: &str, original: &str, edited: &str) -> Reconcil
         }
         let region = regions.next().expect("every Base region has a ref");
         let Some(&paired) = pairs.get(&region.index) else {
+            changed_inline_base |= region.yaml.is_some();
             refused.push(RefusedRegion {
                 index: region.index,
                 base_path: embed_base_path(segment),
@@ -439,6 +445,7 @@ pub fn reconcile_note(note_path: &str, original: &str, edited: &str) -> Reconcil
         let original_region = &original_regions[paired];
         let original_raw = &original[original_region.start..original_region.end];
         if original_raw != segment.raw() {
+            changed_inline_base |= region.yaml.is_some();
             refused.push(RefusedRegion {
                 index: region.index,
                 base_path: embed_base_path(segment),
@@ -459,8 +466,15 @@ add_note_to_base to be guided through creating a matching note."
         removed_any = true;
     }
 
+    refused.extend(
+        restored
+            .iter()
+            .filter_map(|(region, fence)| lost_text_refusal(region, fence, original, &out)),
+    );
+
     ReconcileResult {
         removed_region: removed_any,
+        changed_inline_base,
         text: out,
         refused,
     }
@@ -470,8 +484,13 @@ add_note_to_base to be guided through creating a matching note."
 ///
 /// Before anything is parsed, because a fence that replaced one line can change what
 /// the lines after it mean: it ends a list, and a fence left open further up would
-/// close on it. An unedited Projection comes out as the note it was made from.
-fn restore_rendered(original: &str, originals: &[BaseRegionRef], edited: &str) -> String {
+/// close on it. An unedited Projection comes out as the note it was made from. Each
+/// region put back comes with the fence it replaced.
+fn restore_rendered<'a>(
+    original: &str,
+    originals: &'a [BaseRegionRef],
+    edited: &'a str,
+) -> (String, Vec<(&'a BaseRegionRef, &'a str)>) {
     let quoted = longest_quoted_fence(original, originals);
     let fences: Vec<BaseRegionRef> = rendered_fences(edited, Margin::None)
         .into_iter()
@@ -485,6 +504,7 @@ fn restore_rendered(original: &str, originals: &[BaseRegionRef], edited: &str) -
     let pairs = pair_regions(original, originals, edited, &fences);
 
     let mut out = String::with_capacity(edited.len());
+    let mut restored = Vec::new();
     let mut cursor = 0;
     for fence in &fences {
         if let Some(&paired) = pairs.get(&fence.index) {
@@ -492,10 +512,11 @@ fn restore_rendered(original: &str, originals: &[BaseRegionRef], edited: &str) -
             out.push_str(&edited[cursor..fence.start]);
             out.push_str(&original[region.start..region.end]);
             cursor = fence.end;
+            restored.push((region, &edited[fence.start..fence.end]));
         }
     }
     out.push_str(&edited[cursor..]);
-    out
+    (out, restored)
 }
 
 /// The most backticks on a rendered fence the note quotes in its own code, or 0.
@@ -614,6 +635,12 @@ pub fn refuse_reconciled(
              changed, so where its rows end is unclear and other text could be lost with them.",
         );
     }
+    if result.changed_inline_base {
+        return Some(
+            "An inline `base` fence was added, changed or has lost its closing line. A note edit \
+             cannot do that, and text after the fence could be lost with it.",
+        );
+    }
     keeps_rendered_rows(original, &result.text).then_some(
         "It still holds a `base-rendered` fence that stands for no region of the note, and its \
          rows would be a dead copy.",
@@ -650,7 +677,15 @@ fn ends_with_marker(fence: &str, marker: &str) -> bool {
 /// than before counts when it has no end marker.
 fn keeps_rendered_rows(original: &str, text: &str) -> bool {
     let fences = |text: &str| rendered_fences(text, Margin::IndentOrQuote).len();
-    text.contains(&end_marker(original)) || fences(text) > fences(original)
+    let blocks = |text: &str| {
+        fence_infos(text)
+            .iter()
+            .filter(|info| parse_fence_info(info).is_some())
+            .count()
+    };
+    text.contains(&end_marker(original))
+        || fences(text) > fences(original)
+        || blocks(text) > blocks(original)
 }
 
 /// The report for a Base region the agent deleted outright.
@@ -663,6 +698,32 @@ fn removal_refusal(region: &BaseRegionRef) -> RefusedRegion {
 the base region deliberately outside this tool."
             .to_string(),
     }
+}
+
+/// The report for lines of the note that an edit moved in between a fence's rows, or
+/// `None` when there are none. They cannot be told from edited rows and go with them.
+fn lost_text_refusal(
+    region: &BaseRegionRef,
+    fence: &str,
+    original: &str,
+    written: &str,
+) -> Option<RefusedRegion> {
+    let count = |text: &str, line: &str| text.lines().filter(|other| *other == line).count();
+    let lost: BTreeSet<&str> = fence
+        .lines()
+        .filter(|line| !line.trim().is_empty() && count(original, line) > count(written, line))
+        .collect();
+    (!lost.is_empty()).then(|| RefusedRegion {
+        index: region.index,
+        base_path: region.base_path.clone(),
+        reason: "Text of the note was among the rendered rows and was removed with them."
+            .to_string(),
+        guidance: format!(
+            "These lines are no longer in the note. If they should be, write it again with them \
+outside the fence:\n{}",
+            lost.into_iter().collect::<Vec<_>>().join("\n")
+        ),
+    })
 }
 
 /// Append `line` to `out` as a whole line, joined with `\n` on both sides.
