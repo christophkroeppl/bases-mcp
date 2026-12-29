@@ -857,23 +857,19 @@ impl Multistatus {
             })?;
             let done = match event {
                 Event::Start(element) => {
-                    walk.open(&local_name(element.name().as_ref()));
+                    walk.open(local_name(element.name().as_ref()));
                     false
                 }
                 Event::Empty(element) => {
-                    walk.empty(&local_name(element.name().as_ref()));
+                    walk.empty(local_name(element.name().as_ref()));
                     false
                 }
                 Event::End(element) => {
-                    walk.close(&local_name(element.name().as_ref()));
+                    walk.close(local_name(element.name().as_ref()));
                     false
                 }
                 Event::Text(text) => {
-                    let decoded = text.decode().map_err(|_| {
-                        BasesError::new("WebDAV PROPFIND returned XML that is not valid UTF-8.")
-                            .with_construct("webdav")
-                    })?;
-                    walk.text(&decoded);
+                    walk.text(text.as_ref());
                     false
                 }
                 // `&amp;` arrives as an event of its own rather than inside the
@@ -883,7 +879,7 @@ impl Multistatus {
                     false
                 }
                 Event::CData(text) => {
-                    walk.text(&String::from_utf8_lossy(text.as_ref()));
+                    walk.text(text.as_ref());
                     false
                 }
                 Event::Eof => true,
@@ -909,8 +905,7 @@ fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> Result<Stri
     if let Some(c) = reference.resolve_char_ref().map_err(|_| malformed())? {
         return Ok(c.to_string());
     }
-    let name = reference.decode().map_err(|_| malformed())?;
-    quick_xml::escape::resolve_predefined_entity(&name)
+    quick_xml::escape::resolve_predefined_entity(reference.as_ref())
         .map(str::to_string)
         .ok_or_else(malformed)
 }
@@ -1080,12 +1075,10 @@ impl DavReader {
 ///
 /// Case-SENSITIVE, deliberately: XML names are, and every `DAV:` name is
 /// lowercase, so folding case would accept documents the original refuses.
-fn local_name(qualified: &[u8]) -> String {
-    let text = String::from_utf8_lossy(qualified);
-    match text.split_once(':') {
-        Some((_, local)) => local.to_string(),
-        None => text.into_owned(),
-    }
+fn local_name(qualified: &str) -> &str {
+    qualified
+        .split_once(':')
+        .map_or(qualified, |(_, local)| local)
 }
 
 /// The instant a `getlastmodified` names.

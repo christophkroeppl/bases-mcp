@@ -1433,9 +1433,8 @@ mod tests {
         }
     }
 
-    /// A refused listing is an error the caller can report, not a panic that
-    /// unwinds the session worker (rmcp has no panic isolation), and building
-    /// the verification overlay performs no backend I/O.
+    /// A refused listing is an error the caller can report, not a panic, and
+    /// building the verification overlay performs no backend I/O.
     #[tokio::test]
     async fn a_failed_listing_is_an_error_rather_than_a_panic() {
         let vault = Vault::new(Box::new(FailingList));
