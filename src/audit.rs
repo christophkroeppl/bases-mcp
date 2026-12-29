@@ -69,7 +69,7 @@ use rmcp::model::Extensions as ContextExtensions;
 use rmcp::service::{NotificationContext, RequestContext};
 use serde::Serialize;
 
-use crate::config::{Env, NAME};
+use crate::config::{Env, NAME, utf8_refusal};
 
 /// The rotation threshold the binary ships, in megabytes.
 ///
@@ -359,11 +359,13 @@ impl AuditSink for StderrSink {
 
 /// The trail, in a file that rolls over at a size.
 ///
-/// One generation is kept beside the current one, so the disk cost is twice
-/// the threshold and never more: the previous generation goes when the next
-/// one is made. The CURRENT file never exceeds the threshold — the size is
-/// checked before the write, not after — so a reader that tails the current
-/// file sees a bounded thing.
+/// One generation is kept beside the current one, so the disk cost is
+/// normally twice the threshold: the previous generation goes when the next
+/// one is made. The size is checked before the write, so the current file
+/// stays near the threshold — but the cap is given up before the record is:
+/// if rotation fails, the record is written to the file still open and the
+/// failure is reported once, so the file may exceed the threshold until
+/// rotation succeeds again.
 #[derive(Debug)]
 pub struct FileSink {
     path: PathBuf,
@@ -376,6 +378,7 @@ pub struct FileSink {
 struct FileState {
     file: File,
     size: u64,
+    rotation_failure_reported: bool,
 }
 
 impl FileSink {
@@ -413,7 +416,8 @@ impl FileSink {
                 )?;
             }
         }
-        let file = open_file(&path, false)?;
+        check_regular(&path)?;
+        let file = open_file(&path)?;
         let size = file
             .metadata()
             .map(|metadata| metadata.len())
@@ -421,7 +425,11 @@ impl FileSink {
         Ok(Self {
             path,
             max_bytes,
-            state: Mutex::new(FileState { file, size }),
+            state: Mutex::new(FileState {
+                file,
+                size,
+                rotation_failure_reported: false,
+            }),
         })
     }
 
@@ -442,6 +450,59 @@ impl FileSink {
         PathBuf::from(name)
     }
 
+    /// Open the path afresh and write to that instead of the handle held.
+    ///
+    /// Used when the path no longer names the file the handle points at:
+    /// another process sharing the trail, or logrotate, has already rolled
+    /// it, and the handle now points at the file that became `.1`.
+    fn reopen(&self, state: &mut FileState) -> Result<(), String> {
+        let file = open_file(&self.path)?;
+        state.size = file
+            .metadata()
+            .map(|metadata| metadata.len())
+            .unwrap_or_default();
+        state.file = file;
+        state.rotation_failure_reported = false;
+        Ok(())
+    }
+
+    /// Whether the path still names the file the handle points at.
+    ///
+    /// On non-unix there is no dev/ino to compare, so the handle is always
+    /// treated as current and rotation always renames.
+    #[cfg(unix)]
+    fn names_open_file(&self, state: &FileState) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let handle = state
+            .file
+            .metadata()
+            .map(|metadata| (metadata.dev(), metadata.ino()));
+        let named =
+            std::fs::symlink_metadata(&self.path).map(|metadata| (metadata.dev(), metadata.ino()));
+        matches!((handle, named), (Ok(a), Ok(b)) if a == b)
+    }
+
+    #[cfg(not(unix))]
+    fn names_open_file(&self, state: &FileState) -> bool {
+        let _ = state;
+        true
+    }
+
+    /// Recover a stale handle before a write.
+    ///
+    /// A sink whose file was rolled by another process still holds the old
+    /// generation open; writing through it would append the new generation's
+    /// records to `.1`. Reopening when the path names another file — or no
+    /// file at all — is also what recovers a sink after its own rename
+    /// succeeded but opening the new file failed, since the old handle then
+    /// points at `.1` and the path is gone.
+    fn ensure_current(&self, state: &mut FileState) -> Result<(), String> {
+        if self.names_open_file(state) {
+            return Ok(());
+        }
+        self.reopen(state)
+    }
+
     /// Roll the trail over: the current file becomes the previous
     /// generation, and a new one takes its place.
     fn rotate(&self, state: &mut FileState) -> Result<(), String> {
@@ -451,6 +512,14 @@ impl FileSink {
                 self.path.display()
             )
         })?;
+        // Another process may already have rolled the trail: if the path no
+        // longer names this handle's file, renaming would throw away that
+        // process's previous generation to make room for this one's stale
+        // copy. Reopen the path instead. If the freshly reopened file is
+        // itself already over the threshold, the next write rotates it.
+        if !self.names_open_file(state) {
+            return self.reopen(state);
+        }
         let backup = self.backup_path();
         // The rename replaces the previous generation, so the trail keeps ONE and
         // the disk cost is bounded at twice the threshold. It is not removed
@@ -466,9 +535,28 @@ impl FileSink {
                 ));
             }
         }
-        state.file = open_file(&self.path, true)?;
-        state.size = 0;
+        // If this open fails the handle still points at `.1`; the next write
+        // recovers through the identity check in `ensure_current`.
+        let file = open_file(&self.path)?;
+        state.size = file
+            .metadata()
+            .map(|metadata| metadata.len())
+            .unwrap_or_default();
+        state.file = file;
+        state.rotation_failure_reported = false;
         Ok(())
+    }
+
+    /// Report a rotation failure once per run of failures.
+    fn report_rotation_failure(&self, state: &mut FileState, problem: &str) {
+        if !state.rotation_failure_reported {
+            eprintln!(
+                "{NAME}: the audit trail could not rotate {}: {problem}; \
+                 writing to the file still open until rotation succeeds again",
+                self.path.display()
+            );
+            state.rotation_failure_reported = true;
+        }
     }
 }
 
@@ -485,8 +573,18 @@ impl AuditSink for FileSink {
         // the threshold by more than the record being written. A record
         // larger than the whole threshold is still written — rotating on it
         // would rotate forever.
-        if state.size > 0 && state.size + bytes.len() as u64 > self.max_bytes {
-            self.rotate(&mut state)?;
+        if let Err(problem) = self.ensure_current(&mut state) {
+            self.report_rotation_failure(&mut state, &problem);
+        }
+        // Asked of the file, because another process may append to it too.
+        if let Ok(metadata) = state.file.metadata() {
+            state.size = metadata.len();
+        }
+        if state.size > 0
+            && state.size + bytes.len() as u64 > self.max_bytes
+            && let Err(problem) = self.rotate(&mut state)
+        {
+            self.report_rotation_failure(&mut state, &problem);
         }
         state.file.write_all(&bytes).map_err(|error| {
             format!(
@@ -509,44 +607,108 @@ impl AuditSink for FileSink {
     }
 }
 
-/// Open the trail file, creating it if it is not there.
+/// Refuse a trail path that is not a regular file.
 ///
-/// Two modes, and the difference is more than cosmetic: `append` and
-/// `truncate` together are an INVALID combination in `OpenOptions` — the
-/// standard library refuses it with "creating or truncating a file requires
-/// write or append access" — so a fresh generation is opened by truncating
-/// and the current one by appending.
-fn open_file(path: &Path, truncate: bool) -> Result<File, String> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true);
-    if truncate {
-        options.truncate(true);
-    } else {
-        options.append(true);
+/// Rotation renames the path, so a symlink would have the LINK renamed and
+/// the trail would silently leave its volume; `/dev/stdout` is the protocol
+/// stream on stdio; and opening a FIFO blocks startup. The check runs
+/// before opening — opening a FIFO would block — and `O_NOFOLLOW` at open
+/// keeps a swapped-in link from racing it. A symlinked parent directory is
+/// not the final component and stays allowed.
+fn check_regular(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let kind = metadata.file_type();
+            if kind.is_symlink() {
+                Err(not_regular(path, "a symlink"))
+            } else if !metadata.is_file() {
+                Err(not_regular(path, &format!("a {}", kind_name(&kind))))
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot stat the audit log {}: {error}",
+            path.display()
+        )),
     }
+}
+
+fn not_regular(path: &Path, what: &str) -> String {
+    format!(
+        "MCP_AUDIT_LOG is {}, which is {what}, not a regular file. \
+         Please name the file itself, or unset MCP_AUDIT_LOG to write to stderr.",
+        path.display()
+    )
+}
+
+#[cfg(unix)]
+fn kind_name(kind: &std::fs::FileType) -> &'static str {
+    use std::os::unix::fs::FileTypeExt;
+    if kind.is_dir() {
+        "directory"
+    } else if kind.is_fifo() {
+        "FIFO"
+    } else if kind.is_socket() {
+        "socket"
+    } else if kind.is_char_device() || kind.is_block_device() {
+        "device"
+    } else {
+        "non-regular file"
+    }
+}
+
+#[cfg(not(unix))]
+fn kind_name(kind: &std::fs::FileType) -> &'static str {
+    if kind.is_dir() {
+        "directory"
+    } else {
+        "non-regular file"
+    }
+}
+
+/// Open the trail file in append mode, creating it if it is not there.
+///
+/// Never truncates: a fresh generation is a new path made by the rename in
+/// rotation, and truncating a path another process has since taken would
+/// destroy its records.
+fn open_file(path: &Path) -> Result<File, String> {
+    check_regular(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         // The trail says who wrote what to a vault. It is created readable
         // by its owner only, and an operator who wants it collected can
-        // widen that deliberately.
-        options.mode(0o600);
+        // widen that deliberately. O_NOFOLLOW makes the regular-file check
+        // unraceable for links.
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options
-        .open(path)
-        .map_err(|error| format!("cannot open the audit log {}: {error}", path.display()))?;
+    let file = options.open(path).map_err(|error| {
+        if let Err(refusal) = check_regular(path) {
+            refusal
+        } else {
+            format!("cannot open the audit log {}: {error}", path.display())
+        }
+    })?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot stat the audit log {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(not_regular(
+            path,
+            &format!("a {}", kind_name(&metadata.file_type())),
+        ));
+    }
     // `OpenOptions::mode` applies ONLY at creation, so an existing trail keeps
     // whatever mode it was made with.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = file
-            .metadata()
-            .map_err(|error| format!("cannot stat the audit log {}: {error}", path.display()))?;
         let mode = metadata.permissions().mode() & 0o777;
-        // Only a file of our own: narrowing `/dev/stdout` or a pipe would change
-        // something that belongs to everyone else using it.
-        if metadata.is_file() && mode != 0o600 {
+        if mode != 0o600 {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|error| {
                     format!(
@@ -590,6 +752,11 @@ pub enum AuditConfigResult {
 /// The threshold's DEFAULT lives here, in the binary, and the deployment
 /// overrides it through the environment.
 pub fn parse_audit_config(env: &Env) -> AuditConfigResult {
+    if let Some(value) = env.get("MCP_AUDIT_LOG")
+        && let Some(refusal) = utf8_refusal("MCP_AUDIT_LOG", value)
+    {
+        return AuditConfigResult::Err { message: refusal };
+    }
     let path = match env.get("MCP_AUDIT_LOG") {
         Some(value) if value.trim().is_empty() => {
             return AuditConfigResult::Err {
@@ -734,6 +901,172 @@ mod tests {
         assert_eq!(mode, 0o700, "the directory is owner-only");
     }
 
+    fn record(target: &str) -> AuditRecord {
+        AuditRecord::new(
+            &AuditContext::default(),
+            "http",
+            "list_bases",
+            CallOutcome::Ok,
+        )
+        .with_target(Some(target))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_trail_is_refused_and_its_target_is_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("a temp dir is created");
+        let target = dir.path().join("real.log");
+        std::fs::write(&target, b"keep me\n").expect("the target is created");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+            .expect("the target mode is widened");
+        let path = dir.path().join("audit.log");
+        std::os::unix::fs::symlink(&target, &path).expect("the link is created");
+
+        let refusal = FileSink::open(&path, 1024).expect_err("a symlink is not a trail file");
+        assert!(refusal.contains("MCP_AUDIT_LOG"), "{refusal}");
+        assert!(refusal.contains(&path.display().to_string()), "{refusal}");
+        assert!(refusal.contains("symlink"), "{refusal}");
+        assert!(refusal.contains("name the file itself"), "{refusal}");
+        assert!(
+            refusal.contains("unset MCP_AUDIT_LOG to write to stderr"),
+            "{refusal}"
+        );
+
+        assert_eq!(
+            std::fs::read(&target).expect("the target is there"),
+            b"keep me\n",
+            "the target's content is untouched"
+        );
+        let mode = std::fs::metadata(&target)
+            .expect("the target exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "the target's mode is untouched");
+    }
+
+    #[test]
+    fn a_directory_named_as_the_trail_is_refused() {
+        let dir = tempfile::tempdir().expect("a temp dir is created");
+        let path = dir.path().join("audit.log");
+        std::fs::create_dir(&path).expect("the directory is created");
+
+        let refusal = FileSink::open(&path, 1024).expect_err("a directory is not a trail file");
+        assert!(refusal.contains("MCP_AUDIT_LOG"), "{refusal}");
+        assert!(refusal.contains("directory"), "{refusal}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_named_as_the_trail_is_refused_without_hanging() {
+        let dir = tempfile::tempdir().expect("a temp dir is created");
+        let path = dir.path().join("audit.log");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success(), "the FIFO is created");
+
+        let refusal = FileSink::open(&path, 1024).expect_err("a FIFO is not a trail file");
+        assert!(refusal.contains("FIFO"), "{refusal}");
+        assert!(refusal.contains("MCP_AUDIT_LOG"), "{refusal}");
+    }
+
+    #[test]
+    fn a_failed_rotation_keeps_every_record_and_recovers_when_unblocked() {
+        let dir = tempfile::tempdir().expect("a temp dir is created");
+        let path = dir.path().join("audit.log");
+        let backup = dir.path().join("audit.log.1");
+        std::fs::create_dir(&backup).expect("the blocking directory is created");
+        std::fs::write(backup.join("inside"), b"stay").expect("the directory is non-empty");
+
+        let sink = FileSink::open(&path, 400).expect("the trail opens");
+        for index in 0..10 {
+            sink.write(&record(&format!("Base{index}.base")))
+                .expect("a record is kept even when rotation fails");
+        }
+        let current = std::fs::read_to_string(&path).expect("the trail is there");
+        for index in 0..10 {
+            assert!(
+                current.contains(&format!("Base{index}.base")),
+                "record {index} was kept: {current}"
+            );
+        }
+
+        std::fs::remove_dir_all(&backup).expect("the obstacle is removed");
+        sink.write(&record("After.base"))
+            .expect("rotation succeeds once unblocked");
+        let previous = std::fs::read_to_string(&backup).expect("the previous generation exists");
+        assert!(previous.contains("Base0.base"), "{previous}");
+        let now = std::fs::read_to_string(&path).expect("the trail is there");
+        assert!(now.contains("After.base"), "{now}");
+        assert!(!now.contains("Base0.base"), "{now}");
+    }
+
+    #[test]
+    fn a_shared_trail_counts_what_the_other_sink_wrote() {
+        let dir = tempfile::tempdir().expect("a temp dir is created");
+        let path = dir.path().join("audit.log");
+        let sinks = [
+            FileSink::open(&path, 1000).expect("the first sink opens"),
+            FileSink::open(&path, 1000).expect("the second sink opens"),
+        ];
+        for index in 0..40 {
+            sinks[index % 2]
+                .write(&record(&format!("Base{index}.base")))
+                .expect("the record is written");
+            let size = std::fs::metadata(&path).expect("the trail is there").len();
+            assert!(size <= 1000, "the shared file kept its threshold: {size}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_sinks_on_one_path_lose_no_records_across_a_rotation() {
+        let dir = tempfile::tempdir().expect("a temp dir is created");
+        let path = dir.path().join("audit.log");
+        let backup = dir.path().join("audit.log.1");
+        let first = FileSink::open(&path, 400).expect("the first sink opens");
+        let second = FileSink::open(&path, 400).expect("the second sink opens");
+
+        // Drive the first sink past a rotation, stopping just after one so
+        // the current generation is small and the next write cannot rotate.
+        let mut index = 0;
+        loop {
+            first
+                .write(&record(&format!("First{index}.base")))
+                .expect("the record is written");
+            index += 1;
+            let len = std::fs::metadata(&path).expect("the trail is there").len();
+            if backup.is_file() && len < 200 {
+                break;
+            }
+            assert!(index < 50, "a rotation happens promptly");
+        }
+        let previous = std::fs::read(&backup).expect("the previous generation is there");
+
+        second
+            .write(&record("SecondStale.base"))
+            .expect("the stale sink writes");
+        assert_eq!(
+            std::fs::read(&backup).expect("the previous generation is there"),
+            previous,
+            "the stale handle did not touch the previous generation"
+        );
+        let current = std::fs::read_to_string(&path).expect("the trail is there");
+        assert!(current.contains("SecondStale.base"), "{current}");
+
+        first
+            .write(&record("FirstAgain.base"))
+            .expect("the first sink writes");
+        // That write may have rolled the trail, so both generations count.
+        let kept = std::fs::read_to_string(&backup).expect("the previous generation is there")
+            + &std::fs::read_to_string(&path).expect("the trail is there");
+        assert!(kept.contains("FirstAgain.base"), "{kept}");
+        assert!(kept.contains("SecondStale.base"), "{kept}");
+    }
+
     fn env(pairs: &[(&str, &str)]) -> Env {
         pairs
             .iter()
@@ -777,6 +1110,15 @@ mod tests {
             ("MCP_AUDIT_LOG_MAX_MB", "12"),
         ]);
         assert_eq!(config.max_bytes, 12 * MB);
+    }
+
+    #[test]
+    fn a_non_utf8_path_is_refused_rather_than_created_mangled() {
+        let refusal = match parse_audit_config(&env(&[("MCP_AUDIT_LOG", "logs/\u{FFFD}.log")])) {
+            AuditConfigResult::Err { message } => message,
+            AuditConfigResult::Ok { .. } => panic!("a mangled path is not a path"),
+        };
+        assert_eq!(refusal, "MCP_AUDIT_LOG is not valid UTF-8.");
     }
 
     #[test]

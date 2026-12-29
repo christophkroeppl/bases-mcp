@@ -27,7 +27,10 @@ use futures::stream::{FuturesUnordered, StreamExt};
 
 use serde_json::{Value as Json, json};
 
-use bases_mcp::transport::{HTTP_PATH, HttpEndpoint, Transport, select_transport};
+use bases_mcp::transport::{
+    HTTP_PATH, HttpEndpoint, MAX_REQUEST_BODY_BYTES, Transport, router, select_transport,
+    session_manager,
+};
 
 /// How long to wait for the listener to come up before giving up.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -944,6 +947,295 @@ async fn the_trail_names_the_caller_the_session_and_the_peer() {
         !trail.contains("# Root ticket"),
         "the trail carried the note's content: {trail}"
     );
+}
+
+/// A body over the cap is a 413, and the session carries on afterwards.
+///
+/// The cap is rmcp's `max_request_body_bytes`, stated in
+/// [`MAX_REQUEST_BODY_BYTES`]: an oversized POST is refused without being
+/// read in full, and the refusal is not a session failure.
+#[tokio::test]
+async fn a_body_over_the_cap_is_refused_and_the_session_continues() {
+    let mut server = Server::start();
+    server.connect().await;
+    let session = server.session_id.clone().expect("a session was issued");
+
+    let response = client()
+        .post(&server.base_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session)
+        .body("x".repeat(MAX_REQUEST_BODY_BYTES + 1024))
+        .send()
+        .await
+        .expect("the POST is sent");
+    assert_eq!(
+        response.status().as_u16(),
+        413,
+        "a body over the cap is refused as too large: {}",
+        response.status()
+    );
+
+    let (response, _) = server.post(&tools_list(9)).await;
+    assert!(
+        response["result"]["tools"].is_array(),
+        "the session's work continues after the refusal: {response}"
+    );
+}
+
+/// SIGTERM with a standing SSE stream open exits with success.
+///
+/// A client's GET stream never ends on its own, so a graceful shutdown
+/// that waits for every connection would hang until SIGKILL. The server
+/// must stop accepting, let in-flight work finish briefly, then cancel
+/// the transport so the stream ends.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_with_an_open_sse_stream_exits_with_success() {
+    let mut server = Server::start();
+    server.connect().await;
+    let session = server.session_id.clone().expect("a session was issued");
+
+    // Held open for the rest of the test: the standing GET stream.
+    let stream = client()
+        .get(&server.base_url)
+        .header("Accept", "text/event-stream")
+        .header("Mcp-Session-Id", &session)
+        .send()
+        .await
+        .expect("the SSE stream opens");
+    assert!(
+        stream.status().is_success(),
+        "the SSE stream is open: {}",
+        stream.status()
+    );
+
+    sigterm(server.child.id());
+    let exited = wait_for_exit(&mut server.child, Duration::from_secs(10)).await;
+    assert!(
+        exited.is_some(),
+        "SIGTERM with an open SSE stream exits within 10 s"
+    );
+    assert!(exited.unwrap().success(), "the exit is a success");
+    drop(stream);
+}
+
+/// SIGTERM with nothing open exits promptly with success.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_with_nothing_open_exits_promptly_with_success() {
+    let mut server = Server::start();
+    let started = Instant::now();
+    sigterm(server.child.id());
+    let exited = wait_for_exit(&mut server.child, Duration::from_secs(10)).await;
+    let elapsed = started.elapsed();
+    assert!(exited.is_some(), "SIGTERM exits within 10 s");
+    assert!(exited.unwrap().success(), "the exit is a success");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "with nothing open the exit is prompt, not after a grace: {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+fn sigterm(pid: u32) {
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()
+        .expect("kill runs");
+    assert!(status.success(), "kill -TERM {pid} was delivered");
+}
+
+async fn wait_for_exit(child: &mut Child, within: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().expect("the child is pollable") {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// One `initialize` POST without a session header, exactly as a client
+/// opening a session sends it.
+async fn initialize_once(url: &str) -> (reqwest::StatusCode, Option<String>, String) {
+    let response = client()
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "session-cap-test", "version": "0" }
+                }
+            }))
+            .expect("the payload serialises"),
+        )
+        .send()
+        .await
+        .expect("the POST is sent");
+    let status = response.status();
+    let session_id = response
+        .headers()
+        .get("Mcp-Session-Id")
+        .map(|value| value.to_str().expect("the header is ASCII").to_string());
+    let retry_after = response
+        .headers()
+        .get("Retry-After")
+        .map(|value| value.to_str().expect("the header is ASCII").to_string());
+    let body = response.text().await.expect("the body is text");
+    if status.as_u16() == 503 {
+        assert_eq!(
+            retry_after.as_deref(),
+            Some("30"),
+            "a cap refusal asks to retry"
+        );
+        assert_eq!(
+            body.trim().lines().count(),
+            1,
+            "the refusal body is one line: {body:?}"
+        );
+    }
+    (status, session_id, body)
+}
+
+/// The very router `main` serves, on an ephemeral port, with a small cap.
+async fn in_process_server(
+    max_sessions: usize,
+) -> (
+    String,
+    std::sync::Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager>,
+    tokio::task::AbortHandle,
+) {
+    use bases_mcp::service::Resolver;
+    use bases_mcp::tools::ToolSurface;
+    use rmcp::transport::streamable_http_server::StreamableHttpService;
+
+    let resolver = Resolver::open_dir(vault_dir())
+        .await
+        .expect("the testing vault opens");
+    let factory = std::sync::Arc::new(resolver);
+    let manager = std::sync::Arc::new(session_manager());
+    let endpoint = HttpEndpoint::from_values(Some("127.0.0.1".to_string()), Some("0".to_string()))
+        .expect("loopback parses");
+    let service = StreamableHttpService::new(
+        move || Ok(ToolSurface::new(std::sync::Arc::clone(&factory))),
+        std::sync::Arc::clone(&manager),
+        endpoint.rmcp_config(),
+    );
+    let app = router(service, std::sync::Arc::clone(&manager), max_sessions);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("an ephemeral port binds");
+    let address = listener.local_addr().expect("the address is known");
+    let url = format!("http://{address}{HTTP_PATH}");
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("the router serves");
+    })
+    .abort_handle();
+    (url, manager, handle)
+}
+
+/// At the cap, a new session is a 503 with `Retry-After`; an existing
+/// session still answers, and closing one frees its slot.
+#[tokio::test]
+async fn the_session_cap_refuses_a_new_session_and_a_delete_frees_a_slot() {
+    let (url, _manager, handle) = in_process_server(2).await;
+
+    let (status, first, _) = initialize_once(&url).await;
+    assert_eq!(status.as_u16(), 200, "the first session is admitted");
+    let first = first.expect("the first session is issued");
+    let (status, second, _) = initialize_once(&url).await;
+    assert_eq!(status.as_u16(), 200, "the second session is admitted");
+    let second = second.expect("the second session is issued");
+
+    let (status, refused, _) = initialize_once(&url).await;
+    assert_eq!(
+        status.as_u16(),
+        503,
+        "a third session is refused at the cap"
+    );
+    assert!(refused.is_none(), "a refused session is not issued an id");
+
+    for session in [&first, &second] {
+        post_once(
+            &url,
+            Some(session),
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+    }
+    let (response, _) = post_once(&url, Some(&first), &tools_list(7)).await;
+    assert!(
+        response["result"]["tools"].is_array(),
+        "an existing session still answers at the cap: {response}"
+    );
+
+    let deleted = client()
+        .delete(&url)
+        .header("Mcp-Session-Id", &first)
+        .send()
+        .await
+        .expect("the DELETE is sent");
+    assert!(
+        deleted.status().is_success(),
+        "the DELETE closes: {}",
+        deleted.status()
+    );
+
+    let (status, third, _) = initialize_once(&url).await;
+    assert_eq!(status.as_u16(), 200, "a freed slot admits a new session");
+    assert!(third.is_some(), "the new session is issued an id");
+
+    handle.abort();
+}
+
+/// A concurrent burst of initialises never yields more than the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_concurrent_burst_of_initialises_never_exceeds_the_session_cap() {
+    const MAX: usize = 3;
+    let (url, manager, handle) = in_process_server(MAX).await;
+
+    let attempts: Vec<_> = (0..10)
+        .map(|_| {
+            let url = url.clone();
+            async move { initialize_once(&url).await }
+        })
+        .collect();
+    let results = futures::future::join_all(attempts).await;
+
+    let issued: Vec<String> = results
+        .into_iter()
+        .filter(|(status, _, _)| status.as_u16() == 200)
+        .map(|(_, session, _)| session.expect("an admitted session is issued an id"))
+        .collect();
+    assert!(
+        issued.len() <= MAX,
+        "no more than the cap was admitted: {} issued",
+        issued.len()
+    );
+    let distinct: std::collections::HashSet<&String> = issued.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        issued.len(),
+        "each admission is its own session"
+    );
+    assert_eq!(
+        manager.sessions.read().await.len(),
+        issued.len(),
+        "the manager holds exactly the admitted sessions"
+    );
+
+    handle.abort();
 }
 
 /// Read the trail, waiting until `ready` accepts what is there.

@@ -24,14 +24,14 @@ use std::process::ExitCode;
 
 use rmcp::ServiceExt;
 use rmcp::transport::streamable_http_server::StreamableHttpService;
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 
 use bases_mcp::audit::{AuditConfigResult, parse_audit_config};
 use bases_mcp::config::{ConfigResult, NAME, open_source, parse_config, process_env};
 use bases_mcp::service::Resolver;
 use bases_mcp::tools::ToolSurface;
 use bases_mcp::transport::{
-    HTTP_PATH, HttpEndpoint, Transport, select_transport, usage, wants_help,
+    HTTP_PATH, HttpEndpoint, MAX_SESSIONS, Transport, router, select_transport, session_manager,
+    usage, wants_help,
 };
 
 /// Start the server on the named transport, or exit non-zero explaining why not.
@@ -120,16 +120,19 @@ async fn serve_http() -> Result<(), String> {
     // to close a session — so the whole router is that one service at `HTTP_PATH`.
     // Built once and cloned per listener: `Router` is cheap to clone and the
     // sessions are independent, so one router can serve several sockets.
+    let config = endpoint.rmcp_config();
+    let cancellation = config.cancellation_token.clone();
+    let manager = std::sync::Arc::new(session_manager());
     let app = {
         let service = StreamableHttpService::new(
             move || {
                 Ok(ToolSurface::new(std::sync::Arc::clone(&factory))
                     .with_audit(std::sync::Arc::clone(&sink), "http"))
             },
-            std::sync::Arc::new(LocalSessionManager::default()),
-            endpoint.rmcp_config(),
+            std::sync::Arc::clone(&manager),
+            config,
         );
-        axum::Router::new().nest_service(HTTP_PATH, service)
+        router(service, manager, MAX_SESSIONS)
     };
 
     // A shutdown is SIGTERM or SIGINT, and it is awaited. systemd sends SIGTERM
@@ -143,13 +146,22 @@ async fn serve_http() -> Result<(), String> {
     let mut term = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
+    let (force, mut force_seen) = tokio::sync::watch::channel(false);
+    let coordinator = tokio::spawn(async move {
         tokio::select! {
             _ = term.recv() => {}
             _ = interrupt.recv() => {}
         }
-        // Nobody listening means every server has already returned.
+        // Nobody listening means every server has already returned. Stopping
+        // ends acceptance and lets in-flight requests finish; a standing SSE
+        // stream never finishes, so after a grace the transport is cancelled
+        // to end its streams and sessions, and after another grace the
+        // servers are returned from anyway.
         let _ = stop.send(true);
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        cancellation.cancel();
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let _ = force.send(true);
     });
 
     // A name may resolve to several addresses and every one is bound: a client
@@ -187,11 +199,11 @@ async fn serve_http() -> Result<(), String> {
     for (address, _) in &listeners {
         eprintln!("{NAME}: listening on http://{address}{HTTP_PATH} (streamable HTTP)");
     }
-    let mut servers = Vec::new();
+    let mut servers = tokio::task::JoinSet::new();
     for (address, listener) in listeners {
         let app = app.clone();
         let mut stopped = stopped.clone();
-        servers.push(tokio::spawn(async move {
+        servers.spawn(async move {
             // `into_make_service_with_connect_info` is what puts the peer's
             // address into the request, so the audit trail can name where a
             // call came from. Without it the trail says who called what and
@@ -208,12 +220,36 @@ async fn serve_http() -> Result<(), String> {
             })
             .await
             .map_err(|error| format!("{address}: {error}"))
-        }));
+        });
     }
-    for server in servers {
-        server.await.map_err(|error| error.to_string())??;
-    }
-    Ok(())
+    let mut force_disabled = false;
+    let outcome = loop {
+        if servers.is_empty() {
+            break Ok(());
+        }
+        tokio::select! {
+            joined = servers.join_next() => match joined {
+                Some(Ok(Ok(()))) => {}
+                Some(Ok(Err(message))) => break Err(message),
+                Some(Err(error)) => break Err(error.to_string()),
+                None => break Ok(()),
+            },
+            forced = force_seen.wait_for(|forced| *forced), if !force_disabled => {
+                match forced {
+                    Ok(_) => {
+                        eprintln!(
+                            "{NAME}: the shutdown grace expired, so the servers \
+                             are stopped anyway"
+                        );
+                        break Ok(());
+                    }
+                    Err(_) => force_disabled = true,
+                }
+            }
+        }
+    };
+    coordinator.abort();
+    outcome
 }
 
 /// Open the audit trail.

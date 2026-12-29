@@ -12,12 +12,41 @@
 //! whose `Host` names it.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use rmcp::transport::streamable_http_server::StreamableHttpService;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 
 /// The path the HTTP transport serves on. rmcp's service handles every method
 /// itself — POST for a request, GET for the SSE stream, DELETE to close a
 /// session — so the router is that one service nested at this prefix. A prefix
 /// rather than the bare root: a deployment usually has something else on `/`.
 pub const HTTP_PATH: &str = "/mcp";
+
+/// The largest POST body the HTTP transport accepts, in bytes.
+///
+/// Stated here rather than inherited so an upstream default change cannot
+/// lift it: a `write_note` payload is far below this, and anything above it
+/// is not a call this server needs to read in full to refuse.
+pub const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long a session may sit idle before the transport closes it.
+pub const SESSION_IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// The most sessions the HTTP transport holds at once.
+///
+/// rmcp has no cap of its own, so a client that opened sessions without
+/// closing them could grow the manager without bound; see [`router`].
+pub const MAX_SESSIONS: usize = 256;
+
+/// A variable read lossily, so a non-UTF-8 value reaches the refusals
+/// naming it instead of looking unset — `std::env::var` errs on one, and
+/// treating that as absent would silently serve the default.
+fn env_lossy(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+}
 
 /// The transport to serve on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,10 +87,7 @@ impl HttpEndpoint {
     /// [`HttpEndpoint::resolve`], which is where a name either resolves to
     /// address(es) or is refused with the value named.
     pub fn from_env() -> Result<Self, String> {
-        Self::from_values(
-            std::env::var("MCP_HTTP_HOST").ok(),
-            std::env::var("MCP_HTTP_PORT").ok(),
-        )
+        Self::from_values(env_lossy("MCP_HTTP_HOST"), env_lossy("MCP_HTTP_PORT"))
     }
 
     /// The endpoint the operator asked for, over the VALUES rather than over
@@ -159,7 +185,100 @@ impl HttpEndpoint {
     ) -> rmcp::transport::streamable_http_server::StreamableHttpServerConfig {
         rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
             .with_allowed_hosts(self.allowed_hosts.clone())
+            .with_max_request_body_bytes(MAX_REQUEST_BODY_BYTES)
     }
+}
+
+/// The session manager the HTTP transport serves from.
+///
+/// The idle timeout is stated here rather than inherited so an upstream
+/// default change cannot lift it: an abandoned session is reaped after
+/// [`SESSION_IDLE`], whatever rmcp ships next.
+pub fn session_manager() -> LocalSessionManager {
+    let mut manager = LocalSessionManager::default();
+    manager.session_config.keep_alive = Some(SESSION_IDLE);
+    manager
+}
+
+/// What the session-cap middleware counts.
+#[derive(Debug)]
+pub struct SessionCapState {
+    manager: Arc<LocalSessionManager>,
+    in_flight: AtomicUsize,
+    max: usize,
+}
+
+impl SessionCapState {
+    pub fn new(manager: Arc<LocalSessionManager>, max: usize) -> Self {
+        Self {
+            manager,
+            in_flight: AtomicUsize::new(0),
+            max,
+        }
+    }
+}
+
+/// Releases one in-flight sessionless POST on drop, including cancellation.
+struct InFlightGuard {
+    state: Arc<SessionCapState>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.state.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The router the HTTP transport serves: the rmcp service under the session
+/// cap.
+///
+/// One `LocalSessionManager` is shared by the service and the middleware
+/// via `Arc`, so the count the middleware reads is the manager the service
+/// creates sessions in. Tests drive this same router with a small `max`.
+pub fn router<S>(
+    service: StreamableHttpService<S, LocalSessionManager>,
+    manager: Arc<LocalSessionManager>,
+    max_sessions: usize,
+) -> axum::Router
+where
+    S: rmcp::ServerHandler + Send + 'static,
+{
+    let state = Arc::new(SessionCapState::new(manager, max_sessions));
+    axum::Router::new()
+        .nest_service(HTTP_PATH, service)
+        .layer(axum::middleware::from_fn_with_state(state, cap_sessions))
+}
+
+async fn cap_sessions(
+    axum::extract::State(state): axum::extract::State<Arc<SessionCapState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let sessionless_post = request.method() == http::Method::POST
+        && !request
+            .headers()
+            .contains_key(http::header::HeaderName::from_static("mcp-session-id"));
+    if !sessionless_post {
+        return next.run(request).await;
+    }
+    // Reserve before reading the session count, so a burst cannot overshoot:
+    // every admitted-or-refused POST is counted from this moment until its
+    // guard drops after `next.run` returns or is cancelled.
+    state.in_flight.fetch_add(1, Ordering::SeqCst);
+    let _guard = InFlightGuard {
+        state: Arc::clone(&state),
+    };
+    let sessions = state.manager.sessions.read().await.len();
+    let in_flight = state.in_flight.load(Ordering::SeqCst);
+    if sessions + in_flight > state.max {
+        return axum::response::Response::builder()
+            .status(http::StatusCode::SERVICE_UNAVAILABLE)
+            .header(http::header::RETRY_AFTER, "30")
+            .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(axum::body::Body::from("too many sessions; retry later\n"))
+            .expect("a refusal response builds");
+    }
+    next.run(request).await
 }
 
 /// A bind address that parsed, and is therefore either a literal IP or a name.
@@ -185,10 +304,28 @@ fn parse_host(value: Option<String>) -> Result<Host, String> {
     let Some(value) = value else {
         return Ok(Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     };
+    // Not left to the resolver: a wildcard DNS zone answers for any name.
+    if let Some(refusal) = crate::config::utf8_refusal("MCP_HTTP_HOST", &value) {
+        return Err(refusal);
+    }
     if let Ok(ip) = value.parse::<IpAddr>() {
         return Ok(Host::Ip(ip));
     }
     if value.parse::<SocketAddr>().is_ok() {
+        return Err(format!(
+            "MCP_HTTP_HOST is {value:?}, which is a host and a port together. \
+             MCP_HTTP_HOST names the address alone — use MCP_HTTP_PORT for the port"
+        ));
+    }
+    if value.starts_with('[') && value.ends_with(']') {
+        return Err(format!(
+            "MCP_HTTP_HOST is {value:?}, which is an address in brackets. \
+             Write the address without brackets, and put the port in MCP_HTTP_PORT."
+        ));
+    }
+    // A scoped link-local address (`fe80::1%eth0`) is not an `IpAddr`, but the
+    // resolver takes it, so it stays a name.
+    if value.contains(':') && !value.contains('%') {
         return Err(format!(
             "MCP_HTTP_HOST is {value:?}, which is a host and a port together. \
              MCP_HTTP_HOST names the address alone — use MCP_HTTP_PORT for the port"
@@ -257,7 +394,7 @@ fn allowed_hosts_for(addresses: &[SocketAddr]) -> Vec<String> {
     // correct answer.
     if addresses
         .iter()
-        .any(|address| address.ip().is_unspecified())
+        .any(|address| address.ip().to_canonical().is_unspecified())
     {
         return Vec::new();
     }
@@ -331,7 +468,7 @@ pub fn select_transport<I: Iterator<Item = String>>(args: I) -> Result<Transport
     }
     let value = match flag {
         Some(value) => value,
-        None => std::env::var("MCP_TRANSPORT").unwrap_or_else(|_| "stdio".to_string()),
+        None => env_lossy("MCP_TRANSPORT").unwrap_or_else(|| "stdio".to_string()),
     };
     Transport::parse(&value)
 }
@@ -378,6 +515,25 @@ mod tests {
 
     fn args<'a>(values: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
         values.iter().map(|value| (*value).to_string())
+    }
+
+    #[test]
+    fn the_http_limits_are_stated_rather_than_inherited() {
+        assert_eq!(MAX_REQUEST_BODY_BYTES, 4 * 1024 * 1024);
+        assert_eq!(SESSION_IDLE, Duration::from_secs(300));
+        assert_eq!(MAX_SESSIONS, 256);
+
+        let endpoint = HttpEndpoint::from_values(None, None).expect("absent is loopback");
+        assert_eq!(
+            endpoint.rmcp_config().max_request_body_bytes,
+            MAX_REQUEST_BODY_BYTES,
+            "the body cap reaches rmcp's config"
+        );
+        assert_eq!(
+            session_manager().session_config.keep_alive,
+            Some(SESSION_IDLE),
+            "the idle timeout reaches the session config"
+        );
     }
 
     #[test]
@@ -541,6 +697,55 @@ mod tests {
         let refusal = parse_host(Some("[::1]:8765".to_string()))
             .expect_err("an ipv6 host and a port is not a host");
         assert!(refusal.contains("MCP_HTTP_PORT"), "{refusal}");
+    }
+
+    #[test]
+    fn a_name_with_a_port_is_refused_like_a_host_and_port_pair() {
+        let refusal = parse_host(Some("localhost:8765".to_string()))
+            .expect_err("a name with a port is not a host");
+        assert!(
+            refusal.contains("MCP_HTTP_PORT"),
+            "the refusal names where the port belongs: {refusal}"
+        );
+        assert!(
+            refusal.contains("localhost:8765"),
+            "the refusal names the value: {refusal}"
+        );
+    }
+
+    #[test]
+    fn a_bracketed_address_is_refused_with_a_hint_to_drop_the_brackets() {
+        let refusal =
+            parse_host(Some("[::1]".to_string())).expect_err("brackets are not an address");
+        assert!(
+            refusal.contains("without brackets"),
+            "the refusal hints at the fix: {refusal}"
+        );
+        assert!(refusal.contains("[::1]"), "{refusal}");
+    }
+
+    #[test]
+    fn a_mangled_host_is_refused_before_it_is_resolved() {
+        let refusal = parse_host(Some("ho\u{FFFD}st".to_string())).expect_err("not a name");
+        assert_eq!(refusal, "MCP_HTTP_HOST is not valid UTF-8.");
+    }
+
+    #[test]
+    fn a_scoped_link_local_address_is_left_to_the_resolver() {
+        assert!(matches!(
+            parse_host(Some("fe80::1%eth0".to_string())),
+            Ok(Host::Name(name)) if name == "fe80::1%eth0"
+        ));
+    }
+
+    #[test]
+    fn an_ipv4_mapped_wildcard_is_every_interface_too() {
+        let bound: SocketAddr = "[::ffff:0.0.0.0]:8765".parse().expect("a mapped wildcard");
+        assert!(
+            allowed_hosts_for(&[bound]).is_empty(),
+            "an IPv4-mapped wildcard allows every Host: {:?}",
+            allowed_hosts_for(&[bound])
+        );
     }
 
     #[test]
