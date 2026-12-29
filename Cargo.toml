@@ -24,7 +24,7 @@ required-features = ["parity"]
 
 [dependencies]
 rmcp = { version = "3", features = ["server", "transport-io", "schemars", "transport-streamable-http-server"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "fs", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "fs", "net", "signal", "sync"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 # The HTTP request parts, so the audit trail can read the session id out of
 # the request rmcp hands the handler. The version is pinned to the one axum

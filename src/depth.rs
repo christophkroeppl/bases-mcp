@@ -25,7 +25,7 @@
 //! | [`crate::parser`] | **471** | two frames per level, and a `Result` in each |
 //! | [`crate::evaluator`] | 1448 | one frame per level |
 //! | `Node`'s drop glue | 18634 | `Box<Node>` chains, almost no frame |
-//! | `Node::mentions_formula` | 10034 | one `&Node` in, no `Result` |
+//! | `Node::formula_references` | 10034 | one `&Node` in, no `Result` |
 //! | `normalise_filters` | 63 | serde_yaml refuses a deeper YAML tree first |
 //!
 //! The parser is the binding constraint by 3x, so it sets the number. 96 is
@@ -49,11 +49,13 @@
 //! three-megabyte flat expression lexes fine. A deeply nested regex literal is
 //! refused by the `regex` crate's own size limit at compile time, as an error.
 //!
-//! `find_this_reference` and `Node::mentions_formula` are not guarded either.
+//! `find_this_reference` and `Node::formula_references` are not guarded either.
 //! They only ever walk a tree `parse` produced, the parser's limit bounds that
 //! tree, and they survive 10034 levels where the parser survives 471 -- so a
 //! guard there would change two more public signatures and change nothing about
-//! what the process survives. [`crate::evaluator`] is guarded anyway for a
+//! what the process survives. The parser holds the HEIGHT of what it returns to
+//! the limit as well as its own frames, because a chain such as `a.b.c` is built
+//! by a loop: it deepens the tree without recursing. [`crate::evaluator`] is guarded anyway for a
 //! different reason, and states it where it happens.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -134,7 +136,7 @@ impl Drop for Level<'_> {
 ///
 /// Both, because neither is actionable alone: the construct says which Base key
 /// to go and edit, and the number says how far the author has to pull it back.
-fn too_deep(construct: &str) -> BasesError {
+pub(crate) fn too_deep(construct: &str) -> BasesError {
     BasesError::new(format!(
         "{construct} nests deeper than {MAX_DEPTH} levels, which is the limit. Nothing written \
          by hand comes close, so this is a mistake or a generated file: flatten the nesting, or \

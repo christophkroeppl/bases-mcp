@@ -772,16 +772,9 @@ fn a_quoted_attribute_cannot_break_out_of_its_own_string() {
     let provenance = FenceProvenance::new().with_path("a\"b\\c.base");
     let info = fence_info(&provenance);
     assert_eq!(info, r#"base-rendered path="a\"b\\c.base""#);
-    // Reading it back truncates at the escaped quote: an attribute value cannot
-    // contain an escaped quote, because the attribute pattern stops at the first
-    // one. The escaping is for the fence, not for a lossless round trip.
-    assert_eq!(
-        parse_fence_info(&info)
-            .expect("still provenance")
-            .path
-            .as_deref(),
-        Some("a\\")
-    );
+    // The path is what pairs the fence with its region again, so it has to come
+    // back whole.
+    assert_eq!(parse_fence_info(&info), Some(provenance));
     // A path with no quote in it round-trips exactly.
     let plain = FenceProvenance::new()
         .with_path("a b/c.base")
@@ -1497,4 +1490,147 @@ fn no_prose_is_lost_when_a_region_is_deleted_from_either_ending() {
             result.text
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The fence survives whatever it carries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_body_holding_a_fence_cannot_close_the_one_around_it() {
+    // A property is arbitrary text and a newline in one splits the row, so a cell
+    // can put a line of backticks into the body. A fence no longer than that line
+    // ends there, and the rest of the rows would be written to disk as prose.
+    let provenance = FenceProvenance::new().with_path("Tickets.base");
+    for body in ["| a\n```\nleaked |", "| ````` |", "> ```\nleaked"] {
+        let projection = HOST.replace("![[Tickets.base]]", &wrap_in_fence(body, &provenance).text);
+        let result = reconcile_note("Host.md", HOST, &projection);
+        assert_eq!(result.text, HOST, "{body:?}");
+        assert_eq!(result.refused, Vec::new(), "{body:?}");
+    }
+}
+
+#[test]
+fn a_view_name_no_info_string_could_hold_still_round_trips() {
+    for name in ["a`b", "two\nlines", "back\\slash", "quo\"te", "\\n"] {
+        let provenance = FenceProvenance::new().with_path("T.base").with_view(name);
+        let info = fence_info(&provenance);
+        assert!(!info.contains(['`', '\n']), "{info}");
+        assert_eq!(parse_fence_info(&info), Some(provenance), "{name:?}");
+    }
+}
+
+#[test]
+fn a_language_that_only_starts_like_ours_is_not_provenance() {
+    assert_eq!(parse_fence_info("base-renderedish path=\"T.base\""), None);
+}
+
+// ---------------------------------------------------------------------------
+// Pairing a region with the original it replaces
+// ---------------------------------------------------------------------------
+
+/// A rendered fence for `path`, with a view when one is named.
+fn rendered(path: Option<&str>, view: Option<&str>) -> String {
+    let mut provenance = FenceProvenance::new();
+    provenance.path = path.map(str::to_string);
+    provenance.view = view.map(str::to_string);
+    wrap_in_fence("rows", &provenance).text
+}
+
+#[test]
+fn two_views_of_one_base_swap_places_without_swapping_identities() {
+    let original = "![[T.base#A]]\n\n![[T.base#B]]\n";
+    let edited = format!(
+        "{}\n\n{}\n",
+        rendered(Some("T.base"), Some("B")),
+        rendered(Some("T.base"), Some("A"))
+    );
+    let result = reconcile_note("Host.md", original, &edited);
+    assert_eq!(result.text, "![[T.base#B]]\n\n![[T.base#A]]\n");
+    assert_eq!(result.refused, Vec::new());
+}
+
+#[test]
+fn deleting_the_first_of_two_live_regions_reports_that_one_alone() {
+    // Paired by position alone, the survivor sat where the deleted region had
+    // been, matched nothing, and was reported as an insertion.
+    let original = "![[One.base]]\n\nprose\n\n![[Two.base]]\n";
+    let result = reconcile_note("Host.md", original, "prose\n\n![[Two.base]]\n");
+    assert_eq!(result.refused.len(), 1, "{:?}", result.refused);
+    assert_eq!(result.refused[0].base_path.as_deref(), Some("One.base"));
+    assert_eq!(result.refused[0].reason, "The base region was removed.");
+    let one = result.text.find("One.base").expect("restored");
+    let two = result.text.find("Two.base").expect("kept");
+    assert!(one < two, "{}", result.text);
+}
+
+#[test]
+fn a_deleted_region_between_two_others_goes_back_between_them() {
+    let original = "![[A.base]]\n\n![[B.base]]\n\n![[C.base]]\n";
+    let edited = format!(
+        "{}\n\n{}\n",
+        rendered(Some("A.base"), None),
+        rendered(Some("C.base"), None)
+    );
+    let text = reconcile_note("Host.md", original, &edited).text;
+    let at = |name: &str| text.find(name).expect("every region survives");
+    assert!(
+        at("A.base") < at("B.base") && at("B.base") < at("C.base"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_inline_region_survives_the_deletion_of_an_embed_before_it() {
+    let fence = "```base\nviews: []\n```";
+    let original = format!("![[One.base]]\n\n{fence}\n");
+    let edited = format!("{}\n", rendered(None, None));
+    let result = reconcile_note("Host.md", &original, &edited);
+    assert!(result.text.contains(fence), "{}", result.text);
+    assert_eq!(result.refused.len(), 1, "{:?}", result.refused);
+}
+
+// ---------------------------------------------------------------------------
+// Summaries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_group_carries_its_own_summaries_footer() {
+    let mut result = grouped("table", Some(groups()));
+    result.view.summaries = Some(
+        [("note.status".to_string(), "Filled".to_string())]
+            .into_iter()
+            .collect(),
+    );
+    let markdown = render(&base(), &result, RenderStyle::Structured);
+    assert_eq!(
+        markdown.matches("|           | 1      |").count(),
+        2,
+        "{markdown}"
+    );
+}
+
+#[test]
+fn a_grouped_view_with_no_rows_still_shows_its_columns() {
+    let mut result = with_rows("table", &["file.name", "note.status"], Vec::new());
+    result.groups = Some(Vec::new());
+    let markdown = render(&base(), &result, RenderStyle::Structured);
+    assert!(markdown.contains("| file name | status |"), "{markdown:?}");
+}
+
+#[test]
+fn earliest_names_the_day_the_property_holds_in_its_own_zone() {
+    // Local midnight east of Greenwich is the day before in UTC.
+    let local = chrono::DateTime::parse_from_rfc3339("2024-03-05T00:00:00+02:00").expect("a date");
+    let mut only = row("A.md", "A", "x");
+    only.values.insert(
+        "note.due".to_string(),
+        BasesValue::Date(BasesDate::new(local, true)),
+    );
+    let result = summarised_onto(
+        with_rows("table", &["note.due"], vec![only]),
+        &[("note.due", "Earliest")],
+    );
+    let markdown = render(&base(), &result, RenderStyle::Structured);
+    assert!(summary_line(&markdown).contains("2024-03-05"), "{markdown}");
 }

@@ -136,10 +136,7 @@ const VIEW_CORE_KEYS: [&str; 8] = [
 /// Every refusal names the path, because a base that fails to parse is a file
 /// the agent can see and cannot use, and "invalid YAML" alone does not say which.
 pub fn parse_base(path: &str, text: &str) -> Result<BaseFile> {
-    // Obsidian's own writer escapes `|` inside filter expressions, which would
-    // otherwise be read as a YAML block scalar indicator.
-    let unescaped = text.replace("\\|", "|");
-    let raw: Yaml = serde_yaml::from_str(&unescaped).map_err(|error| {
+    let raw: Yaml = serde_yaml::from_str(text).map_err(|error| {
         BasesError::new(format!("Invalid YAML in {path}: {error}")).with_note(path)
     })?;
     let Some(root) = raw.as_mapping() else {

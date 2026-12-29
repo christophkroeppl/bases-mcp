@@ -61,7 +61,7 @@ test-full:
 #
 # Parity against the live CLI, or a stated skip.
 parity-if-up:
-    @if [[ -n "${BASES_MCP_ALLOW_SKIP:-}" ]] || ! obsidian base:query path=AllNotes.base format=json 2>/dev/null | grep -q '^\['; then \
+    @if [[ -n "${BASES_MCP_ALLOW_SKIP:-}" ]] || ! "${OBSIDIAN_BIN:-obsidian}" vault=vault base:query path=AllNotes.base format=json 2>/dev/null | grep -q '^\['; then \
         echo "parity: the CLI is not answering -- skipped deliberately"; \
         BASES_MCP_ALLOW_SKIP=1 cargo test --features parity --test parity -- --nocapture; \
     else \

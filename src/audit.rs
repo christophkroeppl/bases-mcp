@@ -452,9 +452,9 @@ impl FileSink {
             )
         })?;
         let backup = self.backup_path();
-        // The previous generation goes: the trail keeps ONE generation, so
-        // the disk cost is bounded at twice the threshold.
-        let _ = std::fs::remove_file(&backup);
+        // The rename replaces the previous generation, so the trail keeps ONE and
+        // the disk cost is bounded at twice the threshold. It is not removed
+        // first: a rename that then failed would have lost it for nothing.
         match std::fs::rename(&self.path, &backup) {
             Ok(()) => {}
             // Nothing to rotate is not a failure: the trail is empty.
@@ -540,13 +540,13 @@ fn open_file(path: &Path, truncate: bool) -> Result<File, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = file
+        let metadata = file
             .metadata()
-            .map_err(|error| format!("cannot stat the audit log {}: {error}", path.display()))?
-            .permissions()
-            .mode()
-            & 0o777;
-        if mode != 0o600 {
+            .map_err(|error| format!("cannot stat the audit log {}: {error}", path.display()))?;
+        let mode = metadata.permissions().mode() & 0o777;
+        // Only a file of our own: narrowing `/dev/stdout` or a pipe would change
+        // something that belongs to everyone else using it.
+        if metadata.is_file() && mode != 0o600 {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|error| {
                     format!(

@@ -26,11 +26,10 @@
 //!    The original's own comments merge the two into one sentence, which its code
 //!    does not do; both are pinned separately in `tests/vault_equivalence.rs`.
 //!
-//! The index lives behind `RefCell` and the vault is handed out as an `Arc<Vault>`,
-//! because every `file.*` accessor is a closure that has to reach back into the
-//! index from inside the evaluator. A `&mut self` API and an `Rc` are not
-//! compatible, and `Rc` is the direction the rest of the value layer already went
-//! in (`FileValue` and `FileAccessors` are `Rc` based).
+//! The index is immutable once built and lives behind one `RwLock<Arc<_>>`: a
+//! reload builds a whole new one and swaps the pointer. The vault is handed out
+//! as an `Arc<Vault>`, because every `file.*` accessor is a closure that has to
+//! reach back into the index from inside the evaluator.
 
 pub mod fs;
 pub mod resolve;
@@ -53,7 +52,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use chrono::{DateTime, FixedOffset};
 use regex::Regex;
@@ -76,31 +75,49 @@ pub struct NoteRecord {
     pub mtime: DateTime<FixedOffset>,
 }
 
-/// The index.
+/// One consistent reading of the vault.
+///
+/// Built whole and swapped in behind one pointer, so no reader can pair the new
+/// notes with the old backlinks.
+#[derive(Default)]
+struct Index {
+    /// `Arc` per record so `note()` can hand one out without holding the map
+    /// borrowed. The map is a `BTreeMap` rather than an insertion-ordered one
+    /// because `list()` is sorted on every backend, so key order IS registration
+    /// order -- and registration order is what breaks link ties.
+    notes: BTreeMap<String, Arc<NoteRecord>>,
+    bases: Vec<String>,
+    by_path: PathIndex,
+    /// Bases under their full path and their file name. Apart from `by_path`,
+    /// so a `[[Tickets]]` link can never resolve to a Base.
+    bases_by_path: PathIndex,
+    /// Resolved target (extension stripped) -> the notes that link to it.
+    backlinks: HashMap<String, Vec<String>>,
+}
+
+/// The vault: a backend, and the index over it.
 pub struct Vault {
-    /// `Rc`, not `Box`, so a caller that needs the backend can keep reading
+    /// `Arc`, not `Box`, so a caller that needs the backend can keep reading
     /// through it while an overlay vault is built over the same listing. The
     /// verify step behind `add_note_to_base` needs exactly that, and moving the
     /// box out is not an option — the index is still reading from it.
     source: Arc<dyn VaultSource>,
-    /// `Rc` per record so `note()` can hand one out without holding the map
-    /// borrowed. The map is a `BTreeMap` rather than an insertion-ordered one
-    /// because `list()` is sorted on every backend, so key order IS registration
-    /// order -- and registration order is what breaks link ties.
-    notes: RwLock<BTreeMap<String, Arc<NoteRecord>>>,
-    bases: RwLock<Vec<String>>,
-    by_path: RwLock<PathIndex>,
-    /// Resolved target (extension stripped) -> the notes that link to it.
-    backlinks: RwLock<HashMap<String, Vec<String>>>,
-    ready: AtomicBool,
+    index: RwLock<Arc<Index>>,
+    /// When the current index was built; `None` when there is none, or when it is
+    /// known not to describe the storage any more.
+    built_at: RwLock<Option<Instant>>,
+    /// Held across a rebuild, so callers that find the index stale together do
+    /// not each list the vault.
+    rebuilding: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Vault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let index = self.index();
         f.debug_struct("Vault")
             .field("source", &self.source.kind())
-            .field("notes", &self.notes.read().unwrap().len())
-            .field("bases", &self.bases.read().unwrap().len())
+            .field("notes", &index.notes.len())
+            .field("bases", &index.bases.len())
             .finish()
     }
 }
@@ -114,12 +131,28 @@ impl Vault {
     pub fn with_source(source: Arc<dyn VaultSource>) -> Self {
         Self {
             source,
-            notes: RwLock::new(BTreeMap::new()),
-            bases: RwLock::new(Vec::new()),
-            by_path: RwLock::new(PathIndex::new()),
-            backlinks: RwLock::new(HashMap::new()),
-            ready: AtomicBool::new(false),
+            index: RwLock::new(Arc::default()),
+            built_at: RwLock::new(None),
+            rebuilding: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn index(&self) -> Arc<Index> {
+        Arc::clone(&self.index.read().unwrap())
+    }
+
+    /// This vault as it stands now, unaffected by any later reload.
+    ///
+    /// What a query runs against. The accessors on every `FileValue` reach back
+    /// into the vault long after the row was picked, and a reload landing in
+    /// between would answer half of one query from each reading.
+    pub fn snapshot(&self) -> Arc<Self> {
+        Arc::new(Self {
+            source: Arc::clone(&self.source),
+            index: RwLock::new(self.index()),
+            built_at: RwLock::new(*self.built_at.read().unwrap()),
+            rebuilding: tokio::sync::Mutex::new(()),
+        })
     }
 
     pub fn source_kind(&self) -> SourceKind {
@@ -143,32 +176,62 @@ impl Vault {
     /// Build the index. Safe to call repeatedly; use [`Vault::reload`] to force a
     /// rebuild after writes.
     pub async fn load(&self) -> Result<()> {
-        if self.ready.load(Ordering::Acquire) {
+        if self.built_at.read().unwrap().is_some() {
             return Ok(());
         }
+        let _building = self.rebuilding.lock().await;
         self.rebuild().await
     }
 
+    /// Re-list the storage and rebuild from what is there now.
     pub async fn reload(&self) -> Result<()> {
+        let _building = self.rebuilding.lock().await;
+        self.source.invalidate();
         self.rebuild().await
+    }
+
+    /// Reload if the index is older than `max_age` or marked stale.
+    ///
+    /// The vault is edited by Obsidian and by sync clients, none of which tell
+    /// this process, so an index that only moved on our own writes would answer
+    /// from the day the server started. Age is what bounds that without paying
+    /// for a listing on every call.
+    pub async fn freshen(&self, max_age: std::time::Duration) -> Result<()> {
+        let is_fresh = || {
+            self.built_at
+                .read()
+                .unwrap()
+                .is_some_and(|built| built.elapsed() < max_age)
+        };
+        if is_fresh() {
+            return Ok(());
+        }
+        let _building = self.rebuilding.lock().await;
+        // Whoever held the lock may have just done this.
+        if is_fresh() {
+            return Ok(());
+        }
+        self.source.invalidate();
+        self.rebuild().await
+    }
+
+    /// Record that the storage has moved on, so the next [`Self::freshen`]
+    /// reloads however recent the index is.
+    pub fn mark_stale(&self) {
+        *self.built_at.write().unwrap() = None;
     }
 
     /// Rebuild from the source's current listing.
-    ///
-    /// The order inside this method is load-bearing and the comment on
-    /// [`coerce_frontmatter`] explains why: frontmatter is coerced BEFORE the
-    /// path index is populated, so a link written in a property resolves to
-    /// nothing. That is the original's behaviour and it is preserved here rather
-    /// than fixed, because `file.links` re-resolves the same links at query time
-    /// and the parity suite was calibrated against it.
     async fn rebuild(&self) -> Result<()> {
+        // Taken before the listing: a change that lands while this runs is then
+        // at most one `max_age` away from being seen.
+        let started = Instant::now();
         let paths = self.source.list().await?;
 
-        let mut notes: BTreeMap<String, Arc<NoteRecord>> = BTreeMap::new();
-        let mut bases: Vec<String> = Vec::new();
+        let mut index = Index::default();
         for path in paths {
             if is_base_path(&path) {
-                bases.push(path);
+                index.bases.push(path);
                 continue;
             }
             if !is_note_path(&path) {
@@ -177,8 +240,8 @@ impl Vault {
             let text = self.source.read_note(&path).await?;
             let stat = self.source.stat(&path).await?;
             let parsed = parse_note_with_embeds(&path, &text);
-            let frontmatter = coerce_frontmatter(&parsed.frontmatter, self);
-            notes.insert(
+            let frontmatter = coerce_frontmatter(&parsed.frontmatter);
+            index.notes.insert(
                 path.clone(),
                 Arc::new(NoteRecord {
                     path,
@@ -193,25 +256,32 @@ impl Vault {
         // Index every path under the four keys Obsidian's resolver accepts: full
         // path, path without extension, and the basename with and without its
         // extension.
-        let mut by_path = PathIndex::new();
-        for path in notes.keys() {
-            register(&mut by_path, path, path);
-            register(&mut by_path, path, &strip_extension(path));
+        for path in index.notes.keys() {
+            register(&mut index.by_path, path, path);
+            register(&mut index.by_path, path, &strip_extension(path));
             let base = path.rsplit('/').next().unwrap_or(path);
-            register(&mut by_path, path, base);
-            register(&mut by_path, path, &strip_extension(base));
+            register(&mut index.by_path, path, base);
+            register(&mut index.by_path, path, &strip_extension(base));
         }
-        bases.sort();
+        index.bases.sort();
+        for path in &index.bases {
+            register(&mut index.bases_by_path, path, path);
+        }
+        // `![[Tickets.base]]` names a Base by file name wherever it lives, and
+        // the shortest path wins a tie, as it does for a note.
+        let mut by_length: Vec<&String> = index.bases.iter().collect();
+        by_length.sort_by_key(|path| path.chars().count());
+        for path in by_length {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            register(&mut index.bases_by_path, path, name);
+        }
 
-        *self.notes.write().unwrap() = notes;
-        *self.bases.write().unwrap() = bases;
-        *self.by_path.write().unwrap() = by_path;
         // Built once, from the same `links_for` the query path reads, so a
         // backlink and a `file.links` entry are the same fact. It resolves
-        // against `by_path`, which is why this runs after the store above.
+        // against `by_path`, which is why this runs after the loop above.
         let mut backlinks: HashMap<String, Vec<String>> = HashMap::new();
-        for path in self.note_paths() {
-            for link in self.links_for(&path) {
+        for path in index.notes.keys() {
+            for link in index.links_for(path) {
                 let Some(hit) = link.link_target() else {
                     continue;
                 };
@@ -225,22 +295,24 @@ impl Vault {
                 }
             }
         }
-        *self.backlinks.write().unwrap() = backlinks;
-        self.ready.store(true, Ordering::Release);
+        index.backlinks = backlinks;
+
+        *self.index.write().unwrap() = Arc::new(index);
+        *self.built_at.write().unwrap() = Some(started);
         Ok(())
     }
 
     /// Every indexed note, in registration order.
     pub fn note_paths(&self) -> Vec<String> {
-        self.notes.read().unwrap().keys().cloned().collect()
+        self.index().notes.keys().cloned().collect()
     }
 
     pub fn base_paths(&self) -> Vec<String> {
-        self.bases.read().unwrap().clone()
+        self.index().bases.clone()
     }
 
     pub fn note(&self, path: &str) -> Option<Arc<NoteRecord>> {
-        self.notes.read().unwrap().get(path).cloned()
+        self.index().notes.get(path).cloned()
     }
 
     /// A note's text with CRLF normalised to LF — see [`VaultSource::read_note`].
@@ -250,7 +322,18 @@ impl Vault {
 
     /// Resolve a link target to a vault path, or `None` when unresolved.
     pub fn resolve(&self, target: &str) -> Option<String> {
-        match_path(target, &self.by_path.read().unwrap())
+        self.index().resolve(target)
+    }
+
+    /// Resolve what a caller or an embed calls a Base to its vault path.
+    ///
+    /// A full path, or a bare file name for a Base in any folder. The `.base` is
+    /// required, because without it the name is a note's.
+    pub fn resolve_base(&self, target: &str) -> Option<String> {
+        if !target.to_lowercase().ends_with(source::BASE_EXT) {
+            return None;
+        }
+        match_path(target, &self.index().bases_by_path)
     }
 
     /// A `FileValue` with accessors bound to this vault.
@@ -377,30 +460,10 @@ impl Vault {
         dedupe(out)
     }
 
-    /// `file.links` includes links found in frontmatter as well as the body.
+    /// `file.links`: every wikilink in the frontmatter, then the body's links and
+    /// embeds.
     pub fn links_for(&self, path: &str) -> Vec<BasesValue> {
-        let Some(note) = self.note(path) else {
-            return Vec::new();
-        };
-        let mut out: Vec<BasesValue> = Vec::new();
-        for link in &note.parsed.links {
-            if link.embedded {
-                continue;
-            }
-            out.push(self.link_value(&link.target, link.display.as_deref()));
-        }
-        for key in ["link", "links", "related", "projects", "project"] {
-            let Some(value) = note.frontmatter.get(key) else {
-                continue;
-            };
-            for item in value.to_list() {
-                let BasesValue::String(text) = &item else {
-                    continue;
-                };
-                out.push(self.link_value(&strip_brackets(text), None));
-            }
-        }
-        dedupe(out)
+        self.index().links_for(path)
     }
 
     pub fn embeds_for(&self, path: &str) -> Vec<BasesValue> {
@@ -414,11 +477,10 @@ impl Vault {
             .collect()
     }
 
-    /// `file.backlinks` is indexed, not read live -- see `docs/divergences.md`.
+    /// `file.backlinks` is indexed, not read live -- see `docs/divergences.md` D18.
     pub fn backlinks_for(&self, path: &str) -> Vec<BasesValue> {
-        self.backlinks
-            .read()
-            .unwrap()
+        self.index()
+            .backlinks
             .get(&strip_extension(path))
             .map(|sources| {
                 sources
@@ -439,14 +501,7 @@ impl Vault {
 
     /// Wrap a link target as a link, resolving it when possible.
     pub fn link_value(&self, target: &str, display: Option<&str>) -> BasesValue {
-        BasesValue::Link {
-            target: target.to_string(),
-            display: display.map(str::to_string),
-            // A `#heading` or `#^block` suffix names a place INSIDE the note, so
-            // resolution uses the part before it — measured against Obsidian
-            // 1.14.4, `[[Some Note#Section]].asFile().path` is the note's path.
-            resolved: self.resolve(target.split('#').next().unwrap_or(target)),
-        }
+        self.index().link_value(target, display)
     }
 
     /// `file.properties` for a note, or an empty map for one that is not indexed.
@@ -465,6 +520,57 @@ impl Vault {
 
     fn size_for(&self, path: &str) -> u64 {
         self.note(path).map(|note| note.size).unwrap_or(0)
+    }
+}
+
+impl Index {
+    fn resolve(&self, target: &str) -> Option<String> {
+        match_path(target, &self.by_path)
+    }
+
+    fn link_value(&self, target: &str, display: Option<&str>) -> BasesValue {
+        BasesValue::Link {
+            target: target.to_string(),
+            display: display.map(str::to_string),
+            // A `#heading` or `#^block` suffix names a place INSIDE the note, so
+            // resolution uses the part before it — measured against Obsidian
+            // 1.14.4, `[[Some Note#Section]].asFile().path` is the note's path.
+            resolved: self.resolve(target.split('#').next().unwrap_or(target)),
+        }
+    }
+
+    /// Measured on 1.16.2 with one note holding each shape: a wikilink under ANY
+    /// frontmatter key counts, at any depth and in a list; plain text naming a
+    /// note does not; and an embed is a link.
+    fn links_for(&self, path: &str) -> Vec<BasesValue> {
+        let Some(note) = self.notes.get(path) else {
+            return Vec::new();
+        };
+        let mut out: Vec<BasesValue> = Vec::new();
+        for value in note.frontmatter.values() {
+            self.collect_links(value, &mut out);
+        }
+        let (embeds, links): (Vec<_>, Vec<_>) =
+            note.parsed.links.iter().partition(|link| link.embedded);
+        for link in links.into_iter().chain(embeds) {
+            out.push(self.link_value(&link.target, link.display.as_deref()));
+        }
+        dedupe(out)
+    }
+
+    fn collect_links(&self, value: &BasesValue, out: &mut Vec<BasesValue>) {
+        match value {
+            BasesValue::Link {
+                target, display, ..
+            } => out.push(self.link_value(target, display.as_deref())),
+            BasesValue::List(items) => {
+                items.iter().for_each(|item| self.collect_links(item, out));
+            }
+            BasesValue::Namespace(map) => {
+                map.values().for_each(|item| self.collect_links(item, out));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -524,32 +630,26 @@ fn dedupe(values: Vec<BasesValue>) -> Vec<BasesValue> {
 ///   is therefore never a Link, a URL or a Date, and a mixed list is left
 ///   exactly as written. See `note::tag_list`.
 ///
-/// Called BEFORE the path index is populated, so `resolved` is always `None` for
-/// these links. That is the original's order and it is preserved: `file.links`
-/// re-resolves the same targets at query time, and the parity suite was
-/// calibrated against that. Changing it here would change query output, so it is
-/// a change for the divergence registry rather than a cleanup.
-pub fn coerce_frontmatter(
-    data: &BTreeMap<String, BasesValue>,
-    vault: &Vault,
-) -> BTreeMap<String, BasesValue> {
+/// A Link made here is left UNRESOLVED, and `file.links` resolves the same target
+/// at query time. The parity suite was calibrated against that, and it has to be
+/// the same on every build: resolving against whatever index happened to exist
+/// would give a property one value on the first load and another after a reload.
+pub fn coerce_frontmatter(data: &BTreeMap<String, BasesValue>) -> BTreeMap<String, BasesValue> {
     data.iter()
-        .map(|(key, value)| (key.clone(), coerce_value(value, vault)))
+        .map(|(key, value)| (key.clone(), coerce_value(value)))
         .collect()
 }
 
 /// Coerce one value, and the values inside it.
-fn coerce_value(value: &BasesValue, vault: &Vault) -> BasesValue {
+fn coerce_value(value: &BasesValue) -> BasesValue {
     match value {
-        BasesValue::List(items) => {
-            BasesValue::List(items.iter().map(|item| coerce_value(item, vault)).collect())
-        }
+        BasesValue::List(items) => BasesValue::List(items.iter().map(coerce_value).collect()),
         BasesValue::Namespace(map) => BasesValue::Namespace(std::sync::Arc::new(
             map.iter()
-                .map(|(k, v)| (k.clone(), coerce_value(v, vault)))
+                .map(|(k, v)| (k.clone(), coerce_value(v)))
                 .collect(),
         )),
-        BasesValue::String(text) => coerce_string(text, vault),
+        BasesValue::String(text) => coerce_string(text),
         other => other.clone(),
     }
 }
@@ -558,9 +658,13 @@ fn coerce_value(value: &BasesValue, vault: &Vault) -> BasesValue {
 ///
 /// Nothing is trimmed: Obsidian's own matchers run against the string as
 /// written, so `" [[Some Note]] "` and `" 2026-01-05 "` are plain strings.
-fn coerce_string(text: &str, vault: &Vault) -> BasesValue {
+fn coerce_string(text: &str) -> BasesValue {
     if let Some((target, display)) = wikilink(text) {
-        return vault.link_value(&target, display.as_deref());
+        return BasesValue::Link {
+            target,
+            display,
+            resolved: None,
+        };
     }
     if is_url(text) {
         return BasesValue::Url {
@@ -620,18 +724,6 @@ fn is_url(text: &str) -> bool {
     }
     // The WHATWG parser decides the rest. See `docs/divergences.md` D11.
     url::Url::parse(text).is_ok()
-}
-
-/// `[[Target]]` reduced to the target, for a frontmatter list entry.
-///
-/// The `#subpath` is dropped here, unlike in the coercion chain: this produces a
-/// `file.links` entry, and a link's identity is the note it points at.
-fn strip_brackets(text: &str) -> String {
-    let trimmed = text.trim();
-    match wikilink(trimmed) {
-        Some((target, _)) => target.split('#').next().unwrap_or(&target).to_string(),
-        None => trimmed.to_string(),
-    }
 }
 
 /// A task's shape follows the Obsidian CLI's `tasks format=json` output:

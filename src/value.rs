@@ -15,7 +15,9 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, Offset, TimeZone};
+
+use crate::lexer::RegexLiteral;
 
 /// An instant, kept with its offset so `file.mtime` round-trips the way it was
 /// read rather than being silently normalised to UTC.
@@ -79,6 +81,15 @@ impl BasesDate {
         }
     }
 
+    /// The instant `millis` names, read in LOCAL time.
+    ///
+    /// What `date(<number>)` means: Obsidian's date is a JavaScript `Date`,
+    /// which has no frame of its own and answers `.hour` in the host's.
+    pub fn local_from_millis(millis: i64) -> Option<Self> {
+        DateTime::from_timestamp_millis(millis)
+            .map(|at| Self::new(at.with_timezone(&Local).fixed_offset(), false))
+    }
+
     pub fn millis(&self) -> i64 {
         self.at.timestamp_millis()
     }
@@ -88,13 +99,63 @@ impl BasesDate {
     /// [`Self::from_millis`] cannot do this: it rebuilds from a timestamp, and
     /// `DateTime::from_timestamp_millis` is always UTC, so a local date shifts
     /// into another frame and `today() + "1d"` stays "today" for part of every
-    /// day outside UTC. Adding to `at` keeps the offset the backend reported.
-    pub fn shifted_by_millis(&self, millis: i64) -> Self {
-        Self {
-            at: self.at + chrono::Duration::milliseconds(millis),
-            date_only: self.date_only,
+    /// day outside UTC. Moving the wall clock keeps the frame the backend
+    /// reported, and a whole number of days stays at the same time of day across
+    /// a clock change.
+    ///
+    /// `None` when the result is outside the representable range.
+    pub fn shifted_by_millis(&self, millis: i64) -> Option<Self> {
+        let span = chrono::Duration::try_milliseconds(millis)?;
+        if self.date_only || millis % DAY_MILLIS == 0 {
+            return self.at_wall_clock(self.at.naive_local().checked_add_signed(span)?);
         }
+        let at = self.at.checked_add_signed(span)?;
+        let at = if self.is_local() {
+            at.with_timezone(&Local).fixed_offset()
+        } else {
+            at
+        };
+        Some(Self::new(at, self.date_only))
     }
+
+    /// This value with its wall clock replaced, in the same frame.
+    ///
+    /// A local value has its offset looked up again, because the new day may
+    /// sit on the other side of a clock change: reusing January's offset in July
+    /// would name an instant an hour away from the July date beside it.
+    pub fn at_wall_clock(&self, wall: NaiveDateTime) -> Option<Self> {
+        let at = if self.is_local() {
+            local_datetime(&wall)?
+        } else {
+            self.at.offset().from_local_datetime(&wall).single()?
+        };
+        Some(Self::new(at, self.date_only))
+    }
+
+    fn is_local(&self) -> bool {
+        Local.offset_from_utc_datetime(&self.at.naive_utc()).fix() == *self.at.offset()
+    }
+}
+
+const DAY_MILLIS: i64 = 86_400_000;
+
+/// A local wall-clock time as an instant, total over clock changes.
+///
+/// A repeated hour takes the FIRST occurrence and a skipped one moves forward
+/// by the size of the gap, which are JavaScript's rules and so Obsidian's.
+/// Refusing either would turn a real date in a note into a string.
+pub fn local_datetime(wall: &NaiveDateTime) -> Option<DateTime<FixedOffset>> {
+    if let Some(at) = Local.from_local_datetime(wall).earliest() {
+        return Some(at.fixed_offset());
+    }
+    let before_gap = wall.checked_sub_signed(chrono::Duration::hours(24))?;
+    let offset = Local
+        .from_local_datetime(&before_gap)
+        .earliest()?
+        .offset()
+        .fix();
+    let at = offset.from_local_datetime(wall).single()?;
+    Some(at.with_timezone(&Local).fixed_offset())
 }
 
 /// Equality and ordering are over the INSTANT alone. Two dates with one instant
@@ -199,26 +260,45 @@ impl Duration {
 
 impl fmt::Display for Duration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let abs = self.millis.abs();
-        if abs == 0 {
-            return write!(f, "0 seconds");
-        }
-        let (n, unit) = if abs % 86_400_000 == 0 {
-            (abs / 86_400_000, "day")
-        } else if abs % 3_600_000 == 0 {
-            (abs / 3_600_000, "hour")
-        } else if abs % 60_000 == 0 {
-            (abs / 60_000, "minute")
-        } else if abs % 1_000 == 0 {
-            (abs / 1_000, "second")
+        // Moment's `humanize`, which is what Obsidian renders: rounded to one
+        // unit, unsigned, and switching unit at Moment's own thresholds.
+        // Measured on 1.16.2: "36h" is `2 days`, "-3d" is `3 days` and a zero
+        // span is `a few seconds`. See `docs/divergences.md`.
+        const DAYS_PER_MONTH: f64 = 146_097.0 / 4_800.0;
+        let own_days = self.millis as f64 / DAY_MILLIS as f64;
+        let own_months = self.months as f64 + self.years as f64 * 12.0;
+        let days = (own_days + own_months * DAYS_PER_MONTH).abs();
+        let months = (own_months + own_days / DAYS_PER_MONTH).abs();
+
+        let round = |n: f64| n.round() as i64;
+        let (seconds, minutes, hours) = (
+            round(days * 86_400.0),
+            round(days * 1_440.0),
+            round(days * 24.0),
+        );
+        let (days, whole_months, years) = (round(days), round(months), round(months / 12.0));
+        if seconds < 45 {
+            f.write_str("a few seconds")
+        } else if minutes <= 1 {
+            f.write_str("a minute")
+        } else if minutes < 45 {
+            write!(f, "{minutes} minutes")
+        } else if hours <= 1 {
+            f.write_str("an hour")
+        } else if hours < 22 {
+            write!(f, "{hours} hours")
+        } else if days <= 1 {
+            f.write_str("a day")
+        } else if days < 26 {
+            write!(f, "{days} days")
+        } else if whole_months <= 1 {
+            f.write_str("a month")
+        } else if whole_months < 11 {
+            write!(f, "{whole_months} months")
+        } else if years <= 1 {
+            f.write_str("a year")
         } else {
-            (abs, "millisecond")
-        };
-        let plural = if n == 1 { "" } else { "s" };
-        if self.millis < 0 {
-            write!(f, "-{n} {unit}{plural}")
-        } else {
-            write!(f, "{n} {unit}{plural}")
+            write!(f, "{years} years")
         }
     }
 }
@@ -246,6 +326,10 @@ pub enum BasesValue {
     Tag(String),
     Date(BasesDate),
     Duration(Duration),
+    /// A regular-expression literal, which `matches`, `replace` and `split`
+    /// take. A type of its own rather than its source text: as a string,
+    /// `replace(/a.c/, "x")` would look for the three characters `a.c`.
+    Regex(RegexLiteral),
     List(Vec<BasesValue>),
     /// A link to another note.
     ///
@@ -439,6 +523,7 @@ impl BasesValue {
             BasesValue::Tag(s) => s.clone(),
             BasesValue::Date(d) => d.to_string(),
             BasesValue::Duration(d) => d.to_string(),
+            BasesValue::Regex(r) => format!("/{}/{}", r.body, r.flags),
             BasesValue::List(items) => items
                 .iter()
                 .map(|i| i.to_display_string())
@@ -565,6 +650,10 @@ pub fn compare(a: &BasesValue, b: &BasesValue) -> Option<std::cmp::Ordering> {
         (Tag(x), String(y)) => Some(x.cmp(y)),
         (String(x), Tag(y)) => Some(x.cmp(y)),
         (Date(x), Date(y)) => Some(x.cmp(y)),
+        // A date orders against a string that spells one, so
+        // `due > "2026-01-01"` filters. Measured on 1.16.2.
+        (Date(x), String(s)) => crate::stdlib::parse_date_loose(s).map(|y| x.cmp(&y)),
+        (String(s), Date(y)) => crate::stdlib::parse_date_loose(s).map(|x| x.cmp(y)),
         (Duration(x), Duration(y)) => Some(x.cmp(y)),
         (List(x), List(y)) => {
             for (xa, ya) in x.iter().zip(y.iter()) {
@@ -677,6 +766,12 @@ pub fn values_equal(a: &BasesValue, b: &BasesValue) -> bool {
             }
         }
         (BasesValue::Date(x), BasesValue::Date(y)) => dates_equal(x, y),
+        // Element by element, by this same rule. `compare` cannot answer: it
+        // steps over a pair it cannot order, so `[1]` and `["a"]` would tie.
+        (BasesValue::List(x), BasesValue::List(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(xa, ya)| values_equal(xa, ya))
+        }
+        (BasesValue::Regex(x), BasesValue::Regex(y)) => x == y,
         _ => compare(a, b) == Some(std::cmp::Ordering::Equal),
     }
 }

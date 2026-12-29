@@ -86,7 +86,7 @@ for call in "${TOOL_CALLS[@]}"; do
     | tr -d '\r' | grep '^data: {' | sed 's/^data: //' >> "$WORK/bodies.http"
 done
 
-python3 - "$WORK" <<'PY'
+python3 - "$WORK" "${#TOOL_CALLS[@]}" <<'PY'
 import json, sys
 
 work = sys.argv[1]
@@ -104,6 +104,13 @@ std = by_id("bodies.stdio")
 http = by_id("bodies.http")
 
 ok = True
+# An empty capture has no differences in it. A server that never answered must
+# not pass for two that agree.
+expected = set(range(2, int(sys.argv[2]) + 2))
+for name, got in (("stdio", std), ("http", http)):
+    missing = sorted(expected - set(got))
+    if missing:
+        print(f"{name}: no answer for ids {missing}"); ok = False
 for id in sorted(k for k in std if k >= 2):
     s, h = std.get(id), http.get(id)
     if h is None:

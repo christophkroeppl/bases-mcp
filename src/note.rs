@@ -779,9 +779,58 @@ pub fn fence_attrs(info: &str) -> BTreeMap<String, String> {
     for caps in fence_attr_re().captures_iter(info) {
         let key = caps.get(1).expect("group 1 is the key").as_str();
         let value = caps.get(2).expect("group 2 is the value").as_str();
-        attrs.insert(key.to_string(), value.to_string());
+        attrs.insert(key.to_string(), unescape_attr(value));
     }
     attrs
+}
+
+/// Escape a value for a quoted attribute on a fence info string.
+///
+/// The info string is one line and may hold no backtick, so those are escaped
+/// along with the quote and the backslash: a view called `` a`b `` or one with a
+/// line break in its name would otherwise stop the line from being a fence at
+/// all, and the rendered rows would reach disk as prose. Lives beside
+/// [`fence_attrs`] so that writing and reading are one rule.
+pub fn escape_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '`' => out.push_str("\\x60"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The inverse of [`escape_attr`]. An escape it does not know is kept as
+/// written, since a fence can be typed by hand.
+fn unescape_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let known = [
+            ("\\", '\\'),
+            ("\"", '"'),
+            ("n", '\n'),
+            ("r", '\r'),
+            ("x60", '`'),
+        ];
+        match known.iter().find(|(code, _)| rest.starts_with(code)) {
+            Some((code, c)) => {
+                out.push(*c);
+                rest = &rest[code.len()..];
+            }
+            None => out.push('\\'),
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The language of a fence: the FIRST whitespace-delimited token of its info
@@ -797,9 +846,14 @@ fn fence_language(info: &str) -> String {
         .to_lowercase()
 }
 
-/// Every wikilink and markdown link, with offsets relative to `text`.
+/// Every wikilink and markdown link in the body, with offsets relative to
+/// `text`. A link in the frontmatter is a property value, and the vault reads it
+/// from there.
 pub fn extract_links(text: &str) -> Vec<WikiLink> {
     let mut out: Vec<WikiLink> = Vec::new();
+    // A link quoted in code is not a link, in Obsidian or here.
+    let blanked = blank_code(text);
+    let text = blanked.as_str();
     for caps in wiki_link_re().captures_iter(text) {
         let whole = caps.get(0).expect("group 0 of a match always participates");
         let inner = caps.get(2).expect("group 2 is the link body").as_str();
@@ -824,12 +878,13 @@ pub fn extract_links(text: &str) -> Vec<WikiLink> {
 
     for caps in md_link_re().captures_iter(text) {
         let whole = caps.get(0).expect("group 0 of a match always participates");
-        // The TypeScript spelled this `(?<!!)`; the Rust engine has no
-        // lookbehind, so the preceding character is checked here instead.
-        if text[..whole.start()].ends_with('!') {
-            continue;
-        }
-        let href = caps.get(2).expect("group 2 is the href").as_str();
+        // `![alt](image.png)` is an embed, exactly as `![[image.png]]` is.
+        let embedded = text[..whole.start()].ends_with('!');
+        let href = caps
+            .get(2)
+            .or_else(|| caps.get(3))
+            .expect("one of the two href spellings matched")
+            .as_str();
         // External and in-page links are not vault references.
         if external_scheme_re().is_match(href)
             || href.starts_with('#')
@@ -837,16 +892,22 @@ pub fn extract_links(text: &str) -> Vec<WikiLink> {
         {
             continue;
         }
+        let (target, subpath) = match href.split_once('#') {
+            Some((target, subpath)) => (target, Some(percent_decode(subpath))),
+            None => (href, None),
+        };
+        // A markdown href is a URL, so `My%20Note.md` names `My Note.md`.
+        let target = percent_decode(target);
         out.push(WikiLink {
-            target: href.strip_suffix(".md").unwrap_or(href).to_string(),
-            subpath: None,
+            target: target.strip_suffix(".md").unwrap_or(&target).to_string(),
+            subpath,
             display: caps
                 .get(1)
                 .map(|m| m.as_str())
                 .filter(|text| !text.is_empty())
                 .map(str::to_string),
-            embedded: false,
-            start: whole.start(),
+            embedded,
+            start: whole.start() - usize::from(embedded),
             end: whole.end(),
         });
     }
@@ -855,28 +916,60 @@ pub fn extract_links(text: &str) -> Vec<WikiLink> {
     out
 }
 
+/// `%20` and its kin decoded. A sequence that is not UTF-8 once decoded is kept as
+/// written, because a guess would name a file nobody linked to.
+fn percent_decode(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let digit = |at: usize| bytes.get(at).and_then(|&b| char::from(b).to_digit(16));
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && let (Some(high), Some(low)) = (digit(at + 1), digit(at + 2))
+        {
+            // Two hex digits are at most 255.
+            out.push((high * 16 + low) as u8);
+            at += 3;
+            continue;
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
 /// Inline `#tags`, deduplicated in document order.
 ///
-/// Code spans and fenced blocks are excluded, which is where a naive regex
-/// picks up hex colours like `#FFF` inside `style="color: #FFF"`.
+/// Code is excluded, which is where a naive regex picks up hex colours like
+/// `#FFF` inside `style="color: #FFF"`, and so are HTML comments. Every rule here
+/// was measured on Obsidian 1.16.2; see `docs/divergences.md`.
 pub fn extract_inline_tags(text: &str) -> Vec<String> {
-    let stripped = strip_code(text);
+    let mut stripped = blank_code(text);
+    if stripped.contains("<!--") {
+        stripped = html_comment_re()
+            .replace_all(&stripped, |caps: &regex::Captures<'_>| {
+                blank_out(caps[0].as_bytes())
+            })
+            .into_owned();
+    }
     let mut out: Vec<String> = Vec::new();
     for caps in tag_re().captures_iter(&stripped) {
         let whole = caps.get(0).expect("group 0 of a match always participates");
-        let tag = caps.get(1).expect("group 1 is the tag").as_str();
-        // The TypeScript spelled this `(?<![\w#/:])`; the Rust engine has no
-        // lookbehind, so the preceding byte is checked here instead. A `#` after
-        // a word character, another `#`, a `/` or a `:` is a fragment of a URL,
-        // a path or a heading rather than a tag.
-        if stripped.as_bytes()[..whole.start()]
-            .last()
-            .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'#' | b'/' | b':'))
-        {
+        let mut tag = caps.get(1).expect("group 1 is the tag").as_str();
+        let before = &stripped[..whole.start()];
+        if !opens_a_tag(before) {
             continue;
         }
-        // Skip numeric fragments, which are hex colours rather than tags.
-        if tag.starts_with(|c: char| c.is_ascii_digit()) {
+        // `_#x_` is the tag `x` in italics.
+        if before.ends_with('_') {
+            tag = tag.trim_end_matches('_');
+        }
+        // A tag needs one character that is not a digit, or `#2024` and an issue
+        // number would both be tags.
+        if tag.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
         if !out.iter().any(|seen| seen == tag) {
@@ -886,10 +979,36 @@ pub fn extract_inline_tags(text: &str) -> Vec<String> {
     out
 }
 
+/// Whether a `#` after `before` can open a tag.
+///
+/// It can at the start of a line, after whitespace, and just inside inline
+/// markup. It cannot after a letter or other punctuation: `(#x)` and `,#x` are
+/// not tags in Obsidian, surprising as the first one is.
+fn opens_a_tag(before: &str) -> bool {
+    let line = &before[before.rfind('\n').map_or(0, |at| at + 1)..];
+    match line.chars().next_back() {
+        None => true,
+        Some(c) if c.is_whitespace() => true,
+        Some('*' | '_' | '~' | '=' | '[' | ']') => true,
+        // A blockquote marker, or the end of an HTML tag.
+        Some('>') => {
+            line.chars().all(|c| matches!(c, ' ' | '\t' | '>'))
+                || line[..line.len() - 1]
+                    .rfind(['<', '>'])
+                    .is_some_and(|at| line[at..].starts_with('<'))
+        }
+        // A cell boundary, when the line is a table row.
+        Some('|') => line.trim_start().starts_with('|'),
+        Some(_) => false,
+    }
+}
+
 /// Checkboxes in the body. Powers the documented `file.tasks` extension.
 pub fn extract_tasks(text: &str) -> Vec<TaskItem> {
     // Frontmatter is not the body, so a `- [ ]` in a property is not a task.
     let body = strip_frontmatter(text);
+    // Nor is a checkbox quoted in a code block.
+    let body = &blank_code_blocks(body);
     let mut out: Vec<TaskItem> = Vec::new();
     for (line, span) in Lines::from(body.as_bytes(), 0).enumerate() {
         let Some(caps) = task_re().captures(&body[span.start..span.content_end]) else {
@@ -909,56 +1028,142 @@ fn strip_frontmatter(text: &str) -> &str {
     frontmatter_block(text).map_or(text, |block| &text[block.raw.len()..])
 }
 
-/// Blank out fenced blocks and inline code so tag scanning cannot see them.
+/// The note with its frontmatter and its code blanked, for scans that must not
+/// see either.
 ///
 /// Bytes are blanked one for one and newlines kept, so an offset into the result
 /// still indexes the note it came from.
-fn strip_code(text: &str) -> String {
-    strip_inline_code(&strip_fenced_blocks(text))
+fn blank_code(text: &str) -> String {
+    let front = frontmatter_block(text).map_or(0, |block| block.raw.len());
+    let mut out = blank_out(&text.as_bytes()[..front]);
+    out.push_str(&blank_inline_code(&blank_code_blocks(&text[front..])));
+    out
 }
 
-/// Blank each fence as far as the end of the line after its opener.
+/// Blank every fenced and indented code block.
 ///
-/// That is a narrower reach than the name suggests, and it is what the
-/// TypeScript regex did: its alternation ended with a bare `$` under the `m`
-/// flag, so the "no closing fence, run to end of note" branch actually matched
-/// the end of the FIRST body line. Kept as-is because the tag scanner's
-/// documented case -- a hex colour on the first line of a fence -- is covered by
-/// it, and because a scan that reaches further would report different tags than
-/// the vault's own metadata.
-fn strip_fenced_blocks(text: &str) -> String {
+/// Measured on Obsidian 1.16.2: a tag or a link ANYWHERE inside a fence is not
+/// one, and that holds for a tilde fence, a fence inside a blockquote, and an
+/// indented block after a blank line. An indented line inside a list is a
+/// continuation of the item rather than code, so it is kept.
+fn blank_code_blocks(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    let mut lines = Lines::from(bytes, 0);
-    while let Some(line) = lines.next() {
-        // The opener needs a line terminator after it, or it has no body.
-        let Some(next) = line.next else { break };
-        if fence_run(&bytes[line.start..line.content_end]).0 < 3 {
-            continue;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut in_list = false;
+    let mut indented_code = false;
+    let mut after_blank = true;
+    for line in Lines::from(bytes, 0) {
+        let content = &bytes[line.start..line.content_end];
+        let blank = content.iter().all(u8::is_ascii_whitespace);
+        let (mark, run, rest) = code_fence_run(content);
+        let is_code = match fence {
+            Some((open_mark, open_run)) => {
+                // CommonMark's rule: at least as many as the opener.
+                if mark == open_mark && run >= open_run && rest.iter().all(u8::is_ascii_whitespace)
+                {
+                    fence = None;
+                }
+                true
+            }
+            // A backtick in the info string makes the line inline code.
+            None if run >= 3 && !(mark == b'`' && rest.contains(&b'`')) => {
+                fence = Some((mark, run));
+                true
+            }
+            None => {
+                let indented = content.starts_with(b"    ") || content.starts_with(b"\t");
+                if !blank {
+                    if !indented {
+                        in_list = list_item_re().is_match(&text[line.start..line.content_end])
+                            || (in_list && (!after_blank || content.starts_with(b" ")));
+                    }
+                    indented_code = indented && !in_list && (after_blank || indented_code);
+                }
+                indented_code && !blank
+            }
+        };
+        after_blank = blank;
+        if is_code {
+            out.push_str(&text[cursor..line.start]);
+            out.push_str(&blank_out(content));
+            cursor = line.content_end;
         }
-        let end = Lines::from(bytes, next)
-            .next()
-            .map_or(bytes.len(), |first| first.content_end);
-        out.push_str(&text[cursor..line.start]);
-        out.push_str(&blank_out(&bytes[line.start..end]));
-        cursor = end;
-        // Resume on the line after the one the blanked region ended on, which is
-        // where the next opener can be.
-        lines = Lines::from(bytes, line_after(bytes, end));
     }
     out.push_str(&text[cursor..]);
     out
 }
 
-fn strip_inline_code(text: &str) -> String {
+/// The fence character of a line, how many of it open the line, and the rest.
+///
+/// Looser than [`fence_run`], which only knows the backtick fence a Base region
+/// can be: this one has to recognise every way a note can say "this is code".
+fn code_fence_run(line: &[u8]) -> (u8, usize, &[u8]) {
+    let start = line
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'>'))
+        .unwrap_or(line.len());
+    let mark = match line.get(start) {
+        Some(&mark @ (b'`' | b'~')) => mark,
+        _ => return (0, 0, &line[start..]),
+    };
+    let run = line[start..].iter().take_while(|&&b| b == mark).count();
+    (mark, run, &line[start + run..])
+}
+
+/// Blank inline code spans.
+///
+/// A span is closed by a backtick run of the SAME length as the one that opened
+/// it, and may cross a line but not a blank one. A run with no partner is
+/// literal text.
+fn blank_inline_code(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    for span in inline_code_re().find_iter(text) {
-        out.push_str(&text[cursor..span.start()]);
-        out.push_str(&blank_out(span.as_str().as_bytes()));
-        cursor = span.end();
+    let mut runs: Vec<Span> = Vec::new();
+    // Paragraph by paragraph, so an unpaired run costs a scan of its own
+    // paragraph and not of the rest of the note.
+    let mut flush = |runs: &mut Vec<Span>| {
+        let mut at = 0;
+        while at < runs.len() {
+            let open = &runs[at];
+            let width = open.end - open.start;
+            let close = runs[at + 1..]
+                .iter()
+                .position(|run| run.end - run.start == width);
+            let Some(offset) = close else {
+                at += 1;
+                continue;
+            };
+            let close = &runs[at + 1 + offset];
+            out.push_str(&text[cursor..open.start]);
+            out.push_str(&blank_out(&text.as_bytes()[open.start..close.end]));
+            cursor = close.end;
+            at += offset + 2;
+        }
+        runs.clear();
+    };
+    let bytes = text.as_bytes();
+    for line in Lines::from(bytes, 0) {
+        let content = &bytes[line.start..line.content_end];
+        if content.iter().all(u8::is_ascii_whitespace) {
+            flush(&mut runs);
+            continue;
+        }
+        let mut at = line.start;
+        while at < line.content_end {
+            if bytes[at] != b'`' {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < line.content_end && bytes[at] == b'`' {
+                at += 1;
+            }
+            runs.push(Span { start, end: at });
+        }
     }
+    flush(&mut runs);
     out.push_str(&text[cursor..]);
     out
 }
@@ -1039,13 +1244,6 @@ fn line_start_at(bytes: &[u8], pos: usize) -> usize {
     }
 }
 
-/// The start of the line after the one containing `pos`, or the end of the note.
-fn line_after(bytes: &[u8], pos: usize) -> usize {
-    Lines::from(bytes, pos)
-        .nth(1)
-        .map_or(bytes.len(), |line| line.start)
-}
-
 /// Compile a pattern on first use. Every note in a vault walk hits these, and a
 /// pattern is a constant, so it is built once and never rebuilt.
 macro_rules! pattern {
@@ -1064,13 +1262,22 @@ pattern!(
 pattern!(open_fence_re, r"^(`{3,})[ \t]*([^`\n]*)[ \t]*$");
 pattern!(
     fence_attr_re,
-    r#"([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*"([^"]*)""#
+    r#"([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*"((?:[^"\\]|\\.)*)""#
 );
 pattern!(wiki_link_re, r"(!)?\[\[([^\]\n]+?)\]\]");
-pattern!(md_link_re, r#"\[([^\]\n]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#);
-pattern!(tag_re, r"#([A-Za-z0-9_][A-Za-z0-9_/-]*)");
+pattern!(
+    md_link_re,
+    r#"\[([^\]\n]*)\]\((?:<([^>\n]+)>|([^)\s<][^)\s]*))(?:\s+"[^"]*")?\)"#
+);
+// Everything but whitespace and punctuation, with `-`, `_` and `/` let through:
+// `#Überblick`, `#日本` and an emoji are all tags.
+pattern!(
+    tag_re,
+    r##"#([^\s\u{2000}-\u{206F}\u{2E00}-\u{2E7F}!-,.:-@\[-^`{-~]+)"##
+);
+pattern!(html_comment_re, r"(?s)<!--.*?-->");
+pattern!(list_item_re, r"^[ \t>]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)");
 pattern!(task_re, r"^[ \t]*[-*+][ \t]+\[([ xX/-])\][ \t]*(.*)$");
-pattern!(inline_code_re, r"`+[^`\n]*`+");
 pattern!(external_scheme_re, r"(?i)^[a-z]+://");
 
 // `base_embed_re` is anchored per line, so it needs the multi-line flag; every

@@ -37,7 +37,9 @@ use serde::Deserialize;
 use serde_yaml::{Mapping, Value as Yaml};
 
 use crate::ast::{Literal, Node, NodeKind};
-use crate::base::{BaseFile, BaseView, FilterNode, order_formulas, resolve_host_note, select_view};
+use crate::base::{
+    BaseFile, BaseView, FilterNode, canonical, order_formulas, resolve_host_note, select_view,
+};
 use crate::depth::{Depth, FILTER};
 use crate::error::{BasesError, Result};
 use crate::evaluator::{EvalContext, RESERVED, evaluate, query_clock};
@@ -132,6 +134,9 @@ impl AddNoteToBaseResult {
 /// filter nobody is looking at any more.
 pub const DRAFT_TTL_MS: i64 = 30 * 60 * 1000;
 
+/// How many drafts are held at once, across every session.
+const MAX_DRAFTS: usize = 256;
+
 /// What the commit needs, kept until the note is written or the draft expires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDraft {
@@ -187,6 +192,9 @@ impl DraftStore {
     }
 
     /// Store a draft and hand back the record, id and expiry included.
+    ///
+    /// Beyond [`MAX_DRAFTS`] the one closest to expiry goes: a proposal costs a
+    /// caller nothing, so a loop of them must not grow this for half an hour.
     pub fn put(&self, seed: DraftSeed) -> StoredDraft {
         self.prune();
         let record = StoredDraft {
@@ -198,10 +206,18 @@ impl DraftStore {
             original: seed.original,
             expires_at: now_ms() + self.ttl_ms,
         };
-        self.drafts
-            .write()
-            .unwrap()
-            .insert(record.id.clone(), record.clone());
+        let mut drafts = self.drafts.write().unwrap();
+        while drafts.len() >= MAX_DRAFTS {
+            let Some(oldest) = drafts
+                .values()
+                .min_by_key(|draft| draft.expires_at)
+                .map(|draft| draft.id.clone())
+            else {
+                break;
+            };
+            drafts.remove(&oldest);
+        }
+        drafts.insert(record.id.clone(), record.clone());
         record
     }
 
@@ -419,6 +435,9 @@ fn assert_note_path(path: &str) -> Result<()> {
 /// each refusal says what the rule is rather than only that a path was refused.
 fn assert_portable_path(path: &str) -> Option<BasesError> {
     for segment in path.split('/') {
+        if segment.is_empty() {
+            return Some(empty_segment(path));
+        }
         if segment.contains('\\') {
             return Some(backslash(path));
         }
@@ -466,6 +485,14 @@ fn backslash(path: &str) -> BasesError {
          separator on Windows. The same path therefore names one file on this platform and several \
          on that one -- and `..\\..\\outside\\evil.md` walks out of the vault entirely there. \
          Separate segments with `/`."
+    ))
+    .with_note(path)
+}
+
+fn empty_segment(path: &str) -> BasesError {
+    BasesError::new(format!(
+        "Refusing to write {path}: it has an empty segment. A vault path is relative to the vault \
+         root and has exactly one \"/\" between names."
     ))
     .with_note(path)
 }
@@ -595,9 +622,10 @@ async fn commit_draft(
         return Err(verification_error(&stored, &view, &failures, &yaml));
     }
 
+    let _writing = resolver.lock_writes().await;
     // The absence check that ran when the draft was PROPOSED cannot answer this.
     // Between then and now a human may have created a note at this path -- minutes
-    // later, while they read the proposal -- and `create_note` replaces verbatim.
+    // later, while they read the proposal.
     //
     // The index is the wrong instrument here for the same reason the write path
     // reads fresh: it only moves when THIS SERVER writes, and a human's save
@@ -605,6 +633,9 @@ async fn commit_draft(
     // handshake is allowed to be a snapshot by then; this one is the last thing
     // before an overwrite, and "I could not find out" must not read as "the path
     // is free" -- hence `exists` returning a `Result` at all.
+    //
+    // `create_note` refuses a taken path by itself, atomically where the storage
+    // can. This check runs first because it can say what to do about it.
     if resolver.backend().exists(&stored.path).await? {
         return Err(BasesError::new(format!(
             "{path} was created after this draft was proposed, so nothing was written. \
@@ -1302,11 +1333,12 @@ fn render_draft(path: &str, inversion: &Inversion, view: &BaseView) -> String {
 fn seed_columns(view: &BaseView, taken: &mut Vec<String>) -> Vec<Entry> {
     let mut out = Vec::new();
     for id in view.order.iter().flatten() {
-        let Some(ast) = try_parse(id) else { continue };
-        let Some(key) = note_property_key(&ast) else {
+        // A Property ID is a key rather than an expression, so `due-date` seeds a
+        // property where parsing it would find a subtraction.
+        let Some(key) = canonical(id).strip_prefix("note.").map(str::to_string) else {
             continue;
         };
-        if taken.contains(&key) {
+        if key.is_empty() || taken.contains(&key) {
             continue;
         }
         taken.push(key.clone());
@@ -1438,6 +1470,10 @@ impl VaultSource for DraftVaultSource {
 
     /// Refuses rather than delegating, so verification is incapable of touching
     /// the vault: the note is written once, after its filter has matched.
+    async fn write_new(&self, path: &str, data: &str) -> Result<()> {
+        self.write_text(path, data).await
+    }
+
     async fn write_text(&self, path: &str, _data: &str) -> Result<()> {
         Err(BasesError::new(format!(
             "Refusing to write {path}: a verification vault is read-only. The note is written \

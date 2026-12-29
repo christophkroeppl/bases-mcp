@@ -666,17 +666,16 @@ fn a_view_must_be_a_mapping_with_a_type() {
 }
 
 #[test]
-fn an_escaped_pipe_is_unescaped_before_parsing() {
-    // Obsidian's own writer escapes `|` inside filter expressions, which YAML
-    // would otherwise read as a block scalar indicator and turn the rest of the
-    // file into a string.
+fn an_escaped_pipe_reaches_the_expression_as_written() {
+    // Unescaping the whole file turned the literal pipe of a regex into an
+    // alternation. Measured on 1.16.2: `/a\|b/.matches("a")` is false.
     let yaml =
-        "filters:\n  and:\n    - 'status == \"a\\|b\"'\nviews:\n  - type: table\n    name: V\n";
+        "filters:\n  and:\n    - '/a\\|b/.matches(status)'\nviews:\n  - type: table\n    name: V\n";
     let parsed = parse_base("T.base", yaml).expect("parses");
     assert_eq!(
         parsed.filters,
         Some(FilterNode::And(vec![FilterNode::Expression(
-            "status == \"a|b\"".into()
+            "/a\\|b/.matches(status)".into()
         )]))
     );
 }

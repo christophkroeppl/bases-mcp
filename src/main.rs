@@ -39,12 +39,17 @@ use bases_mcp::transport::{
 async fn main() -> ExitCode {
     // Help is answered before the transport is chosen, and on stdout: no
     // transport has taken stdout yet, so this cannot corrupt a protocol stream.
-    if wants_help(std::env::args().skip(1)) {
+    // `args_os`, because `args` panics on an argument that is not UTF-8.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if wants_help(args.iter().cloned()) {
         println!("{}", usage());
         return ExitCode::SUCCESS;
     }
 
-    let transport = match select_transport(std::env::args().skip(1)) {
+    let transport = match select_transport(args.into_iter()) {
         Ok(transport) => transport,
         Err(message) => {
             warn(&message);
@@ -127,15 +132,43 @@ async fn serve_http() -> Result<(), String> {
         axum::Router::new().nest_service(HTTP_PATH, service)
     };
 
+    // A shutdown is SIGTERM or SIGINT, and it is awaited. systemd sends SIGTERM
+    // and waits; a server that ignored it would be SIGKILLed after the timeout,
+    // dropping in-flight requests.
+    //
+    // The handlers are installed before the address is announced. Installed by the
+    // server tasks, a SIGTERM in the gap between the two met the default action
+    // and killed the process.
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        // Nobody listening means every server has already returned.
+        let _ = stop.send(true);
+    });
+
     // A name may resolve to several addresses and every one is bound: a client
     // that resolved a different address of the same name must not be refused.
-    let mut listeners = Vec::new();
-    for address in addresses {
+    //
+    // `MCP_HTTP_PORT=0` asks the kernel for a port, and it is asked ONCE: every
+    // later address reuses the first answer, or a client that resolved the name
+    // differently would need a different port too.
+    let mut listeners: Vec<(SocketAddr, tokio::net::TcpListener)> = Vec::new();
+    for mut address in addresses {
+        if address.port() == 0
+            && let Some((first, _)) = listeners.first()
+        {
+            address.set_port(first.port());
+        }
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .map_err(|error| format!("cannot bind {address}: {error}"))?;
-        // `MCP_HTTP_PORT=0` asks the kernel for a free port, so only the bound
-        // address can be dialled.
+        // Only the bound address can be dialled when the kernel chose the port.
         let bound = listener.local_addr().unwrap_or(address);
         listeners.push((bound, listener));
     }
@@ -154,26 +187,10 @@ async fn serve_http() -> Result<(), String> {
     for (address, _) in &listeners {
         eprintln!("{NAME}: listening on http://{address}{HTTP_PATH} (streamable HTTP)");
     }
-    // A shutdown is SIGTERM or SIGINT, and it is awaited. systemd sends SIGTERM
-    // and waits; a server that ignored it would be SIGKILLed after the timeout,
-    // dropping in-flight requests. `axum::serve` runs until the process dies
-    // unless a shutdown is handed to it, so the signal is what makes this
-    // function return at all.
-    let on_shutdown = || async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM is always installable");
-        let mut interrupt =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .expect("SIGINT is always installable");
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    };
-
     let mut servers = Vec::new();
     for (address, listener) in listeners {
         let app = app.clone();
+        let mut stopped = stopped.clone();
         servers.push(tokio::spawn(async move {
             // `into_make_service_with_connect_info` is what puts the peer's
             // address into the request, so the audit trail can name where a
@@ -184,7 +201,11 @@ async fn serve_http() -> Result<(), String> {
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
-            .with_graceful_shutdown(on_shutdown())
+            .with_graceful_shutdown(async move {
+                // An error means the signal task is gone, which only happens as
+                // the process exits.
+                let _ = stopped.wait_for(|stop| *stop).await;
+            })
             .await
             .map_err(|error| format!("{address}: {error}"))
         }));

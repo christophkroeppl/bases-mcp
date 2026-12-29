@@ -114,14 +114,20 @@ impl HttpEndpoint {
         match host {
             Host::Ip(ip) => Ok(vec![SocketAddr::new(ip, port)]),
             Host::Name(name) => {
-                let mut found: Vec<SocketAddr> = (name.as_str(), port)
+                let mut found: Vec<SocketAddr> = Vec::new();
+                for address in (name.as_str(), port)
                     .to_socket_addrs()
                     .map_err(|_| bad_host(&name, port))?
-                    .collect();
+                {
+                    // A resolver may repeat an address with another between, and
+                    // binding the second copy would fail the whole startup.
+                    if !found.contains(&address) {
+                        found.push(address);
+                    }
+                }
                 if found.is_empty() {
                     return Err(bad_host(&name, port));
                 }
-                found.dedup();
                 Ok(found)
             }
         }

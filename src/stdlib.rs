@@ -19,7 +19,8 @@ use chrono::{
 
 use crate::error::{BasesError, Result};
 use crate::evaluator::{EvalContext, coerce_date, to_number_loose};
-use crate::value::{BasesDate, BasesValue, Duration, values_equal};
+use crate::lexer::RegexLiteral;
+use crate::value::{BasesDate, BasesValue, Duration, local_datetime, values_equal};
 
 /// Which receiver type a value dispatches on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -36,6 +37,8 @@ pub enum ReceiverType {
     Object,
     /// An external URL.
     Url,
+    /// A regular-expression literal.
+    Regex,
 }
 
 impl ReceiverType {
@@ -54,6 +57,7 @@ impl ReceiverType {
             ReceiverType::Boolean => "Boolean",
             ReceiverType::Object => "Object",
             ReceiverType::Url => "URL",
+            ReceiverType::Regex => "RegExp",
         }
     }
 
@@ -70,6 +74,7 @@ impl ReceiverType {
             ReceiverType::Boolean => "boolean",
             ReceiverType::Object => "object",
             ReceiverType::Url => "url",
+            ReceiverType::Regex => "regexp",
         }
     }
 
@@ -96,6 +101,7 @@ impl ReceiverType {
     fn type_chain(&self) -> Vec<&'static str> {
         match self {
             ReceiverType::Url => vec!["url", "string", "any"],
+            ReceiverType::Regex => vec!["regexp", "any"],
             ReceiverType::Link => vec!["link", "string", "any"],
             ReceiverType::Date => vec!["date", "any"],
             ReceiverType::Duration => vec!["duration", "any"],
@@ -133,6 +139,7 @@ pub fn receiver_type(v: &BasesValue) -> ReceiverType {
         // an object, which is what makes `.keys()` and `.values()` work on them.
         BasesValue::Namespace(_) => ReceiverType::Object,
         BasesValue::Url { .. } => ReceiverType::Url,
+        BasesValue::Regex(_) => ReceiverType::Regex,
     }
 }
 
@@ -375,29 +382,111 @@ fn values_equal_loose(a: &BasesValue, b: &BasesValue) -> bool {
 }
 
 fn compare_loose(a: &BasesValue, b: &BasesValue) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    if matches!(a, BasesValue::Null) {
-        return if matches!(b, BasesValue::Null) {
-            Ordering::Equal
-        } else {
-            Ordering::Less
-        };
+    SortKey::of(a).cmp(&SortKey::of(b))
+}
+
+/// Where a value sorts in `list.sort()`, `min()` and `max()`.
+///
+/// A key rather than a pairwise comparison so the order is TOTAL. Comparing
+/// numbers as numbers, dates as dates and everything else as text gives cycles
+/// in a mixed list, and a comparator with a cycle can make the standard sort
+/// panic. Measured on 1.16.2: `[3, "b", 1, null, "a"]` sorts to
+/// `1, 3, a, b, null`, and `["10", "9", 2]` to `2, 9, 10`.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub enum SortKey {
+    /// The empty string, which precedes everything that has content.
+    Blank,
+    Number(TotalF64),
+    Date(i64),
+    Text(CollationKey),
+    Null,
+}
+
+impl SortKey {
+    pub fn of(value: &BasesValue) -> Self {
+        match value {
+            BasesValue::Null => SortKey::Null,
+            BasesValue::String(s) if s.is_empty() => SortKey::Blank,
+            // By where it points, so an alias does not move a row.
+            BasesValue::Link { .. } => {
+                SortKey::Text(CollationKey::new(value.link_target().unwrap_or_default()))
+            }
+            BasesValue::Date(d) => SortKey::Date(d.millis()),
+            BasesValue::Duration(d) => SortKey::Number(TotalF64(d.millis as f64)),
+            BasesValue::Number(_) | BasesValue::String(_) => match to_number_loose(value) {
+                Some(n) => SortKey::Number(TotalF64(n)),
+                None => SortKey::Text(CollationKey::new(&value.to_display_string())),
+            },
+            other => SortKey::Text(CollationKey::new(&other.to_display_string())),
+        }
     }
-    if matches!(b, BasesValue::Null) {
-        return Ordering::Greater;
+}
+
+pub struct TotalF64(f64);
+
+impl PartialEq for TotalF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
     }
-    if (matches!(a, BasesValue::Date(_)) || matches!(b, BasesValue::Date(_)))
-        && let (Some(da), Some(db)) = (coerce_date(a), coerce_date(b))
-    {
-        return da.millis().cmp(&db.millis());
+}
+impl Eq for TotalF64 {}
+impl PartialOrd for TotalF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
-    if let (BasesValue::Duration(x), BasesValue::Duration(y)) = (a, b) {
-        return x.millis.cmp(&y.millis);
+}
+impl Ord for TotalF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Adding zero folds `-0` into `0`, which `total_cmp` tells apart.
+        (self.0 + 0.0).total_cmp(&(other.0 + 0.0))
     }
-    if let (Some(na), Some(nb)) = (to_number_loose(a), to_number_loose(b)) {
-        return na.partial_cmp(&nb).unwrap_or(Ordering::Equal);
+}
+
+/// Text ordered the way Obsidian's `localeCompare` orders it, closely enough
+/// for names: case and accents do not count, and a run of digits is one number,
+/// so `Item 2` precedes `Item 10`.
+///
+/// `a`, `A` and `ä` are EQUAL here rather than adjacent. Measured on 1.16.2:
+/// they keep their relative order in an ascending and a descending sort alike.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct CollationKey(Vec<CollationUnit>);
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum CollationUnit {
+    Symbol(char),
+    /// Leading zeros dropped, so length then digits is numeric order at any
+    /// size.
+    Digits(usize, String),
+    Letter(char),
+}
+
+impl CollationKey {
+    pub fn new(text: &str) -> Self {
+        use unicode_normalization::UnicodeNormalization;
+        use unicode_normalization::char::is_combining_mark;
+
+        let mut primary = Vec::new();
+        let mut chars = text
+            .nfd()
+            .filter(|c| !is_combining_mark(*c))
+            .flat_map(char::to_lowercase)
+            .peekable();
+        while let Some(c) = chars.next() {
+            if c.is_ascii_digit() {
+                let mut digits = String::from(c);
+                while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                    digits.push(d);
+                }
+                let digits = digits.trim_start_matches('0').to_string();
+                primary.push(CollationUnit::Digits(digits.len(), digits));
+            } else if c.is_alphanumeric() {
+                primary.push(CollationUnit::Letter(c));
+            } else {
+                primary.push(CollationUnit::Symbol(c));
+            }
+        }
+        Self(primary)
     }
-    a.to_display_string().cmp(&b.to_display_string())
 }
 
 fn title_case(s: &str) -> String {
@@ -434,7 +523,7 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-const DURATION_UNITS: [(&str, i64); 22] = [
+const DURATION_UNITS: [(&str, i64); 24] = [
     ("ms", 1),
     ("millisecond", 1),
     ("milliseconds", 1),
@@ -457,6 +546,8 @@ const DURATION_UNITS: [(&str, i64); 22] = [
     ("day", 86_400_000),
     ("days", 86_400_000),
     ("w", 604_800_000),
+    ("week", 604_800_000),
+    ("weeks", 604_800_000),
 ];
 
 /// Units that are calendar-relative and so cannot be a fixed millisecond span.
@@ -509,7 +600,7 @@ pub fn parse_duration_literal(input: &str) -> Result<Duration> {
             )));
         };
         // Skip whitespace between the number and the unit.
-        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         let unit_start = i;
@@ -523,10 +614,12 @@ pub fn parse_duration_literal(input: &str) -> Result<Duration> {
             )));
         }
         if let Some((_, months_per)) = CALENDAR_UNITS.iter().find(|(u, _)| *u == unit) {
+            // Saturating, not wrapping: a span this size overflows any date it
+            // is added to, and that addition is what reports it.
             if *months_per == 1 {
-                months += n as i64;
+                months = months.saturating_add(n as i64);
             } else {
-                years += n as i64;
+                years = years.saturating_add(n as i64);
             }
             matched = true;
             continue;
@@ -536,7 +629,7 @@ pub fn parse_duration_literal(input: &str) -> Result<Duration> {
                 "Unrecognised duration unit \"{unit}\" in \"{input}\""
             )));
         };
-        millis += (n * *mult as f64) as i64;
+        millis = millis.saturating_add((n * *mult as f64) as i64);
         matched = true;
     }
 
@@ -592,10 +685,7 @@ pub fn parse_date_loose(text: &str) -> Option<BasesDate> {
     let Some(time_part) = time_part else {
         // A date-only value is LOCAL midnight, which is what `today()` makes
         // too, and it is flagged so `==` compares it by calendar day.
-        return Local
-            .from_local_datetime(&date.and_time(NaiveTime::MIN))
-            .single()
-            .map(|at| BasesDate::new(at.fixed_offset(), true));
+        return local_datetime(&date.and_time(NaiveTime::MIN)).map(|at| BasesDate::new(at, true));
     };
 
     let (time_part, offset) = split_offset(time_part)?;
@@ -623,10 +713,7 @@ pub fn parse_date_loose(text: &str) -> Option<BasesDate> {
             .from_local_datetime(&naive)
             .single()
             .map(|at| BasesDate::new(at.with_timezone(&Local).fixed_offset(), false)),
-        None => Local
-            .from_local_datetime(&naive)
-            .single()
-            .map(|at| BasesDate::new(at.fixed_offset(), false)),
+        None => local_datetime(&naive).map(|at| BasesDate::new(at, false)),
     }
 }
 
@@ -666,6 +753,14 @@ fn parse_ymd(text: &str) -> Option<(i32, u32, u32)> {
 /// Obsidian keeps it (`"…T17:30:00.500"` is 500 ms later) but it is truncated to
 /// milliseconds, which is all a date carries.
 fn parse_hms(text: &str) -> Option<(u32, u32, u32, u32)> {
+    // Digits only, checked before anything is counted or parsed: `u32::parse`
+    // accepts a sign, and `+7:30` is not a time.
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
+    {
+        return None;
+    }
     let (hour_text, rest) = text.split_once(':')?;
     if hour_text.len() != 2 {
         return None;
@@ -694,7 +789,13 @@ fn parse_hms(text: &str) -> Option<(u32, u32, u32, u32)> {
                     if s.len() != 2 {
                         return None;
                     }
-                    let digits: String = frac.chars().take_while(char::is_ascii_digit).collect();
+                    // Nine digits is a nanosecond, past which nothing is kept. A
+                    // longer fraction is still a date rather than an overflow.
+                    let digits: String = frac
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .take(9)
+                        .collect();
                     if digits.is_empty() {
                         return None;
                     }
@@ -733,6 +834,11 @@ fn split_offset(time_part: &str) -> Option<(&str, Option<FixedOffset>)> {
     let (time, offset_text) = time_part.split_at(sign_at);
     let sign: i32 = if offset_text.starts_with('-') { -1 } else { 1 };
     let digits = &offset_text[1..];
+    // Before anything is sliced by position: a multi-byte character would put
+    // the split inside it.
+    if !digits.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return None;
+    }
     let (hours_text, minutes_text) = match digits.split_once(':') {
         Some((h, m)) if h.len() == 2 && m.len() == 2 => (h, m),
         _ if digits.len() == 4 => (&digits[..2], &digits[2..]),
@@ -762,18 +868,53 @@ fn relative_time(d: &BasesDate, now_millis: i64) -> String {
 }
 
 fn human_duration(ms: i64) -> String {
-    let abs = ms.abs();
-    match abs {
-        86_400_000 => "a day".to_string(),
-        3_600_000 => "an hour".to_string(),
-        60_000 => "a minute".to_string(),
-        _ => format!("{ms} ms"),
-    }
+    Duration::from_millis(ms).to_string()
 }
 
-/// Moment-style date formatting, limited to the tokens the docs document.
-/// Unrecognised characters pass through, so literal text still renders.
+/// Moment-style date formatting.
+///
+/// Every token Moment defines that does not depend on a locale's own layout
+/// (`L`, `LT`). Tokens are tried longest first, `[literal]` is copied through,
+/// and a character that starts no token passes through as itself. Measured
+/// token by token on 1.16.2.
 pub fn format_date(d: &BasesDate, pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        if c == '['
+            && let Some(close) = rest.find(']')
+        {
+            out.push_str(&rest[1..close]);
+            rest = &rest[close + 1..];
+            continue;
+        }
+        let token = DATE_TOKENS
+            .iter()
+            .find(|token| rest.starts_with(**token))
+            .copied();
+        match token {
+            Some(token) => {
+                out.push_str(&date_token(d, token));
+                rest = &rest[token.len()..];
+            }
+            None => {
+                // One CHARACTER, not one byte, so a literal é stays intact.
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
+/// Longest first within each letter, because the first match wins.
+const DATE_TOKENS: [&str; 41] = [
+    "YYYY", "YY", "Y", "Qo", "Q", "MMMM", "MMM", "MM", "Mo", "M", "DDDD", "DDD", "DD", "Do", "D",
+    "dddd", "ddd", "dd", "d", "E", "e", "WW", "W", "ww", "w", "HH", "H", "hh", "h", "kk", "k",
+    "mm", "m", "ss", "s", "SSS", "A", "a", "X", "x", "Z",
+];
+
+fn date_token(d: &BasesDate, token: &str) -> String {
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -797,103 +938,87 @@ pub fn format_date(d: &BasesDate, pattern: &str) -> String {
         "Friday",
         "Saturday",
     ];
-
     let dt = d.at;
-    let pad2 = |n: i64| -> String {
-        if n < 10 {
-            format!("0{n}")
-        } else {
-            n.to_string()
-        }
+    let month = MONTHS[dt.month0() as usize];
+    let weekday_index = dt.weekday().num_days_from_sunday();
+    let weekday = WEEKDAYS[weekday_index as usize];
+    let quarter = dt.month0() / 3 + 1;
+    let hour12 = match dt.hour() % 12 {
+        0 => 12,
+        hour => hour,
     };
-    // chrono has no %-d, so day-of-month is emitted by hand.
-    let month = dt.month() as usize;
-    let day = dt.day();
-    let wd = dt.weekday().num_days_from_sunday() as usize;
+    let hour24 = match dt.hour() {
+        0 => 24,
+        hour => hour,
+    };
+    // Moment's default locale starts the week on Sunday and calls the week
+    // holding 1 January week 1.
+    let first_weekday = (weekday_index + 371 - dt.ordinal0()) % 7;
+    let week = (dt.ordinal0() + first_weekday) / 7 + 1;
+    // The last days of December belong to week 1 of the year they run into.
+    let to_next_year = NaiveDate::from_ymd_opt(dt.year(), 12, 31)
+        .map_or(7, |last| last.ordinal() - dt.ordinal() + 1);
+    let week = if weekday_index + to_next_year <= 6 {
+        1
+    } else {
+        week
+    };
 
-    // Tokenise longest-first, honouring `[literal]` escapes.
-    let mut out = String::with_capacity(pattern.len() + 8);
-    let bytes = pattern.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'['
-            && let Some(close) = pattern[i..].find(']')
-        {
-            out.push_str(&pattern[i + 1..i + close]);
-            i += close + 1;
-            continue;
-        }
-        let rest = &pattern[i..];
-        let matched: Option<(&str, String)> = if rest.starts_with("YYYY") {
-            Some(("YYYY", format!("{:04}", dt.year())))
-        } else if rest.starts_with("YY") {
-            Some(("YY", format!("{:02}", dt.year().rem_euclid(100))))
-        } else if rest.starts_with("MMMM") {
-            Some(("MMMM", MONTHS[month - 1].to_string()))
-        } else if rest.starts_with("MMM") {
-            Some(("MMM", MONTHS[month - 1][..3].to_string()))
-        } else if rest.starts_with("MM") {
-            Some(("MM", pad2(month as i64)))
-        } else if rest.starts_with("DDDD") {
-            Some(("DDDD", format!("{}", dt.ordinal())))
-        } else if rest.starts_with("DD") {
-            Some(("DD", pad2(day as i64)))
-        } else if rest.starts_with("dddd") {
-            Some(("dddd", WEEKDAYS[wd].to_string()))
-        } else if rest.starts_with("ddd") {
-            Some(("ddd", WEEKDAYS[wd][..3].to_string()))
-        } else if rest.starts_with("HH") {
-            Some(("HH", pad2(dt.hour() as i64)))
-        } else if rest.starts_with("hh") {
-            Some((
-                "hh",
-                pad2(if dt.hour().is_multiple_of(12) {
-                    12
-                } else {
-                    dt.hour() % 12
-                } as i64),
-            ))
-        } else if rest.starts_with("mm") {
-            Some(("mm", pad2(dt.minute() as i64)))
-        } else if rest.starts_with("ss") {
-            Some(("ss", pad2(dt.second() as i64)))
-        } else if rest.starts_with("A") {
-            Some((
-                "A",
-                if dt.hour() < 12 {
-                    "AM".into()
-                } else {
-                    "PM".into()
-                },
-            ))
-        } else if rest.starts_with("a") {
-            Some((
-                "a",
-                if dt.hour() < 12 {
-                    "am".into()
-                } else {
-                    "pm".into()
-                },
-            ))
-        } else if rest.starts_with('Z') {
-            Some(("Z", dt.offset().to_string()))
-        } else {
-            None
-        };
-        match matched {
-            Some((token, text)) => {
-                out.push_str(&text);
-                i += token.len();
-            }
-            None => {
-                // One CHARACTER, not one byte, so a literal é stays intact.
-                let c = pattern[i..].chars().next().expect("in bounds");
-                out.push(c);
-                i += c.len_utf8();
-            }
-        }
+    match token {
+        "YYYY" => format!("{:04}", dt.year()),
+        "YY" => format!("{:02}", dt.year().rem_euclid(100)),
+        "Y" => dt.year().to_string(),
+        "Q" => quarter.to_string(),
+        "Qo" => ordinal(quarter),
+        "MMMM" => month.to_string(),
+        "MMM" => month[..3].to_string(),
+        "MM" => format!("{:02}", dt.month()),
+        "Mo" => ordinal(dt.month()),
+        "M" => dt.month().to_string(),
+        "DDDD" => format!("{:03}", dt.ordinal()),
+        "DDD" => dt.ordinal().to_string(),
+        "DD" => format!("{:02}", dt.day()),
+        "Do" => ordinal(dt.day()),
+        "D" => dt.day().to_string(),
+        "dddd" => weekday.to_string(),
+        "ddd" => weekday[..3].to_string(),
+        "dd" => weekday[..2].to_string(),
+        "d" | "e" => weekday_index.to_string(),
+        "E" => dt.weekday().number_from_monday().to_string(),
+        "WW" => format!("{:02}", dt.iso_week().week()),
+        "W" => dt.iso_week().week().to_string(),
+        "ww" => format!("{week:02}"),
+        "w" => week.to_string(),
+        "HH" => format!("{:02}", dt.hour()),
+        "H" => dt.hour().to_string(),
+        "hh" => format!("{hour12:02}"),
+        "h" => hour12.to_string(),
+        "kk" => format!("{hour24:02}"),
+        "k" => hour24.to_string(),
+        "mm" => format!("{:02}", dt.minute()),
+        "m" => dt.minute().to_string(),
+        "ss" => format!("{:02}", dt.second()),
+        "s" => dt.second().to_string(),
+        "SSS" => format!("{:03}", d.millisecond()),
+        "A" => if dt.hour() < 12 { "AM" } else { "PM" }.to_string(),
+        "a" => if dt.hour() < 12 { "am" } else { "pm" }.to_string(),
+        "X" => dt.timestamp().to_string(),
+        "x" => d.millis().to_string(),
+        "Z" => dt.offset().to_string(),
+        other => other.to_string(),
     }
-    out
+}
+
+/// `1st`, `2nd`, `3rd`, `4th`, and `11th` to `13th`.
+fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
 }
 
 fn g_if(args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
@@ -990,7 +1115,11 @@ fn g_date(args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
             // genuinely wrong receiver still errors.
             None => BasesValue::Null,
         },
-        BasesValue::Number(n) => BasesValue::Date(BasesDate::from_millis(n as i64)),
+        // A number outside the representable range is no date at all, which is
+        // the answer an unparseable string gets.
+        BasesValue::Number(n) => {
+            BasesDate::local_from_millis(n as i64).map_or(BasesValue::Null, BasesValue::Date)
+        }
         BasesValue::Null => BasesValue::Null,
         other => {
             return Err(
@@ -1130,12 +1259,13 @@ fn start_of_day(clock: &BasesDate) -> BasesDate {
     // from_timestamp_millis` is always UTC, so rebuilding a local mtime would
     // reinterpret it in UTC and `today()` would name the neighbouring day
     // whenever the local and UTC dates differ.
-    let offset = *clock.at.offset();
-    let local_midnight = clock.at.naive_local().date().and_time(NaiveTime::MIN);
-    match offset.from_local_datetime(&local_midnight).single() {
-        Some(midnight) => BasesDate::new(midnight.fixed_offset(), true),
-        None => BasesDate::new(clock.at.fixed_offset(), true),
-    }
+    let midnight = clock.at.naive_local().date().and_time(NaiveTime::MIN);
+    // Through the wall clock rather than the clock's own offset: on the day the
+    // clocks change, midnight and now have different offsets.
+    let at = clock
+        .at_wall_clock(midnight)
+        .map_or_else(|| clock.at, |start| start.at);
+    BasesDate::new(at, true)
 }
 
 fn m_to_string(
@@ -1183,6 +1313,7 @@ fn m_is_empty(target: &BasesValue, _args: &[BasesValue], _ctx: &EvalContext) -> 
         BasesValue::Namespace(m) => m.is_empty(),
         // A URL is never "empty": it has a scheme and a host by construction.
         BasesValue::Url { text } => text.is_empty(),
+        BasesValue::Regex(_) => false,
     }))
 }
 
@@ -1329,8 +1460,10 @@ fn m_str_repeat(
     };
     let n = to_number_loose(count).unwrap_or(0.0);
     let count = n.max(0.0).floor() as usize;
-    // A runaway repeat would allocate without bound; clamp rather than abort.
-    Ok(BasesValue::String(s.repeat(count.min(1024))))
+    // Refused before it is built rather than shortened: a silently truncated
+    // string is a wrong answer that looks like a right one.
+    ValueBudget::new("repeat").spend_units(s.len().saturating_mul(count))?;
+    Ok(BasesValue::String(s.repeat(count)))
 }
 
 fn m_str_slice(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
@@ -1354,6 +1487,7 @@ fn clamp_index(n: f64, len: usize) -> usize {
     if n.is_nan() {
         return 0;
     }
+    let n = n.trunc();
     if n < 0.0 {
         let from_end = len as f64 + n;
         if from_end < 0.0 { 0 } else { from_end as usize }
@@ -1377,6 +1511,10 @@ fn m_str_split(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
             .collect(),
         BasesValue::String(sep) => s
             .split(sep.as_str())
+            .map(|p| BasesValue::String(p.to_string()))
+            .collect(),
+        BasesValue::Regex(sep) => compile_regex(sep)?
+            .split(&s)
             .map(|p| BasesValue::String(p.to_string()))
             .collect(),
         other => {
@@ -1409,22 +1547,121 @@ fn m_str_replace(
     };
     let replacement = replacement.to_display_string();
     match pattern {
-        BasesValue::String(pat) => Ok(BasesValue::String(s.replace(pat.as_str(), &replacement))),
-        BasesValue::Namespace(_) | BasesValue::List(_) => {
-            // A regex literal is represented as a single-key namespace by the
-            // caller, so `matches` and `replace` accept it here.
-            Err(BasesError::new(format!(
-                "Type error in \"replace\", pattern expects String or RegExp, given {}",
-                describe(pattern)
-            ))
-            .with_construct("replace"))
+        // An empty needle matches nothing here. Measured on 1.16.2:
+        // `"ab".replace("", "-")` is "ab".
+        BasesValue::String(pat) if pat.is_empty() => Ok(BasesValue::String(s)),
+        BasesValue::String(pat) => {
+            let matches = s.matches(pat.as_str()).count();
+            ValueBudget::new("replace")
+                .spend_units(s.len() + matches.saturating_mul(replacement.len()))?;
+            Ok(BasesValue::String(s.replace(pat.as_str(), &replacement)))
         }
+        BasesValue::Regex(pattern) => replace_regex(&s, pattern, &replacement),
         other => Err(BasesError::new(format!(
             "Type error in \"replace\", pattern expects String or RegExp, given {}",
             describe(other)
         ))
         .with_construct("replace")),
     }
+}
+
+/// A regex literal, compiled and kept.
+///
+/// The lexer already compiled it once to reject a bad pattern, but the AST keeps
+/// only its text, and a column applies one literal to every note in the vault.
+fn compile_regex(literal: &RegexLiteral) -> Result<regex::Regex> {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(RegexLiteral, regex::Regex)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if let Some((known, compiled)) = last
+            && known == literal
+        {
+            return Ok(compiled.clone());
+        }
+        let compiled = regex::Regex::new(&literal.to_pattern())
+            .map_err(|e| BasesError::new(format!("Invalid regular expression: {e}")))?;
+        *last = Some((literal.clone(), compiled.clone()));
+        Ok(compiled)
+    })
+}
+
+/// JavaScript's `String.replace` with a regex: the first match only, unless the
+/// literal carries `g`.
+fn replace_regex(text: &str, pattern: &RegexLiteral, replacement: &str) -> Result<BasesValue> {
+    let compiled = compile_regex(pattern)?;
+    let limit = if pattern.flags.contains('g') {
+        usize::MAX
+    } else {
+        1
+    };
+    let mut budget = ValueBudget::new("replace");
+    budget.spend_units(text.len())?;
+    let mut out = String::with_capacity(text.len());
+    let mut tail = 0;
+    for found in compiled.captures_iter(text).take(limit) {
+        let whole = found.get(0).expect("group 0 is the match");
+        out.push_str(&text[tail..whole.start()]);
+        let before = out.len();
+        expand_replacement(replacement, &found, &mut out);
+        budget.spend_units(out.len() - before)?;
+        tail = whole.end();
+    }
+    out.push_str(&text[tail..]);
+    Ok(BasesValue::String(out))
+}
+
+/// Expand `$1`, `$&` and `$$` as JavaScript does.
+///
+/// Not `Captures::expand`: the `regex` crate reads `$1st` as a group NAMED
+/// `1st` and drops it, where JavaScript reads group 1 followed by `st`.
+fn expand_replacement(template: &str, found: &regex::Captures<'_>, out: &mut String) {
+    let group = |digits: &str| {
+        digits
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..found.len()).contains(n))
+    };
+    let mut rest = template;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let digits = after.bytes().take(2).take_while(u8::is_ascii_digit).count();
+        // Two digits when that group exists, one otherwise.
+        let numbered = (1..=digits)
+            .rev()
+            .find_map(|len| group(&after[..len]).map(|n| (n, len)));
+        rest = if let Some(after) = after.strip_prefix('$') {
+            out.push('$');
+            after
+        } else if let Some(after) = after.strip_prefix('&') {
+            out.push_str(&found[0]);
+            after
+        } else if let Some((n, len)) = numbered {
+            out.push_str(found.get(n).map_or("", |m| m.as_str()));
+            &after[len..]
+        } else {
+            out.push('$');
+            after
+        };
+    }
+    out.push_str(rest);
+}
+
+fn m_regex_matches(
+    target: &BasesValue,
+    args: &[BasesValue],
+    _ctx: &EvalContext,
+) -> Result<BasesValue> {
+    let BasesValue::Regex(pattern) = target else {
+        return Ok(BasesValue::Null);
+    };
+    let Some(text) = required_arg(args, 0, "matches")? else {
+        return Ok(BasesValue::Null);
+    };
+    let text = as_str(text, "matches")?;
+    Ok(BasesValue::Bool(compile_regex(pattern)?.is_match(&text)))
 }
 
 fn m_str_as_file(
@@ -1462,20 +1699,22 @@ fn m_num_floor(
     Ok(BasesValue::Number(as_number(target, "floor")?.floor()))
 }
 
-/// Half-up, not banker's rounding: `(2.5).round()` is 3, per the docs.
+/// JavaScript's `Math.round`: a half goes UP, so `(2.5).round()` is 3 and
+/// `(-2.5).round()` is -2. Measured on 1.16.2.
 fn m_num_round(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> Result<BasesValue> {
-    let digits = if args.is_empty() {
-        0.0
-    } else {
-        to_number_loose(&arg(args, 0)).unwrap_or(0.0)
-    };
+    let value = as_number(target, "round")?;
+    let digits = to_number_loose(&arg(args, 0)).unwrap_or(0.0);
     let factor = 10f64.powi(digits as i32);
-    let scaled = as_number(target, "round")? * factor;
-    // Round half away from zero, which is what Obsidian documents.
-    let rounded = if scaled < 0.0 {
-        -(-scaled).round()
+    let scaled = value * factor;
+    // Past the precision of a double there is nothing to round.
+    if factor == 0.0 || !scaled.is_finite() {
+        return Ok(BasesValue::Number(value));
+    }
+    let floor = scaled.floor();
+    let rounded = if scaled - floor >= 0.5 {
+        floor + 1.0
     } else {
-        scaled.round()
+        floor
     };
     Ok(BasesValue::Number(rounded / factor))
 }
@@ -1485,12 +1724,22 @@ fn m_num_to_fixed(
     args: &[BasesValue],
     _ctx: &EvalContext,
 ) -> Result<BasesValue> {
-    let d = to_number_loose(&arg(args, 0)).unwrap_or(0.0);
-    Ok(BasesValue::String(format!(
-        "{:.*}",
-        d.max(0.0) as usize,
-        as_number(target, "toFixed")?
-    )))
+    let digits = to_number_loose(&arg(args, 0)).unwrap_or(0.0).trunc();
+    // JavaScript's own range and wording, which Obsidian passes through.
+    if !(0.0..=100.0).contains(&digits) {
+        return Err(
+            BasesError::new("toFixed() digits argument must be between 0 and 100")
+                .with_construct("toFixed"),
+        );
+    }
+    let value = as_number(target, "toFixed")?;
+    Ok(BasesValue::String(if value.is_nan() {
+        "NaN".to_string()
+    } else if value.is_infinite() {
+        if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string()
+    } else {
+        format!("{:.*}", digits as usize, value)
+    }))
 }
 
 fn as_number(v: &BasesValue, fn_name: &str) -> Result<f64> {
@@ -1750,6 +1999,18 @@ fn extremum(items: &[BasesValue], want: std::cmp::Ordering) -> Result<BasesValue
     let Some(first) = items.first() else {
         return Ok(BasesValue::Null);
     };
+    // A null is "less than" anything here, although `sort()` puts it last.
+    if items.iter().any(|v| matches!(v, BasesValue::Null)) {
+        if want == std::cmp::Ordering::Less {
+            return Ok(BasesValue::Null);
+        }
+        let present: Vec<BasesValue> = items
+            .iter()
+            .filter(|v| !matches!(v, BasesValue::Null))
+            .cloned()
+            .collect();
+        return extremum(&present, want);
+    }
     let mut best = first.clone();
     for v in &items[1..] {
         if compare_loose(v, &best) == want {
@@ -2127,6 +2388,53 @@ fn too_many_elements(construct: &str) -> BasesError {
     .with_construct(construct)
 }
 
+/// How much one formula result may weigh: a unit per element and per text byte.
+///
+/// Counting elements alone is not enough. `reduce(acc + acc, "x")` doubles a
+/// string per element and `reduce([acc, acc], 1)` doubles a tree, so forty
+/// elements is a terabyte from a list nobody would call large. The process is
+/// shared by every session, so running out is an outage and not one failed
+/// query.
+const MAX_VALUE_WEIGHT: usize = 16 * 1024 * 1024;
+
+/// Accumulates the weight of a value while it is being built.
+pub struct ValueBudget {
+    construct: &'static str,
+    spent: usize,
+}
+
+impl ValueBudget {
+    pub fn new(construct: &'static str) -> Self {
+        Self {
+            construct,
+            spent: 0,
+        }
+    }
+
+    pub fn spend(&mut self, value: &BasesValue) -> Result<()> {
+        match value {
+            BasesValue::String(s) | BasesValue::Tag(s) => self.spend_units(s.len() + 1),
+            BasesValue::List(items) => {
+                self.spend_units(1)?;
+                items.iter().try_for_each(|item| self.spend(item))
+            }
+            _ => self.spend_units(1),
+        }
+    }
+
+    pub fn spend_units(&mut self, units: usize) -> Result<()> {
+        self.spent = self.spent.saturating_add(units);
+        if self.spent > MAX_VALUE_WEIGHT {
+            return Err(BasesError::new(format!(
+                "`{}` built a value larger than {MAX_VALUE_WEIGHT} bytes",
+                self.construct
+            ))
+            .with_construct(self.construct));
+        }
+        Ok(())
+    }
+}
+
 /// Run a higher-order method over a list. The evaluator supplies the closure
 /// because only it can evaluate an AST; this function owns the iteration.
 pub fn run_higher_order(
@@ -2158,11 +2466,14 @@ pub fn run_higher_order(
         }
         "map" => {
             let mut out = Vec::with_capacity(items.len().min(MAX_LIST_ELEMENTS));
+            let mut budget = ValueBudget::new("map");
             for (i, v) in items.iter().enumerate() {
                 if out.len() >= MAX_LIST_ELEMENTS {
                     return Err(too_many_elements("map"));
                 }
-                out.push(call(&runner, body, i, v, None, ctx)?);
+                let mapped = call(&runner, body, i, v, None, ctx)?;
+                budget.spend(&mapped)?;
+                out.push(mapped);
             }
             BasesValue::List(out)
         }
@@ -2198,8 +2509,11 @@ pub fn run_higher_order(
         }
         "flatMap" => {
             let mut out = Vec::new();
+            let mut budget = ValueBudget::new("flatMap");
             for (i, v) in items.iter().enumerate() {
-                match call(&runner, body, i, v, None, ctx)? {
+                let mapped = call(&runner, body, i, v, None, ctx)?;
+                budget.spend(&mapped)?;
+                match mapped {
                     BasesValue::List(inner) => {
                         if out.len() + inner.len() > MAX_LIST_ELEMENTS {
                             return Err(too_many_elements("flatMap"));
@@ -2223,6 +2537,9 @@ pub fn run_higher_order(
             let mut acc = seed.unwrap_or(BasesValue::Null);
             for (i, v) in items.iter().enumerate() {
                 acc = call(&runner, body, i, v, Some(&acc), ctx)?;
+                // Fresh each step: what matters is the accumulator's size now,
+                // not the sum of every size it has had.
+                ValueBudget::new("reduce").spend(&acc)?;
             }
             acc
         }
@@ -2336,6 +2653,8 @@ fn build() -> Registries {
     define_method(m, ReceiverType::String, "replace", m_str_replace);
     define_method(m, ReceiverType::String, "asFile", m_str_as_file);
 
+    define_method(m, ReceiverType::Regex, "matches", m_regex_matches);
+
     define_method(m, ReceiverType::Number, "abs", m_num_abs);
     define_method(m, ReceiverType::Number, "ceil", m_num_ceil);
     define_method(m, ReceiverType::Number, "floor", m_num_floor);
@@ -2385,9 +2704,6 @@ fn build() -> Registries {
     define_higher_order(m, ReceiverType::List, "every", 2);
     define_higher_order(m, ReceiverType::List, "flatMap", 2);
     define_higher_order(m, ReceiverType::List, "reduce", 3);
-    // The same higher-order methods on a bare Link, which real vaults use:
-    // `link("Note").linksTo("Other")` is a filter, not a call on a list.
-    define_higher_order(m, ReceiverType::Link, "linksTo", 2);
 
     Registries { globals, methods }
 }
@@ -2401,17 +2717,22 @@ pub fn namespace(map: BTreeMap<String, BasesValue>) -> BasesValue {
 /// only stores.
 pub use crate::value::BasesDate as Date;
 
-/// Month arithmetic, exposed for the `+ "1M"` path in the evaluator.
+/// Move a date by calendar months, letting a day past the end of the month run
+/// into the next one.
+///
+/// JavaScript's `setMonth`, and so Obsidian's: 31 January plus a month is
+/// 3 March, not 28 February. Measured on 1.16.2, both ways:
+/// `date("2026-03-31") - "1M"` is 2026-03-03.
 pub fn add_months(d: &BasesDate, months: i64) -> Result<BasesDate> {
-    let naive = d.at.naive_local();
-    let Some(shifted) = naive.checked_add_months(chrono::Months::new(months as u32)) else {
-        return Err(BasesError::new("Date arithmetic overflowed"));
-    };
-    let Some(dt) = d.at.offset().from_local_datetime(&shifted).single() else {
-        return Err(BasesError::new(
-            "Date arithmetic landed on an ambiguous local time",
-        ));
-    };
-    // Shifting months does not give the value a time it did not have.
-    Ok(BasesDate::new(dt, d.date_only))
+    let wall = d.at.naive_local();
+    let shifted = (|| {
+        let index = (i64::from(wall.year()) * 12 + i64::from(wall.month0())).checked_add(months)?;
+        let year = i32::try_from(index.div_euclid(12)).ok()?;
+        let month = index.rem_euclid(12) as u32 + 1;
+        let day = NaiveDate::from_ymd_opt(year, month, 1)?
+            .checked_add_days(Days::new(u64::from(wall.day0())))?;
+        // Shifting months does not give the value a time it did not have.
+        d.at_wall_clock(day.and_time(wall.time()))
+    })();
+    shifted.ok_or_else(|| BasesError::new("Date arithmetic overflowed"))
 }

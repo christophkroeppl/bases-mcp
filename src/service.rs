@@ -35,7 +35,7 @@ use crate::render::project::{
 };
 use crate::value::{BasesValue, strip_extension};
 use crate::vault::fs::content_hash;
-use crate::vault::{FsVaultSource, Vault, VaultSource};
+use crate::vault::{FsVaultSource, Vault, VaultSource, normalise_line_endings};
 
 /// One `.base` file, with the views it declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,7 +143,18 @@ impl From<(String, ReconcileResult)> for WriteNoteResult {
 pub struct Resolver {
     vault: Arc<Vault>,
     drafts: crate::drafts::DraftStore,
+    /// Held from the read a write is based on until the write has landed. Two
+    /// sessions editing one note would otherwise both pass their `base_hash`
+    /// check and the second would overwrite the first.
+    writes: tokio::sync::Mutex<()>,
 }
+
+/// How old the index may get before a tool call reloads it.
+///
+/// Obsidian and sync clients edit the vault without telling this process, so
+/// this is how long an answer may lag behind them. A reload re-reads only the
+/// files the listing says have changed.
+const INDEX_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Resolver {
     /// Index a vault from any backend.
@@ -153,6 +164,7 @@ impl Resolver {
         Ok(Self {
             vault,
             drafts: crate::drafts::DraftStore::default(),
+            writes: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -191,6 +203,33 @@ impl Resolver {
     pub async fn reload(&self) -> Result<()> {
         self.vault.reload().await
     }
+
+    /// Catch up with edits made outside this server, if the index is old enough
+    /// to have missed any.
+    pub async fn freshen(&self) -> Result<()> {
+        self.vault.freshen(INDEX_MAX_AGE).await
+    }
+
+    /// Take the write lock. See [`Self::writes`].
+    pub(crate) async fn lock_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.writes.lock().await
+    }
+
+    /// Reindex after a write that has ALREADY LANDED.
+    ///
+    /// A failure here is not the write's: reporting one would tell the agent to
+    /// repeat an edit that is on disk. The index is marked stale instead, so the
+    /// next call reloads or reports the problem as its own.
+    async fn reindex_after_write(&self) {
+        if let Err(error) = self.vault.reload().await {
+            self.vault.mark_stale();
+            eprintln!(
+                "bases-mcp: the write landed but reindexing failed: {}",
+                error.display_message()
+            );
+        }
+    }
+
     /// Every base in the vault, with the views each declares.
     ///
     /// A base that fails to parse fails the whole listing rather than being
@@ -235,9 +274,9 @@ impl Resolver {
         {
             return Ok(exact);
         }
-        match self.vault.resolve(path) {
-            Some(resolved) if resolved.ends_with(".base") => Ok(resolved),
-            _ => Err(BasesError::new(format!("Base file not found: {path}")).with_note(path)),
+        match self.vault.resolve_base(path) {
+            Some(resolved) => Ok(resolved),
+            None => Err(BasesError::new(format!("Base file not found: {path}")).with_note(path)),
         }
     }
 
@@ -283,20 +322,17 @@ impl Resolver {
         // because the re-read the error message tells the agent to perform comes
         // back with the same stale bytes and the same stale hash. That trades
         // silent data loss for a hard block, which is not a trade worth making.
-        let fresh = self.backend().read_fresh(&resolved).await?;
-        let Some(record) = self.vault.note(&resolved) else {
+        let raw = self.backend().read_fresh(&resolved).await?;
+        if self.vault.note(&resolved).is_none() {
             return Err(BasesError::new(format!("Note not found: {path}")).with_note(path));
-        };
+        }
 
-        // The index parsed an older copy, so its segments are rebuilt from the
-        // fresh text. Rendering Base regions still goes through the index, which
-        // is correct: a region only exists in the note, and the note is what we
-        // just read.
-        let raw = if serialise(&record.parsed.segments) == fresh {
-            serialise(&record.parsed.segments)
-        } else {
-            fresh
-        };
+        // Parsed from the text just read, not taken from the index. The
+        // Projection is what the agent edits and `base_hash` is what lets the
+        // edit through, so the two have to describe the same bytes: an older
+        // Projection under a current hash would write the user's newer prose
+        // away with the check's blessing.
+        let parsed = parse_note_with_embeds(&resolved, &raw);
 
         if options.raw {
             return Ok(NoteView {
@@ -313,11 +349,22 @@ impl Resolver {
         // reads the target `.base` file. `base_regions` yields the regions in
         // document order, which is the order `project` asks for them in, so the
         // rendered queue lines up with the call sites by position.
-        let refs = base_regions(&record.parsed);
+        let refs = base_regions(&parsed);
         let mut rendered: Vec<RenderedRegion> = Vec::with_capacity(refs.len());
         for region in &refs {
-            let body = self.render_region(&record.path, region, &options).await?;
-            rendered.push(wrap_in_fence(&body, &provenance_for(region, &options)));
+            // A region that fails is reported in its own fence. Failing the note
+            // instead would hide the prose, and every other region, behind one
+            // broken formula -- in a file that is often not even this note's.
+            let provenance = provenance_for(region, &options);
+            rendered.push(
+                match self.render_region(&resolved, region, &options).await {
+                    Ok(body) => wrap_in_fence(&body, &provenance),
+                    Err(error) => wrap_in_fence(
+                        &format!("This base could not be rendered: {}", error.message()),
+                        &provenance.with_error(error.message()),
+                    ),
+                },
+            );
         }
         let regions = rendered
             .iter()
@@ -325,7 +372,7 @@ impl Resolver {
             .collect();
 
         let mut queue = rendered.into_iter();
-        let content = project(&record.parsed, |_| {
+        let content = project(&parsed, |_| {
             queue
                 .next()
                 .expect("one rendered region per Base region")
@@ -442,6 +489,7 @@ impl Resolver {
         base_hash: Option<&str>,
     ) -> Result<WriteNoteResult> {
         let resolved = self.resolve_note_path(path)?;
+        let _writing = self.lock_writes().await;
         // Read the note as it is on disk RIGHT NOW, not as it was when this
         // process last looked. `self.vault` caches, and the cache is populated by
         // queries, so a note the agent read a minute ago comes back stale --
@@ -463,27 +511,34 @@ impl Resolver {
             }
         }
 
-        let result = reconcile_note(&resolved, &original, content);
+        // An agent whose editor writes CRLF would otherwise turn every line of the
+        // note into a change. See D8.
+        let content = normalise_line_endings(content);
+        let result = reconcile_note(&resolved, &original, &content);
 
         // Verify the result still parses, so we never write a broken note. The
         // Rust note parser is total — a malformed frontmatter degrades to "no
         // properties" rather than failing — so the invariant worth asserting is
         // the stronger one: the reconciled text segments back to itself.
         let reparsed = parse_note_with_embeds(&resolved, &result.text);
-        debug_assert_eq!(
-            serialise(&reparsed.segments),
-            result.text,
-            "a reconciled note must re-segment to the bytes that will be written"
-        );
+        if serialise(&reparsed.segments) != result.text {
+            return Err(BasesError::new(format!(
+                "The reconciled text of {resolved} does not parse back to itself, so nothing was \
+                 written. This is a defect in this server; edit the note in Obsidian instead."
+            ))
+            .with_note(&resolved)
+            .with_construct("reconcile"));
+        }
 
         if result.text != original {
             self.backend().write_text(&resolved, &result.text).await?;
-            self.vault.reload().await?;
+            self.reindex_after_write().await;
         }
         Ok((resolved, result).into())
     }
 
-    /// Create or replace a note verbatim. Used only by `add_note_to_base`.
+    /// Create a note verbatim, refusing if the path is taken. Used only by
+    /// `add_note_to_base`.
     ///
     /// Only a path WITH a separator has a parent to create. Slicing at the last
     /// `/` unconditionally gives a root-level `Note.md` the "parent" `Note.m`,
@@ -493,8 +548,8 @@ impl Resolver {
         if let Some(slash) = path.rfind('/').filter(|slash| *slash > 0) {
             self.backend().ensure_dir(&path[..slash]).await?;
         }
-        self.backend().write_text(path, content).await?;
-        self.vault.reload().await?;
+        self.backend().write_new(path, content).await?;
+        self.reindex_after_write().await;
         Ok(path.to_string())
     }
 
@@ -670,6 +725,7 @@ pub fn to_json_value(value: &BasesValue) -> Json {
         // A URL is a string-shaped value: its identity IS its text, so it
         // serialises as the URL itself rather than as an object.
         BasesValue::Url { text } => Json::String(text.clone()),
+        BasesValue::Regex(_) => Json::String(value.to_display_string()),
         BasesValue::Duration(duration) => {
             json!({ "ms": duration.millis, "months": duration.months, "years": duration.years })
         }

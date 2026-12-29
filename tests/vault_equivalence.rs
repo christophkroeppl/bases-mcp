@@ -1169,21 +1169,22 @@ fn file_tags_carry_their_hash_prefix_from_both_the_frontmatter_and_the_body() {
 }
 
 #[test]
-fn file_links_skip_embeds_so_a_base_region_never_links_its_own_host_note() {
-    // The host note's `![[Tickets.base]]` is an EMBED, and `file.links` excludes
-    // embeds while `file.embeds` carries them. A backend that moved between the
-    // two would give a host note a self-link from its own embed, and the
-    // shortest-path rule would then resolve it elsewhere.
+fn file_links_carry_embeds_too_and_a_base_region_is_not_a_backlink() {
+    // Measured on Obsidian 1.16.2: `file.links` on this very vault ends in
+    // `[[Tickets.base]]` for a host note, and `file.embeds` holds it as well. It
+    // used to be left out here on the TypeScript original's word.
     let vault = loaded();
+    let is_base = |link: &BasesValue| link.link_target() == Some("Tickets.base");
     let embeds = vault.embeds_for("Root Project.md");
     assert_eq!(embeds.len(), 1);
-    assert_eq!(embeds[0].link_target(), Some("Tickets.base"));
-    let links = vault.links_for("Root Project.md");
+    assert!(is_base(&embeds[0]));
+    assert!(vault.links_for("Root Project.md").iter().any(is_base));
+    // The embed names a Base, so it links no note, the host included.
     assert!(
-        !links
+        vault
+            .backlinks_for("Root Project.md")
             .iter()
-            .any(|link| link.link_target() == Some("Tickets.base")),
-        "the embed leaked into file.links: {links:?}"
+            .all(|source| { source != &BasesValue::String("Root Project.md".to_string()) })
     );
 }
 
@@ -1207,8 +1208,9 @@ fn file_links_keeps_every_distinct_link() {
     assert_eq!(
         targets,
         [
+            Some("Projects".to_string()),
             Some("Geschäftsidee".to_string()),
-            Some("Projects".to_string())
+            Some("Tickets.base".to_string()),
         ]
     );
 
@@ -1409,7 +1411,6 @@ fn a_markdown_link_property_stays_a_string_and_a_url_property_becomes_a_url() {
     //
     // The `[[...]]` form is the one that becomes a Link, and that is what
     // makes `project.contains(link(this.file.name))` work at all.
-    let vault = loaded();
     let mut data = BTreeMap::new();
     data.insert(
         "relative".to_string(),
@@ -1436,7 +1437,7 @@ fn a_markdown_link_property_stays_a_string_and_a_url_property_becomes_a_url() {
         BasesValue::String("https://example.com".to_string()),
     );
 
-    let coerced = coerce_frontmatter(&data, &vault);
+    let coerced = coerce_frontmatter(&data);
     // A markdown link is NOT coerced, whichever way it is written.
     assert_eq!(
         coerced.get("relative"),
@@ -1465,16 +1466,15 @@ fn a_markdown_link_property_stays_a_string_and_a_url_property_becomes_a_url() {
             text: "https://example.com".to_string()
         })
     );
-    // The `[[...]]` form is a Link. Resolved, because the index is already
-    // built. Coercion DURING a rebuild happens before the index exists and
-    // resolves nothing -- see `file_properties_are_the_coerced_frontmatter` for
-    // that half.
+    // The `[[...]]` form is a Link, and an unresolved one: coercion never
+    // consults an index, so a property has one value on the first load and the
+    // same value after a reload.
     assert_eq!(
         coerced.get("nested"),
         Some(&BasesValue::Link {
             target: "Tickets/Fix login redirect".to_string(),
             display: Some("Fix".to_string()),
-            resolved: Some("Tickets/Fix login redirect.md".to_string()),
+            resolved: None,
         })
     );
 }

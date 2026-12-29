@@ -5,7 +5,9 @@ Every row is a deliberate, documented difference from Obsidian. None is a bug.
 Each entry records the construct, our behaviour, Obsidian's behaviour, the
 evidence, and whether a human must re-verify it by hand in the Obsidian UI.
 
-**Obsidian version:** 1.13.7 (installer 1.12.4). Recorded in Phase 0.
+**Obsidian version:** 1.13.7 (installer 1.12.4), recorded in Phase 0. Later
+entries name the version they were measured on; the newest is 1.16.2 (installer
+1.12.4), against which the parity suite was last run.
 
 ⚠️ **The version gate described here does not exist yet.** Every parity result
 below was measured against 1.13.7, and nothing in `tests/parity.rs` asserts the
@@ -517,6 +519,44 @@ Obsidian on all of these; each is pinned by a test so it cannot regress.
 | **A link's `contains` compares the RAW TARGET, not the `[[...]]` rendering** | `linkish.contains("[")` is **false** | The brackets look like part of the value. They are not — they are the rendering. See the table below. |
 | **A pipe in a table cell is escaped** | Written as a backslash followed by the pipe, in a header AND in a body cell. A backslash is left alone, and a newline is emitted **verbatim** | It reads like a cosmetic detail. It is the column boundary of a byte-compared surface, so the escape is what stops a value from closing its cell and forging a column. See below. |
 
+### Expression semantics measured on 1.16.2
+
+Each of these was wrong here until it was measured. All were read off
+`obsidian base:query format=json` with a temporary Base, and the ones that carry a
+rule are pinned by `expressions_answer_what_obsidian_answers` in
+`tests/regressions.rs`.
+
+| Construct | Obsidian's behaviour |
+|---|---|
+| `10 - 3 - 2` | `5`. Binary operators associate to the left. |
+| `!null`, `-null`, `null + 1`, `date + null` | null. So a filter of `!missing` matches **no** rows. |
+| `"x" + null` | `"x"`: text absorbs a null. |
+| `null \|\| "b"` | `true`: `\|\|` answers a boolean, not an operand. |
+| `not true` | null; `not` is not an operator. Ours refuses it, per D4. |
+| `"abc"[-1]`, `"abc"[1.5]` | null, and `"b"`. |
+| `"abc".replace("", "-")` | Unchanged. |
+| `"aXbX".replace(…)` | A string needle replaces every match; a regex the first, unless it carries `g`. |
+| `/a\|b/` | A literal pipe. A backslash before a pipe is not removed from the file first. |
+| A month or year that overflows | Runs on, as JavaScript's `setMonth` does: Mar 31 − 1M is Mar 3, Feb 29 + 1y is Mar 1. |
+| `(1).toFixed(101)` | A range error. |
+| A duration as text | Humanised: `a month`, `2 days` for 36 hours, `a few seconds` for zero. |
+| Sorting a mixed list or column | Numbers, then text, then null. Text compares numerically where it holds numbers, and ignores case and accents. |
+| Null in a sorted view | Last, whether the sort is ascending or descending. In a column that is all checkboxes it ties with false. |
+
+### What counts as a tag or a link
+
+Measured on 1.16.2 with one note holding each shape, read back through
+`file.tags`, `file.links` and `file.embeds`. Pinned in `tests/note.rs`.
+
+| Construct | Obsidian's behaviour |
+|---|---|
+| Characters in a tag | Any script, emoji, `-`, `_` and `/`. ASCII punctuation and the General Punctuation block end it: `#a.b` is `#a`. |
+| A tag of digits | `#2024` is not a tag; `#1a` and `#00ff00` are. |
+| Before the `#` | Start of line, whitespace, or inline markup (`*`, `_`, `~`, `=`, `[`, `]`, the `>` of a quote or an HTML tag, the `\|` of a table). **Not** a letter or other punctuation: `(#x)` and `,#x` are not tags. |
+| Code | Nothing in a fence (backtick, tilde or quoted), an indented block or an inline span is a tag or a link. A `%% comment %%` does count; an HTML comment does not. |
+| Links in frontmatter | Every wikilink counts, under any key and at any depth. Plain text naming a note does not. |
+| Markdown links | A percent-encoded href is decoded, and `![alt](x.png)` is an embed. |
+
 ### The case rules of the string methods
 
 Measured against the live Obsidian CLI on **1.14.4**, over a throwaway vault
@@ -942,6 +982,71 @@ hard error — sees a value here instead. That is the divergence, and it is
 recorded rather than repaired: the JSON surface is the contract this server
 publishes, and a member that vanishes would be a worse answer than one that
 was never in Obsidian.
+
+## D15 — Division by zero answers 0
+
+| | |
+|---|---|
+| **Construct** | `1 / 0`, `0 / 0`, `5 % 0` |
+| **Ours** | `0`. |
+| **Obsidian** | `Infinity` for `1 / 0`; `NaN` for the other two. |
+| **Evidence** | probe on 1.16.2. |
+| **verify-in-obsidian** | no |
+
+This was pinned by `tests/expr.rs` long before it was written down here. The JSON
+surface cannot carry either value, and `NaN` compares false with everything
+including itself, so one empty denominator would reorder a sorted view.
+
+---
+
+## D16 — Duration and date arithmetic is more permissive than Obsidian's
+
+| | |
+|---|---|
+| **Construct** | Duration strings with several or fractional parts, a Date plus a bare number, and calendar parts read back as another unit |
+| **Ours** | `"1M 2d"`, `"1.5M"` and `"1500ms"` are durations. `date + number` adds milliseconds. `duration("1M").days` is `0` and `duration("1y").months` is `0`: months and years are kept apart from the exact span, because how long a month is depends on where it is added. |
+| **Obsidian** | The three strings are null. `date + number` is an error. `duration("1M").days` is `31`, `duration("1y").months` is `12`. |
+| **Evidence** | probe on 1.16.2. |
+| **verify-in-obsidian** | no |
+
+Adding a duration to a date agrees with Obsidian, which is the use that matters;
+only reading a calendar duration back in another unit does not.
+
+---
+
+## D17 — One broken Base does not fail the note it is embedded in
+
+| | |
+|---|---|
+| **Construct** | `get_note` on a Host note where a Base region cannot be rendered: a missing `.base` file, a formula we do not implement |
+| **Ours** | The fence for that region holds the error, its entry in `regions` carries it as `error`, and `health` is `partial-with-errors`. The prose and every other region are unaffected. |
+| **Obsidian** | No analogue for the Projection; in its UI an embed shows its error in place, which is the same shape. |
+| **Evidence** | Pinned by `one_broken_region_does_not_hide_the_note_around_it` in `tests/regressions.rs`. |
+| **verify-in-obsidian** | no |
+
+This does not soften D4. The expression is still a hard error that names its
+construct, and `resolve_base` on the same Base still fails. What changed is how
+far the failure reaches: refusing the whole note hid prose the agent had asked for
+behind a formula in a file it had not.
+
+---
+
+## D18 — The index may lag an outside edit by up to ten seconds
+
+| | |
+|---|---|
+| **Construct** | A note changed by something other than this server, then queried |
+| **Ours** | Every tool call re-lists the vault when the index is older than ten seconds, and only changed notes are read again. `get_note` and `write_note` always read the note itself fresh, whatever the index's age. |
+| **Obsidian** | Watches the vault. |
+| **Evidence** | Pinned by `a_note_edited_or_added_behind_the_server_is_seen` in `tests/regressions.rs`. |
+| **verify-in-obsidian** | no |
+
+Before this the index was built once at startup and rebuilt only by our own
+writes, so an edit made in Obsidian was invisible until then. The interval exists
+for WebDAV, where a listing is one request per folder. One query always sees one
+index: a refresh swaps in a new one and never edits the old one under a reader.
+
+---
 
 ## Bugs found in this implementation
 
@@ -1397,6 +1502,46 @@ and by `an_empty_order_renders_no_columns_at_all` and
 `a_missing_order_falls_back_to_file_name` in `tests/render.rs`. The last pair
 matters as much as the first: an ABSENT `order` and an EMPTY one are different
 constructs, and a guard that pins only one of them lets the other drift.
+
+### The review of December 2026
+
+A review of `develop` found the following. Each is pinned in
+`tests/regressions.rs` unless another file is named.
+
+**The process could be ended by a Base.** A long chain of operators, member reads
+or calls, or a long chain of formulas, overflowed the stack: the depth budget (D7)
+counted nested calls of the parser and not the height of the tree it built in a
+loop. An escape before a multibyte character, a date with one in it, a huge
+duration and a negative `toFixed` each panicked. The sort comparator contradicted
+itself across kinds, and the standard library panics on that once there are enough
+rows. `acc + acc` in a `reduce` grew without limit, and is now refused at 16 MiB.
+
+**A write could lose data.** The Projection came from the index and `base_hash`
+from the disk, so an edit of stale text passed the check meant to stop it. Files
+were truncated and then written, and are now replaced by rename. Two writes could
+interleave. Creating a note asked whether the name was free and then wrote; it now
+asks for both at once (a hard link, or `If-None-Match: *`). Directories were made
+before the containment check that refused the path, so a symlink could plant them
+outside the vault. A cell holding a line of backticks closed the rendered fence
+early and left the rest of the rows to be written to disk as prose.
+
+**Rows were wrong.** Binary operators associated to the right. A Property ID was
+parsed as an expression, so `due-date` was a subtraction. A formula's name inside a
+string or after `note.` counted as a dependency and made false cycles. Grouping
+re-sorted what the view had sorted. `this` without a Host note was refused only if
+a row reached it. A bare embed of a Base in a folder did not find it. A regex
+literal behaved as plain text, and a backslash before a pipe was stripped from the
+whole file. `this.file` could be overridden by a `file` property.
+
+**WebDAV.** An `&` in a file name was dropped with its XML entity, so the note was
+indexed under a name that did not exist. An encoded slash was decoded into a
+separator. Responses are now capped at 64 MiB.
+
+**Rendering** (`tests/render.rs`). A grouped table lost its summaries footer, which
+D2 says it keeps; it now has one per group. `Earliest` and `Latest` printed the
+UTC day, a day early east of Greenwich. Regions of one Base with two views could
+swap identities, and deleting the first of two regions reported the second as an
+insertion.
 
 ## Branches
 

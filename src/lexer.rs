@@ -16,7 +16,7 @@ pub enum Tok {
     Str,
     Regex,
     Identifier,
-    /// `and`, `or`, `not`. Keywords, but they parse as ordinary operands.
+    /// `and`, `or`, `not`. The first two are operators and the third is refused.
     Keyword,
     True,
     False,
@@ -98,7 +98,6 @@ impl Token {
                 | Tok::Str
                 | Tok::Regex
                 | Tok::Identifier
-                | Tok::Keyword
                 | Tok::True
                 | Tok::False
                 | Tok::Null
@@ -191,6 +190,10 @@ pub fn lex(input: &str) -> Result<Vec<Token>> {
                 "and" | "or" | "not" => Tok::Keyword,
                 _ => Tok::Identifier,
             };
+            // `and`, `or` and `not` are operators, so a `/` after one opens a
+            // regex. After a dot the same word is a member name, and a value.
+            let is_member = tokens.last().is_some_and(|t| t.kind == Tok::Dot);
+            after_value = kind != Tok::Keyword || is_member;
             tokens.push(Token {
                 kind,
                 raw: raw.to_string(),
@@ -200,7 +203,6 @@ pub fn lex(input: &str) -> Result<Vec<Token>> {
                 start,
                 end,
             });
-            after_value = true;
             continue;
         }
 
@@ -292,7 +294,9 @@ fn read_number(input: &str, start: usize) -> usize {
     while i < bytes.len() && bytes[i].is_ascii_digit() {
         i += 1;
     }
-    if bytes.get(i) == Some(&b'.') {
+    // `1.isTruthy()` is a member access, so the dot belongs to the number only
+    // when no name follows it.
+    if bytes.get(i) == Some(&b'.') && !is_ident_start(input, i + 1) {
         i += 1;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
@@ -307,7 +311,7 @@ fn read_string(input: &str, start: usize) -> Result<usize> {
     let mut i = start + 1;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i += 2,
+            b'\\' => i += escape_len(input, i),
             b'\n' => break,
             c if c == quote => return Ok(i + 1),
             _ => i += char_len(input, i),
@@ -322,7 +326,7 @@ fn read_regex(input: &str, start: usize) -> Result<(usize, RegexLiteral)> {
     let mut in_class = false;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i += 2,
+            b'\\' => i += escape_len(input, i),
             b'\n' => break,
             b'[' => {
                 in_class = true;
@@ -390,6 +394,14 @@ fn decode_string(raw: &str) -> String {
         }
     }
     out
+}
+
+/// The byte length of the escape starting at the backslash at `i`.
+///
+/// The escaped character is measured rather than assumed to be one byte: a
+/// fixed step of two lands inside `ü`, and the next slice there panics.
+fn escape_len(input: &str, i: usize) -> usize {
+    1 + char_len(input, i + 1)
 }
 
 /// The byte length of the character starting at `i`. Non-ASCII identifiers are

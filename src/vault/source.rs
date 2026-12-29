@@ -17,7 +17,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset};
 
-use crate::error::Result;
+use crate::error::{BasesError, Result};
 
 /// Paths Obsidian considers notes. Bases are queried alongside them.
 pub const NOTE_EXT: &str = ".md";
@@ -78,6 +78,18 @@ pub struct FileStat {
     pub mtime: DateTime<FixedOffset>,
 }
 
+/// The refusal [`VaultSource::write_new`] gives, in one voice on every backend.
+///
+/// The construct is what a caller matches on to tell "someone got there first"
+/// from "the write failed".
+pub fn already_exists(path: &str) -> BasesError {
+    BasesError::new(format!("{path} already exists, so nothing was written."))
+        .with_note(path)
+        .with_construct(ALREADY_EXISTS)
+}
+
+pub const ALREADY_EXISTS: &str = "already-exists";
+
 /// Replace every `\r\n` with `\n`, and nothing else. See
 /// `docs/divergences.md` D8.
 ///
@@ -98,7 +110,16 @@ pub trait VaultSource: Send + Sync {
     fn kind(&self) -> SourceKind;
 
     /// Vault-relative POSIX paths of every note (`.md`) and base (`.base`).
+    ///
+    /// A snapshot until [`Self::invalidate`] or a write. A listing taken after
+    /// either also drops the cached text of every file that changed in between,
+    /// so what the index reads next is what the listing described.
     async fn list(&self) -> Result<Vec<String>>;
+
+    /// Forget the listing, so the next [`Self::list`] asks the storage.
+    ///
+    /// A no-op for a source with no snapshot of its own.
+    fn invalidate(&self) {}
 
     /// A note's text, with CRLF normalised to LF. **Not the bytes on disk.**
     ///
@@ -157,7 +178,20 @@ pub trait VaultSource: Send + Sync {
     /// statement that nothing is there may produce `false`.
     async fn exists(&self, path: &str) -> Result<bool>;
 
+    /// Replace the file at `path`, or create it.
     async fn write_text(&self, path: &str, data: &str) -> Result<()>;
+
+    /// Create the file at `path`, refusing if anything is there.
+    ///
+    /// [`Self::exists`] followed by [`Self::write_text`] leaves a gap a human's
+    /// save fits in, and the write then replaces their note. A backend closes the
+    /// gap by making the storage decide; this default is for one that cannot.
+    async fn write_new(&self, path: &str, data: &str) -> Result<()> {
+        if self.exists(path).await? {
+            return Err(already_exists(path));
+        }
+        self.write_text(path, data).await
+    }
 
     async fn stat(&self, path: &str) -> Result<FileStat>;
 

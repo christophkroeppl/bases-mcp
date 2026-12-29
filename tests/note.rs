@@ -603,3 +603,92 @@ fn a_note_round_trips_exactly_whatever_its_line_ending() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tags and links, as measured on Obsidian 1.16.2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_tag_is_any_script_and_ends_at_punctuation() {
+    assert_eq!(
+        extract_inline_tags("#Überblick #日本 #emo🎉 #a.b #c-d #1a #tail/ #x&y #2024 #a’b\n"),
+        ["Überblick", "日本", "emo🎉", "a", "c-d", "1a", "tail/", "x"]
+    );
+}
+
+#[test]
+fn what_precedes_a_hash_decides_whether_it_opens_a_tag() {
+    assert_eq!(
+        extract_inline_tags("(#no) ,#no :#no /#no -#no ü#no text#no a|#no $#no$ x >#no\n"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        extract_inline_tags(
+            "**#bold** _#under_ ~~#strike~~ ==#mark== [#bracket] <b>#html</b> (see #inside)\n\
+             >#quoted\n|#cell|\n"
+        ),
+        [
+            "bold", "under", "strike", "mark", "bracket", "html", "inside", "quoted", "cell"
+        ]
+    );
+}
+
+#[test]
+fn nothing_in_code_is_a_tag_a_link_or_a_task() {
+    let text = concat!(
+        "```js\n#a\n#b [[A]]\n- [ ] task\n```\n",
+        "~~~\n#c\n~~~\n",
+        "> ```\n> #d\n> ```\n",
+        "\n    #e [[B]]\n\n",
+        "`#f [[C]]` ``#g ` [[D]]`` `h [[E]]\n#i` #kept [[Kept]]\n",
+        "<!-- #j -->\n",
+    );
+    assert_eq!(extract_inline_tags(text), ["kept"]);
+    let links: Vec<String> = extract_links(text).into_iter().map(|l| l.target).collect();
+    assert_eq!(links, ["Kept"]);
+    assert!(extract_tasks(text).is_empty());
+}
+
+#[test]
+fn an_indented_line_in_a_list_is_not_code() {
+    assert_eq!(
+        extract_inline_tags("- item\n\n    #kept\n"),
+        ["kept"],
+        "a continuation paragraph of the item"
+    );
+    assert_eq!(extract_inline_tags("para\n    #kept\n"), ["kept"]);
+}
+
+#[test]
+fn a_comment_in_the_frontmatter_is_not_a_tag() {
+    assert_eq!(extract_inline_tags("---\na: 1 #no\n---\n#yes\n"), ["yes"]);
+}
+
+#[test]
+fn an_unpaired_backtick_hides_nothing() {
+    assert_eq!(
+        extract_inline_tags("a ` b #kept\n\nc ` #too\n"),
+        ["kept", "too"]
+    );
+}
+
+#[test]
+fn a_markdown_link_is_a_url_and_an_image_is_an_embed() {
+    let text = "[a](My%20Note.md#Some%20Part) [b](<R S.md>) ![c](P.png) [d](50%.md)\n";
+    let links: Vec<(String, Option<String>, bool)> = extract_links(text)
+        .into_iter()
+        .map(|l| {
+            assert!(text[l.start..l.end].starts_with(if l.embedded { "![" } else { "[" }));
+            (l.target, l.subpath, l.embedded)
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("My Note".to_string(), Some("Some Part".to_string()), false),
+            ("R S".to_string(), None, false),
+            ("P.png".to_string(), None, true),
+            ("50%".to_string(), None, false),
+        ]
+    );
+}

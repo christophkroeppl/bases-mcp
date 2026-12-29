@@ -6,3 +6,20 @@
 # commit is a checkpoint and a merge is the point of no return.
 [[pre-merge]]
 test = "just test-full"
+
+# A new worktree starts with the primary worktree's compiled DEPENDENCIES.
+#
+# Reflinked rather than symlinked: a shared `target/` serialises every build on
+# one lock, and the copy costs no disk on btrfs, XFS or APFS. `reflink-only` is
+# what keeps that promise elsewhere -- there the worktree builds cold instead.
+#
+# Our own artifacts are left out. `env!("CARGO_MANIFEST_DIR")` bakes the
+# worktree's path into every test binary, so a copied one reads the fixtures of
+# the worktree it came from and passes or fails for that tree.
+[pre-start]
+deps = "wt step copy-ignored"
+
+[step.copy-ignored]
+include = ["target/"]
+exclude = ["incremental/", "*bases_mcp*", "*bases-mcp*"]
+reflink-only = true

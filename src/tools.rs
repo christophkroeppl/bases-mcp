@@ -176,12 +176,12 @@ impl ToolSurface {
     ) -> Result<CallToolResult, McpError> {
         let started = std::time::Instant::now();
         let outcome = match name {
-            "list_bases" => Some(attempt(self.list_bases()).await),
-            "resolve_base" => Some(attempt(self.resolve_base(arguments)).await),
-            "get_note" => Some(attempt(self.get_note(arguments)).await),
-            "write_note" => Some(attempt(self.write_note(arguments)).await),
-            "add_note_to_base" => Some(attempt(self.add_note_to_base(arguments)).await),
-            "backlinks" => Some(attempt(self.backlinks(arguments)).await),
+            "list_bases" => Some(self.on_fresh_index(self.list_bases()).await),
+            "resolve_base" => Some(self.on_fresh_index(self.resolve_base(arguments)).await),
+            "get_note" => Some(self.on_fresh_index(self.get_note(arguments)).await),
+            "write_note" => Some(self.on_fresh_index(self.write_note(arguments)).await),
+            "add_note_to_base" => Some(self.on_fresh_index(self.add_note_to_base(arguments)).await),
+            "backlinks" => Some(self.on_fresh_index(self.backlinks(arguments)).await),
             _ => None,
         };
         match outcome {
@@ -213,6 +213,22 @@ impl ToolSurface {
                 ))
             }
         }
+    }
+
+    /// Run one tool against an index that has caught up with the vault.
+    ///
+    /// Before the tool rather than inside each one, so no tool can forget. A vault
+    /// that cannot be listed fails the call: an answer from an index of unknown
+    /// age is the plausible wrong answer this server exists to avoid.
+    async fn on_fresh_index<F>(&self, work: F) -> Audited
+    where
+        F: Future<Output = Result<Audited, BasesError>>,
+    {
+        attempt(async {
+            self.resolver.freshen().await?;
+            work.await
+        })
+        .await
     }
 
     /// Write one record for one call.
@@ -337,13 +353,20 @@ impl ToolSurface {
                 },
             )
             .await?;
+        // The note was read, so this is a success; a region that would not render
+        // makes it a partial one. See `Health`.
+        let health = if note.regions.iter().any(|region| region.error.is_some()) {
+            Health::PartialWithErrors
+        } else {
+            Health::Ok
+        };
         let payload = json!({
             "path": note.path,
             "raw": note.raw,
             "content": note.content,
             "base_hash": note.base_hash,
             "regions": note.regions.iter().map(fence_provenance).collect::<Vec<_>>(),
-            "health": Health::Ok.as_str(),
+            "health": health.as_str(),
         });
         // `raw: true` returns the stored text untouched, so the Projection
         // warning would be telling the agent to do something it deliberately did
@@ -910,6 +933,9 @@ pub fn tool_definitions() -> Vec<Tool> {
                  lists that provenance -- one entry per base region, in document order. Each \
                  embedded base binds `this` to the note it lives in, so no host note has to be \
                  supplied here.\n",
+                "A base that cannot be rendered says why in its own fence and as `error` in \
+                 `regions`, and `health` is then `partial-with-errors`. The rest of the note is \
+                 unaffected.\n",
                 "This Projection is NEVER written back to disk. Obsidian treats a `base` fence \
                  as live YAML and would reject rendered markdown inside one. To edit a note, read \
                  it with raw=true, edit THAT, and send it to write_note.\n",

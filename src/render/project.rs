@@ -17,11 +17,13 @@
 //! parser is how a note gets written back with one of its regions silently
 //! dropped.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::Serialize;
 
-use crate::note::{ParsedNote, Segment, fence_attrs, is_base_region, parse_note_with_embeds};
+use crate::note::{
+    ParsedNote, Segment, escape_attr, fence_attrs, is_base_region, parse_note_with_embeds,
+};
 
 /// The fence language for a rendered base. Deliberately not `base`.
 ///
@@ -55,6 +57,12 @@ pub struct FenceProvenance {
     /// Rows the view resolved to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<usize>,
+    /// Why the region could not be rendered, when it could not.
+    ///
+    /// For `get_note`'s `regions` only. The fence says so in its body, and an
+    /// info string is no place for a sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl FenceProvenance {
@@ -81,6 +89,11 @@ impl FenceProvenance {
         self.rows = Some(rows);
         self
     }
+
+    pub fn with_error(mut self, error: impl Into<String>) -> Self {
+        self.error = Some(error.into());
+        self
+    }
 }
 
 /// The rendered body that stands in for one Base region.
@@ -90,14 +103,6 @@ pub struct RenderedRegion {
     /// newline; [`project`] adds it.
     pub text: String,
     pub provenance: FenceProvenance,
-}
-
-/// Escape a value for the quoted attribute form of a fence info string.
-///
-/// Backslash first: escaping the quote first would double-escape the backslash
-/// that escaping the quote introduced.
-fn escape_attr(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Build the fence info string, e.g. `base-rendered path="T.base" view="All"`.
@@ -127,7 +132,8 @@ pub fn fence_info(provenance: &FenceProvenance) -> String {
 /// zero: a count nobody can read is worse than no count.
 pub fn parse_fence_info(info: &str) -> Option<FenceProvenance> {
     let trimmed = info.trim();
-    if !trimmed.starts_with(RENDER_FENCE) {
+    // The whole first token: `base-renderedish` is somebody else's language.
+    if trimmed.split_whitespace().next() != Some(RENDER_FENCE) {
         return None;
     }
     let mut out = FenceProvenance::new();
@@ -145,11 +151,23 @@ pub fn parse_fence_info(info: &str) -> Option<FenceProvenance> {
     Some(out)
 }
 
+/// Wrap a rendered body in a fence carrying its provenance.
+///
+/// The fence is one backtick longer than any run in the body. A cell can hold
+/// `` ``` `` -- a property is arbitrary text, and a newline in one splits the row
+/// -- and a fence of the same length would end there, leaving the remaining rows
+/// as prose that `write_note` would write to disk.
 pub fn wrap_in_fence(body: &str, provenance: &FenceProvenance) -> RenderedRegion {
+    let longest = body
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let ticks = "`".repeat(3.max(longest + 1));
     let text = [
-        format!("```{}", fence_info(provenance)),
+        format!("{ticks}{}", fence_info(provenance)),
         body.trim_end_matches('\n').to_string(),
-        "```".to_string(),
+        ticks,
     ]
     .join("\n");
     RenderedRegion {
@@ -306,56 +324,7 @@ pub fn reconcile_note(note_path: &str, original: &str, edited: &str) -> Reconcil
     let original_regions = base_regions(&before);
     let edited_regions = base_regions(&after);
 
-    // Each edited region paired with the ORIGINAL region it replaced, and the
-    // originals claimed so far.
-    let mut pairs: BTreeMap<usize, &str> = BTreeMap::new();
-    let mut claimed: BTreeSet<usize> = BTreeSet::new();
-
-    // First pass, by position: an embed and a live fence are identified by their
-    // own text, so two of them at the same index are the same region.
-    for (index, region) in edited_regions.iter().enumerate() {
-        let Some(original_region) = original_regions.get(index) else {
-            continue;
-        };
-        if !same_region(region, original_region) {
-            continue;
-        }
-        pairs.insert(index, &original[original_region.start..original_region.end]);
-        claimed.insert(index);
-    }
-
-    // Second pass, by Base path: a rendered fence whose position shifted is
-    // matched on the `path=` attribute in its info string. That attribute is the
-    // ONLY link back to the region it came from -- the fence body is rendered
-    // rows, not YAML -- so matching on position alone would mispair a note whose
-    // regions were reordered, and would restore one region's text into another's
-    // place.
-    for (index, region) in edited_regions.iter().enumerate() {
-        if pairs.contains_key(&index) || !region.rendered {
-            continue;
-        }
-        let Some(path) = region.base_path.as_deref() else {
-            continue;
-        };
-        let hit = original_regions
-            .iter()
-            .enumerate()
-            .find(|(other, candidate)| {
-                !claimed.contains(other) && candidate.base_path.as_deref() == Some(path)
-            });
-        let Some((other, hit_ref)) = hit else {
-            continue;
-        };
-        pairs.insert(index, &original[hit_ref.start..hit_ref.end]);
-        claimed.insert(other);
-    }
-
-    let missing: Vec<&BaseRegionRef> = original_regions
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !claimed.contains(index))
-        .map(|(_, region)| region)
-        .collect();
+    let pairs = pair_regions(original, &original_regions, edited, &edited_regions);
 
     // Rebuild: walk the edited segments, restore the paired regions, and drop
     // anything the agent added.
@@ -370,8 +339,10 @@ pub fn reconcile_note(note_path: &str, original: &str, edited: &str) -> Reconcil
     let mut out = String::new();
     let mut regions = edited_regions.iter();
     // Missing regions still to emit, ascending by original index.
-    let mut pending: std::collections::VecDeque<&BaseRegionRef> = missing.into();
-    pending.make_contiguous().sort_by_key(|region| region.index);
+    let mut pending: VecDeque<&BaseRegionRef> = original_regions
+        .iter()
+        .filter(|region| !pairs.values().any(|&paired| paired == region.index))
+        .collect();
 
     // `push_line` is the only place this reconciliation GENERATES bytes rather
     // than copying them, so it is the only place a line ending can be invented —
@@ -387,18 +358,7 @@ pub fn reconcile_note(note_path: &str, original: &str, edited: &str) -> Reconcil
             continue;
         }
         let region = regions.next().expect("every Base region has a ref");
-        // Anything the agent deleted that belongs BEFORE this region goes back
-        // first, so the original ordering survives.
-        while let Some(earlier) = pending.front() {
-            if earlier.index >= region.index {
-                break;
-            }
-            let earlier = pending.pop_front().expect("front was just read");
-            push_line(&mut out, &original[earlier.start..earlier.end]);
-            refused.push(removal_refusal(earlier));
-            removed_any = true;
-        }
-        let Some(original_raw) = pairs.get(&region.index) else {
+        let Some(&paired) = pairs.get(&region.index) else {
             refused.push(RefusedRegion {
                 index: region.index,
                 base_path: embed_base_path(segment),
@@ -409,8 +369,19 @@ pub fn reconcile_note(note_path: &str, original: &str, edited: &str) -> Reconcil
             });
             continue;
         };
+        // Anything the agent deleted that belongs BEFORE this region goes back
+        // first, so the original ordering survives. "Before" is a question about
+        // the ORIGINAL note, so it is the paired region's index that answers it:
+        // this region's own index has already moved up past whatever was deleted.
+        while let Some(earlier) = pending.pop_front_if(|earlier| earlier.index < paired) {
+            push_line(&mut out, &original[earlier.start..earlier.end]);
+            refused.push(removal_refusal(earlier));
+            removed_any = true;
+        }
+        let original_region = &original_regions[paired];
+        let original_raw = &original[original_region.start..original_region.end];
         // A rendered fence is replaced SILENTLY. See `docs/divergences.md` D6.
-        if !segment.is_rendered() && *original_raw != segment.raw() {
+        if !segment.is_rendered() && original_raw != segment.raw() {
             refused.push(RefusedRegion {
                 index: region.index,
                 base_path: embed_base_path(segment),
@@ -473,18 +444,81 @@ fn push_line(out: &mut String, line: &str) {
     out.push('\n');
 }
 
+/// Which original region each edited one replaces, by index.
+///
+/// The rules run from the strongest evidence to the weakest, and each one looks
+/// at the same position before it looks anywhere else. Every edited region gets
+/// a chance at a rule before any of them falls to the next, so a region with
+/// weak evidence can never take the original a later one names exactly.
+///
+///  1. A live region whose text is untouched is the region with that text.
+///  2. A rendered fence names its Base and its view on its info string.
+///  3. The view on a fence is not always the region's own -- a caller may have
+///     asked `get_note` for another -- so the Base alone is next.
+///  4. A rendered INLINE base has no Base to name. All it can say is that it came
+///     from one of the note's inline regions.
+///  5. An EDITED live region is identified by its position, or not at all.
+///
+/// An original is claimed once, so duplicating a fence cannot restore the same
+/// region twice and lose another.
+fn pair_regions(
+    original: &str,
+    originals: &[BaseRegionRef],
+    edited: &str,
+    edits: &[BaseRegionRef],
+) -> BTreeMap<usize, usize> {
+    let untouched = |edit: &BaseRegionRef, candidate: &BaseRegionRef| {
+        edited[edit.start..edit.end] == original[candidate.start..candidate.end]
+    };
+    let same_base = |edit: &BaseRegionRef, candidate: &BaseRegionRef| {
+        edit.rendered && edit.base_path.is_some() && edit.base_path == candidate.base_path
+    };
+    let same_view = |edit: &BaseRegionRef, candidate: &BaseRegionRef| {
+        same_base(edit, candidate) && edit.view_name == candidate.view_name
+    };
+    let inline = |edit: &BaseRegionRef, candidate: &BaseRegionRef| {
+        edit.rendered && edit.base_path.is_none() && candidate.base_path.is_none()
+    };
+    let edited_in_place = |edit: &BaseRegionRef, candidate: &BaseRegionRef| {
+        edit.index == candidate.index && same_region(edit, candidate)
+    };
+    type Rule<'a> = &'a dyn Fn(&BaseRegionRef, &BaseRegionRef) -> bool;
+    let rules: [Rule<'_>; 5] = [
+        &untouched,
+        &same_view,
+        &same_base,
+        &inline,
+        &edited_in_place,
+    ];
+
+    let mut pairs: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut claimed: BTreeSet<usize> = BTreeSet::new();
+    for rule in rules {
+        for in_place in [true, false] {
+            for edit in edits {
+                if pairs.contains_key(&edit.index) {
+                    continue;
+                }
+                let hit = originals.iter().find(|candidate| {
+                    (!in_place || candidate.index == edit.index)
+                        && !claimed.contains(&candidate.index)
+                        && rule(edit, candidate)
+                });
+                if let Some(hit) = hit {
+                    pairs.insert(edit.index, hit.index);
+                    claimed.insert(hit.index);
+                }
+            }
+        }
+    }
+    pairs
+}
+
 /// Do two regions name the same thing?
 ///
 /// The Base has to match when both sides name one, and the pinned view has to
 /// match either way -- `![[T.base#All]]` and `![[T.base#ByPriority]]` are two
 /// different regions of the same file.
-///
-/// Two INLINE regions with no Base behind them are the awkward case. A live
-/// fence carries its YAML and a rendered fence carries no path, so the YAML
-/// check cannot pair them and neither can the path check in the second pass: it
-/// needs a `path=` attribute that an inline region never has. Position plus the
-/// pinned view is the only identity left, and it is enough -- the region either
-/// came from exactly here or it did not come from this note at all.
 fn same_region(edited: &BaseRegionRef, original: &BaseRegionRef) -> bool {
     if edited.view_name != original.view_name {
         return false;

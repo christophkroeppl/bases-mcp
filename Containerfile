@@ -71,6 +71,12 @@ COPY --from=build /build/target/release/bases-mcp /usr/local/bin/bases-mcp
 # repository). A repository that leaves the uid to the base image gives the
 # host a different number to pin on every base image it rebuilds.
 RUN useradd --system --uid 1000 --no-create-home --shell /usr/sbin/nologin bases-mcp
+
+# The mount point of the audit trail (see compose.yaml). A fresh named volume
+# takes the ownership of the directory it is mounted over, so without this one the
+# volume belongs to root, the trail cannot be opened, and the server refuses to
+# start.
+RUN install -d -o bases-mcp -g "$(id -g bases-mcp)" -m 0700 /var/log/bases-mcp
 USER bases-mcp
 
 # The transport is chosen by the command, not the image: the same binary serves

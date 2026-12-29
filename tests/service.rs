@@ -1964,7 +1964,7 @@ fn stringified_renders_the_shapes_obsidian_stringifies() {
     );
 
     let duration = BasesValue::Duration(Duration::from_millis(86_400_000));
-    assert_eq!(stringified(Some(&duration)).as_deref(), Some("1 day"));
+    assert_eq!(stringified(Some(&duration)).as_deref(), Some("a day"));
 }
 
 #[test]

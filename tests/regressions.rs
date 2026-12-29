@@ -1,0 +1,408 @@
+//! Defects found reviewing `develop`, each pinned end to end.
+//!
+//! These run a real `.base` over a real directory rather than calling one
+//! module, because most of them lived BETWEEN modules: a parser that was right
+//! about a tree the lexer had cut wrongly, an index that was right about a file
+//! that had since changed. Expected values marked "measured" were read off
+//! Obsidian 1.16.2; `docs/divergences.md` has the table.
+
+mod common;
+
+use std::fs;
+use std::sync::Arc;
+
+use bases_mcp::base::{QueryOptions, QueryResult};
+use bases_mcp::error::Result;
+use bases_mcp::service::{NoteOptions, Resolver};
+use common::futures_block_on as run;
+use tempfile::TempDir;
+
+/// A vault holding exactly these files.
+fn vault(files: &[(&str, &str)]) -> (TempDir, Arc<Resolver>) {
+    let dir = TempDir::new().expect("a temp dir is writable");
+    for (path, text) in files {
+        put(&dir, path, text);
+    }
+    let resolver = run(Resolver::open_dir(dir.path())).expect("the vault opens");
+    (dir, Arc::new(resolver))
+}
+
+fn put(dir: &TempDir, path: &str, text: &str) {
+    let at = dir.path().join(path);
+    fs::create_dir_all(at.parent().expect("a file has a parent")).expect("a directory");
+    fs::write(at, text).expect("a file");
+}
+
+fn on_disk(dir: &TempDir, path: &str) -> String {
+    fs::read_to_string(dir.path().join(path)).expect("the file is there")
+}
+
+fn query(resolver: &Resolver, context: Option<&str>) -> Result<QueryResult> {
+    let options = QueryOptions {
+        context: context.map(str::to_string),
+        view: None,
+    };
+    run(resolver.query("T.base", &options))
+}
+
+fn names(result: &QueryResult) -> Vec<&str> {
+    result.rows.iter().map(|row| row.path.as_str()).collect()
+}
+
+/// One expression's value over an empty note, as text; `None` is null.
+fn value(expression: &str) -> Result<Option<String>> {
+    let quoted = expression.replace('\'', "''");
+    let base = format!(
+        "formulas:\n  x: '{quoted}'\nviews:\n  - type: table\n    name: V\n    order: [formula.x]\n"
+    );
+    let (_dir, resolver) = vault(&[("T.base", &base), ("N.md", "")]);
+    let result = query(&resolver, None)?;
+    Ok(bases_mcp::service::stringified(
+        result.rows[0].values.get("formula.x"),
+    ))
+}
+
+fn text(expression: &str) -> Option<String> {
+    value(expression).unwrap_or_else(|error| panic!("{expression}: {}", error.message()))
+}
+
+#[test]
+fn expressions_answer_what_obsidian_answers() {
+    // Every row measured.
+    for (expression, expected) in [
+        ("10 - 3 - 2", Some("5")),
+        ("100 / 10 / 5", Some("2")),
+        ("!null", None),
+        ("-null", None),
+        ("null + 1", None),
+        (r#""x" + null"#, Some("x")),
+        (r#"null || "b""#, Some("true")),
+        (r#""abc"[-1]"#, None),
+        (r#""abc"[1.5]"#, Some("b")),
+        ("[1] == [\"a\"]", Some("false")),
+        ("[1, [2]] == [1, [2]]", Some("true")),
+        (r#""abc".replace("", "-")"#, Some("abc")),
+        (r#""aXbX".replace("X", "-")"#, Some("a-b-")),
+        (r#""aXbX".replace(/X/, "-")"#, Some("a-bX")),
+        (r#""aXbX".replace(/(X)/g, "<$1>")"#, Some("a<X>b<X>")),
+        (r#"/a\|b/.matches("a")"#, Some("false")),
+        (r#"/a|b/.matches("a")"#, Some("true")),
+        ("(-2.5).round()", Some("-2")),
+        (
+            r#"(date("2026-03-31") - "1M").format("YYYY-MM-DD")"#,
+            Some("2026-03-03"),
+        ),
+        (
+            r#"(date("2024-02-29") + "1y").format("YYYY-MM-DD")"#,
+            Some("2025-03-01"),
+        ),
+        (
+            r#"[3, "b", 1, null, "a"].sort().map(value + "").join(",")"#,
+            Some("1,3,a,b,"),
+        ),
+    ] {
+        assert_eq!(text(expression).as_deref(), expected, "{expression}");
+    }
+}
+
+#[test]
+fn no_expression_can_end_the_process() {
+    // Each of these panicked, overflowed the stack, or never returned. An answer
+    // and a refusal are both fine; the assertion is that there is one.
+    let deep = format!("{}1", "1 + ".repeat(20_000));
+    let calls = format!("\"a\"{}", ".trim()".repeat(20_000));
+    let nested = format!("{}1{}", "(".repeat(20_000), ")".repeat(20_000));
+    let doubling = format!(
+        "[1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2].reduce(acc + acc, \"{}\")",
+        "x".repeat(64)
+    );
+    for expression in [
+        r#""\é""#,
+        r#""\日""#,
+        "/\\é/",
+        "(1).toFixed(1000)",
+        "(1).toFixed(-1)",
+        r#""a".repeat(1e18)"#,
+        r#"duration("99999999999999999999d")"#,
+        r#"date("2026-01-01") + "999999999y""#,
+        r#"date("2026-01-01é10:00")"#,
+        r#"date("9999999999999-01-01")"#,
+        "date(1e300)",
+        &deep,
+        &calls,
+        &nested,
+        &doubling,
+    ] {
+        let shown: String = expression.chars().take(40).collect();
+        if let Err(error) = value(expression) {
+            assert!(!error.message().is_empty(), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_sort_over_mixed_values_is_total_and_keeps_nulls_last() {
+    // The old comparator contradicted itself across kinds, and `sort_by` panics
+    // on an order that is not total once there are enough rows to notice.
+    let kinds = [
+        "1",
+        "true",
+        "abc",
+        "2024-01-01",
+        "[1, 2]",
+        "",
+        "'[[N]]'",
+        "-3.5",
+    ];
+    let mut files = vec![(
+        "T.base".to_string(),
+        "views:\n  - type: table\n    name: V\n    order: [file.name, k]\n    sort:\n      - property: k\n        direction: DESC\n"
+            .to_string(),
+    )];
+    for n in 0..200 {
+        let kind = kinds[(n * 7) % kinds.len()];
+        files.push((format!("n{n:03}.md"), format!("---\nk: {kind}\n---\n")));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let (_dir, resolver) = vault(&files);
+    let result = query(&resolver, None).expect("a mixed column sorts");
+    let null: Vec<bool> = result
+        .rows
+        .iter()
+        .map(|row| {
+            matches!(
+                row.values.get("note.k"),
+                None | Some(bases_mcp::value::BasesValue::Null)
+            )
+        })
+        .collect();
+    let first = null.iter().position(|&is| is).unwrap_or(null.len());
+    // The Base is not a row's worth of null, and every null sits after every value
+    // in either direction. Measured.
+    assert!(
+        null[first..].iter().filter(|&&is| !is).count() == 0,
+        "{null:?}"
+    );
+    assert_eq!(null.iter().filter(|&&is| is).count(), null.len() - first);
+}
+
+#[test]
+fn a_group_keeps_the_order_the_view_sorted_into() {
+    let base = "filters: 'file.ext == \"md\"'\nviews:\n  - type: table\n    name: V\n    order: [file.name]\n    groupBy: {property: g}\n    sort:\n      - {property: n, direction: DESC}\n";
+    let (_dir, resolver) = vault(&[
+        ("T.base", base),
+        ("a.md", "---\ng: x\nn: 1\n---\n"),
+        ("b.md", "---\ng: x\nn: 3\n---\n"),
+        ("c.md", "---\ng: x\nn: 2\n---\n"),
+    ]);
+    let result = query(&resolver, None).expect("resolves");
+    let group = &result.groups.as_ref().expect("grouped")[0];
+    let paths: Vec<&str> = group.rows.iter().map(|row| row.path.as_str()).collect();
+    assert_eq!(paths, ["b.md", "c.md", "a.md"]);
+}
+
+#[test]
+fn a_property_id_is_a_key_and_not_an_expression() {
+    // `due-date` was parsed as a subtraction and rendered blank.
+    let base = "filters: 'file.ext == \"md\"'\nviews:\n  - type: table\n    name: V\n    order: [due-date, note.two words]\n    sort:\n      - {property: due-date, direction: DESC}\n";
+    let (_dir, resolver) = vault(&[
+        ("T.base", base),
+        ("a.md", "---\ndue-date: 1\ntwo words: yes!\n---\n"),
+        ("b.md", "---\ndue-date: 2\n---\n"),
+    ]);
+    let result = query(&resolver, None).expect("resolves");
+    assert_eq!(names(&result), ["b.md", "a.md"]);
+    assert_eq!(
+        result.rows[1].values["note.two words"].to_display_string(),
+        "yes!"
+    );
+}
+
+#[test]
+fn a_formula_named_in_a_string_or_a_property_is_not_a_dependency() {
+    // Both were read as references, so two harmless formulas were a cycle.
+    let base = "formulas:\n  status: 'note.status + \"formula.other\"'\n  other: 'formula.status + \"!\"'\nfilters: 'file.ext == \"md\"'\nviews:\n  - type: table\n    name: V\n    order: [formula.other]\n";
+    let (_dir, resolver) = vault(&[("T.base", base), ("a.md", "---\nstatus: ok\n---\n")]);
+    let result = query(&resolver, None).expect("there is no cycle here");
+    assert_eq!(
+        result.rows[0].values["formula.other"].to_display_string(),
+        "okformula.other!"
+    );
+}
+
+#[test]
+fn a_real_formula_cycle_is_refused_however_it_is_spelled() {
+    let base = "formulas:\n  a: 'formula[\"b\"]'\n  b: '[1].map(formula.a)'\nviews:\n  - type: table\n    name: V\n    order: [formula.a]\n";
+    let (_dir, resolver) = vault(&[("T.base", base), ("a.md", "")]);
+    assert!(query(&resolver, None).is_err());
+}
+
+#[test]
+fn this_is_refused_without_a_host_even_where_no_row_would_reach_it() {
+    // Evaluated lazily, the refusal depended on the data: a vault where the left
+    // side was always false answered with no rows and no complaint.
+    let base =
+        "filters: 'false && this.file.name == \"x\"'\nviews:\n  - type: table\n    name: V\n";
+    let (_dir, resolver) = vault(&[("T.base", base), ("a.md", "")]);
+    let error = query(&resolver, None).expect_err("`this` has nothing to bind to");
+    assert!(error.message().contains("this"), "{}", error.message());
+    assert!(query(&resolver, Some("a.md")).is_ok());
+}
+
+#[test]
+fn a_note_edited_or_added_behind_the_server_is_seen() {
+    let base = "filters: 'status == \"open\"'\nviews:\n  - type: table\n    name: V\n";
+    let (dir, resolver) = vault(&[("T.base", base), ("a.md", "---\nstatus: shut\n---\n")]);
+    assert!(names(&query(&resolver, None).expect("resolves")).is_empty());
+
+    put(&dir, "a.md", "---\nstatus: open\n---\n");
+    put(&dir, "sub/b.md", "---\nstatus: open\n---\n");
+    resolver.vault().mark_stale();
+    run(resolver.freshen()).expect("the index refreshes");
+    assert_eq!(
+        names(&query(&resolver, None).expect("resolves")),
+        ["a.md", "sub/b.md"]
+    );
+}
+
+#[test]
+fn an_embedded_base_in_a_folder_is_found_by_its_name() {
+    let base = "filters: 'file.name == \"Host\"'\nviews:\n  - type: list\n    name: V\n";
+    let (_dir, resolver) = vault(&[
+        ("Bases/T.base", base),
+        ("Host.md", "before\n\n![[T.base]]\n\nafter\n"),
+    ]);
+    let note = run(resolver.read_note("Host.md", NoteOptions::projection())).expect("reads");
+    assert!(note.content.contains("- Host"), "{}", note.content);
+}
+
+#[test]
+fn one_broken_region_does_not_hide_the_note_around_it() {
+    let good = "views:\n  - type: list\n    name: V\n";
+    let host = "before\n\n![[Gone.base]]\n\nbetween\n\n![[T.base]]\n\nafter\n";
+    let (dir, resolver) = vault(&[("T.base", good), ("Host.md", host)]);
+    let note = run(resolver.read_note("Host.md", NoteOptions::projection())).expect("reads");
+    for expected in ["before", "Gone.base", "between", "- Host", "after"] {
+        assert!(
+            note.content.contains(expected),
+            "{expected}: {}",
+            note.content
+        );
+    }
+    assert!(note.regions[0].error.is_some());
+    assert!(note.regions[1].error.is_none());
+
+    // And the Projection still goes home byte for byte.
+    let written = run(resolver.write_note("Host.md", &note.content, Some(&note.base_hash)))
+        .expect("a Projection round-trips");
+    assert!(written.refused.is_empty());
+    assert_eq!(on_disk(&dir, "Host.md"), host);
+}
+
+#[test]
+fn a_projection_and_its_hash_describe_the_same_bytes() {
+    // The Projection came from the index and the hash from the disk, so an edit
+    // of the stale text passed the check that exists to stop it.
+    let (dir, resolver) = vault(&[("N.md", "old\n")]);
+    put(&dir, "N.md", "newer prose\n");
+    let note = run(resolver.read_note("N.md", NoteOptions::projection())).expect("reads");
+    assert_eq!(note.content, "newer prose\n");
+}
+
+#[test]
+fn a_crlf_edit_is_stored_as_lf() {
+    let (dir, resolver) = vault(&[("N.md", "a\nb\n")]);
+    run(resolver.write_note("N.md", "a\r\nb\r\nc\r\n", None)).expect("writes");
+    assert_eq!(on_disk(&dir, "N.md"), "a\nb\nc\n");
+}
+
+#[test]
+fn creating_a_note_never_replaces_one_the_index_has_not_seen() {
+    let (dir, resolver) = vault(&[("N.md", "")]);
+    put(&dir, "New.md", "written by a person\n");
+    assert!(run(resolver.create_note("New.md", "ours\n")).is_err());
+    assert_eq!(on_disk(&dir, "New.md"), "written by a person\n");
+}
+
+#[test]
+fn a_write_leaves_no_temporary_file_and_keeps_the_mode() {
+    let (dir, resolver) = vault(&[("N.md", "a\n")]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path().join("N.md"), fs::Permissions::from_mode(0o640))
+            .expect("a mode");
+    }
+    run(resolver.write_note("N.md", "b\n", None)).expect("writes");
+    run(resolver.create_note("sub/M.md", "c\n")).expect("creates");
+    let mut left: Vec<String> = fs::read_dir(dir.path())
+        .expect("a directory")
+        .chain(fs::read_dir(dir.path().join("sub")).expect("a directory"))
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    left.sort();
+    assert_eq!(left, ["M.md", "N.md", "sub"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.path().join("N.md"))
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o640);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_write_through_a_symlink_creates_nothing_outside_the_vault() {
+    // The directories were made before the containment check that refused them.
+    let outside = TempDir::new().expect("a temp dir");
+    let (dir, resolver) = vault(&[("N.md", "")]);
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).expect("a symlink");
+    assert!(run(resolver.create_note("link/deep/New.md", "x\n")).is_err());
+    assert_eq!(
+        fs::read_dir(outside.path()).expect("a directory").count(),
+        0
+    );
+}
+
+#[test]
+fn of_two_writes_from_one_read_exactly_one_lands() {
+    // Both passed the hash check before either wrote, and the first was lost with
+    // both reported as a success.
+    for _ in 0..20 {
+        let (dir, resolver) = vault(&[("N.md", "start\n")]);
+        let hash = run(resolver.read_note("N.md", NoteOptions::raw()))
+            .expect("reads")
+            .base_hash;
+        let landed: Vec<&str> = std::thread::scope(|scope| {
+            let writers: Vec<_> = ["one\n", "two\n"]
+                .into_iter()
+                .map(|text| {
+                    let (resolver, hash) = (&resolver, &hash);
+                    scope.spawn(move || {
+                        run(resolver.write_note("N.md", text, Some(hash)))
+                            .is_ok()
+                            .then_some(text)
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .filter_map(|writer| writer.join().expect("no writer panics"))
+                .collect()
+        });
+        assert_eq!(landed.len(), 1);
+        assert_eq!(on_disk(&dir, "N.md"), landed[0]);
+    }
+}

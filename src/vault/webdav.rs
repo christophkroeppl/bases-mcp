@@ -41,7 +41,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone};
 use crate::error::{BasesError, Result};
 use crate::vault::fs::content_hash;
 use crate::vault::source::{
-    FileStat, SourceKind, VaultSource, is_indexable, normalise_line_endings,
+    FileStat, SourceKind, VaultSource, already_exists, is_indexable, normalise_line_endings,
 };
 
 /// The media type a `PROPFIND` request body is sent as.
@@ -256,6 +256,10 @@ pub trait WebdavTransport: Send + Sync {
     async fn send(&self, request: DavRequest) -> Result<DavResponse>;
 }
 
+/// The largest body this client will hold. A note is kilobytes and the listing of
+/// a large folder is a few megabytes.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 /// The transport that actually speaks HTTP, via `reqwest`.
 pub struct HttpTransport {
     client: reqwest::Client,
@@ -296,14 +300,26 @@ impl WebdavTransport for HttpTransport {
         let response = builder
             .send()
             .await
-            .map_err(|e| BasesError::new(e.to_string()))?;
+            // Without the URL, which `WebdavError` promises never to print.
+            .map_err(|e| BasesError::new(e.without_url().to_string()))?;
         let status = response.status();
         let status_text = status.canonical_reason().unwrap_or_default().to_string();
-        let body = response
-            .bytes()
+        // Read in pieces and counted, so a server cannot make this process hold a
+        // body of any size it likes.
+        let mut response = response;
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| BasesError::new(e.to_string()))?
-            .to_vec();
+            .map_err(|e| BasesError::new(e.without_url().to_string()))?
+        {
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(BasesError::new(format!(
+                    "the response is larger than {MAX_RESPONSE_BYTES} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(DavResponse {
             status: status.as_u16(),
             status_text,
@@ -678,7 +694,17 @@ fn decode_segment(segment: &str, origin: &str) -> Result<String> {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).map_err(|_| malformed_encoding(origin))
+    let decoded = String::from_utf8(out).map_err(|_| malformed_encoding(origin))?;
+    // An encoded slash is not a separator on the wire and would become one here,
+    // which is how `..%2F..%2Fx` gets past a fold that runs per segment.
+    if decoded.contains('/') {
+        return Err(BasesError::new(format!(
+            "WebDAV path has an encoded slash inside one segment, so it cannot name a vault path: \
+             {origin}"
+        ))
+        .with_construct("webdav"));
+    }
+    Ok(decoded)
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -841,6 +867,12 @@ impl Multistatus {
                     walk.text(&decoded);
                     false
                 }
+                // `&amp;` arrives as an event of its own rather than inside the
+                // text around it. Dropping it would index `Q&A.md` as `QA.md`.
+                Event::GeneralRef(reference) => {
+                    walk.text(&resolve_reference(&reference)?);
+                    false
+                }
                 Event::CData(text) => {
                     walk.text(&String::from_utf8_lossy(text.as_ref()));
                     false
@@ -854,6 +886,24 @@ impl Multistatus {
             }
         }
     }
+}
+
+/// The text an entity or character reference stands for.
+///
+/// XML's five entities and numeric references. Anything else would need a DTD,
+/// which no `PROPFIND` answer has, so it is refused rather than dropped.
+fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> Result<String> {
+    let malformed = || {
+        BasesError::new("WebDAV PROPFIND returned XML with a reference this client cannot resolve.")
+            .with_construct("webdav")
+    };
+    if let Some(c) = reference.resolve_char_ref().map_err(|_| malformed())? {
+        return Ok(c.to_string());
+    }
+    let name = reference.decode().map_err(|_| malformed())?;
+    quick_xml::escape::resolve_predefined_entity(&name)
+        .map(str::to_string)
+        .ok_or_else(malformed)
 }
 
 /// The reader's mutable state, bundled into one value so the four event handlers
@@ -982,7 +1032,8 @@ impl DavReader {
             block.status = self.status_text.take();
         }
         if name == "href" {
-            self.response.href = self.href_text.take();
+            // A pretty-printed listing puts the href on a line of its own.
+            self.response.href = self.href_text.take().map(|href| href.trim().to_string());
         }
         if name == "propstat"
             && self.propstat.is_some()
@@ -1239,6 +1290,8 @@ pub struct DavRequestOptions {
     /// Whether the URL names a collection, which is what decides the trailing
     /// slash.
     pub collection: bool,
+    /// Ask the server to refuse with `412` when the resource already exists.
+    pub create_only: bool,
 }
 
 pub struct WebdavVaultOptions {
@@ -1300,6 +1353,9 @@ pub struct WebdavVaultSource {
     timeout: Duration,
     transport: Box<dyn WebdavTransport>,
     files: RwLock<Option<Vec<String>>>,
+    /// What the last listing said about each file. Answers `stat` without a
+    /// request per note, and tells the next listing which cached texts changed.
+    listed: RwLock<HashMap<String, DavResource>>,
     /// Note text, NORMALISED — the same string [`VaultSource::read_note`] returns.
     /// The equivalence suite reads this backend and the filesystem one through the
     /// same calls, so a cache that held raw bytes here and normalised bytes there
@@ -1389,6 +1445,7 @@ impl WebdavVaultSource {
             timeout: Duration::from_millis(options.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)),
             transport,
             files: RwLock::new(None),
+            listed: RwLock::new(HashMap::new()),
             text_cache: RwLock::new(HashMap::new()),
             hash_cache: RwLock::new(HashMap::new()),
         })
@@ -1413,6 +1470,7 @@ impl WebdavVaultSource {
     /// explicit decision rather than a side effect of asking.
     pub fn refresh(&self) {
         *self.files.write().unwrap() = None;
+        self.listed.write().unwrap().clear();
         self.text_cache.write().unwrap().clear();
         self.hash_cache.write().unwrap().clear();
     }
@@ -1437,7 +1495,12 @@ impl WebdavVaultSource {
     /// call hanging and nothing to report. Refusing the cycle costs one
     /// membership test and turns the worst outcome into a message naming the
     /// path.
-    async fn walk(&self, rel: &str, out: &mut Vec<String>, ancestors: &[String]) -> Result<()> {
+    async fn walk(
+        &self,
+        rel: &str,
+        out: &mut Vec<DavResource>,
+        ancestors: &[String],
+    ) -> Result<()> {
         for resource in self.children_of(rel).await? {
             if resource.is_collection {
                 if is_hidden_collection(&resource.path) {
@@ -1452,7 +1515,7 @@ impl WebdavVaultSource {
                 continue;
             }
             if is_indexable(&resource.path) {
-                out.push(resource.path);
+                out.push(resource);
             }
         }
         Ok(())
@@ -1531,6 +1594,9 @@ impl WebdavVaultSource {
         if let Some(depth) = options.depth {
             headers.push(("Depth".to_string(), depth.to_string()));
         }
+        if options.create_only {
+            headers.push(("If-None-Match".to_string(), "*".to_string()));
+        }
         // A body with no declared type is a PROPFIND request, and the only body
         // that arrives without one.
         let content_type = options.content_type.or(match &options.body {
@@ -1582,6 +1648,83 @@ impl WebdavVaultSource {
     }
 }
 
+/// Why a `PUT` did not end with our bytes on the server.
+enum PutError {
+    /// The server said no, so nothing was stored.
+    Refused(WebdavError),
+    /// The server said yes, and the read-back failed or disagreed.
+    Unverified(BasesError),
+}
+
+impl From<PutError> for BasesError {
+    fn from(error: PutError) -> Self {
+        match error {
+            PutError::Refused(refusal) => refusal.into(),
+            PutError::Unverified(error) => error,
+        }
+    }
+}
+
+impl WebdavVaultSource {
+    /// `PUT`, then read back and compare. See [`VaultSource::write_text`].
+    async fn put(
+        &self,
+        path: &str,
+        data: &str,
+        create_only: bool,
+    ) -> std::result::Result<(), PutError> {
+        self.send(
+            DavOperation::Write,
+            WebdavMethod::Put,
+            path,
+            DavRequestOptions {
+                body: Some(data.to_string()),
+                content_type: Some(TEXT_CONTENT_TYPE),
+                create_only,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(PutError::Refused)?;
+
+        // The resource changed whatever the read-back says, so nothing cached
+        // about it survives a failure below.
+        self.text_cache.write().unwrap().remove(path);
+        self.hash_cache.write().unwrap().remove(path);
+        *self.files.write().unwrap() = None;
+
+        let sent = content_hash(data);
+        // NOT normalised on either side, deliberately: this comparison is about
+        // what the server stored on the wire, which is a different question from
+        // what a read of this resource will return. Normalising here would accept a
+        // server that rewrote line endings on the way through.
+        let read_back = self
+            .fetch_text(DavOperation::Write, path)
+            .await
+            .map_err(PutError::Unverified)?;
+        let stored = content_hash(&read_back);
+        if stored != sent {
+            return Err(PutError::Unverified(
+                BasesError::new(format!(
+                    "WebDAV write: PUT \"{path}\" was accepted but the bytes read back are not \
+                     the bytes sent (wrote {sent}, read back {stored}). The server stored \
+                     something else, so the write is refused rather than reported as done."
+                ))
+                .with_construct("webdav"),
+            ));
+        }
+        // Only now, after the read-back agreed: a cache updated from an
+        // unverified write would report the requested bytes for a resource
+        // holding others. Normalised, because that is what the next
+        // [`VaultSource::read_note`] of this resource will hand back.
+        self.text_cache
+            .write()
+            .unwrap()
+            .insert(path.to_string(), normalise_line_endings(data));
+        Ok(())
+    }
+}
+
 /// The bytes a `Basic` credential is, in the one encoding that header allows.
 fn base64_encode(plain: String) -> String {
     use base64::Engine;
@@ -1598,11 +1741,37 @@ impl VaultSource for WebdavVaultSource {
         if let Some(files) = self.files.read().unwrap().clone() {
             return Ok(files);
         }
-        let mut out: Vec<String> = Vec::new();
-        self.walk("", &mut out, &[]).await?;
+        let mut found: Vec<DavResource> = Vec::new();
+        self.walk("", &mut found, &[]).await?;
+        let mut out: Vec<String> = found.iter().map(|file| file.path.clone()).collect();
         out.sort();
+        let listed: HashMap<String, DavResource> = found
+            .into_iter()
+            .map(|file| (file.path.clone(), file))
+            .collect();
+
+        let before = std::mem::replace(&mut *self.listed.write().unwrap(), listed.clone());
+        // A server that reports no modification time cannot vouch for a cached
+        // text, so there everything is re-read.
+        let unchanged = |path: &String| {
+            before
+                .get(path)
+                .is_some_and(|old| old.last_modified.is_some() && listed.get(path) == Some(old))
+        };
+        self.text_cache
+            .write()
+            .unwrap()
+            .retain(|path, _| unchanged(path));
+        self.hash_cache
+            .write()
+            .unwrap()
+            .retain(|path, _| unchanged(path));
         *self.files.write().unwrap() = Some(out.clone());
         Ok(out)
+    }
+
+    fn invalidate(&self) {
+        *self.files.write().unwrap() = None;
     }
 
     async fn read_note(&self, rel: &str) -> Result<String> {
@@ -1624,6 +1793,7 @@ impl VaultSource for WebdavVaultSource {
     async fn read_fresh(&self, rel: &str) -> Result<String> {
         let path = vault_relative_path(rel)?;
         let text = normalise_line_endings(&self.fetch_text(DavOperation::Read, &path).await?);
+        self.hash_cache.write().unwrap().remove(&path);
         self.text_cache.write().unwrap().insert(path, text.clone());
         Ok(text)
     }
@@ -1637,8 +1807,18 @@ impl VaultSource for WebdavVaultSource {
     /// the local clock would make the two backends agree on a value that never
     /// existed, so the instant is reported as sent and the equivalence suite
     /// avoids `file.mtime` and `file.ctime` because of it.
+    ///
+    /// Answered from the current listing when there is one, which already holds
+    /// both: asking again for every note doubled the requests an index costs.
     async fn stat(&self, rel: &str) -> Result<FileStat> {
         let path = vault_relative_path(rel)?;
+        if self.files.read().unwrap().is_some()
+            && let Some(listed) = self.listed.read().unwrap().get(&path)
+            && listed.size.is_some()
+            && listed.last_modified.is_some()
+        {
+            return stat_of(Some(listed), &path);
+        }
         let response = self
             .send(
                 DavOperation::Stat,
@@ -1731,43 +1911,24 @@ impl VaultSource for WebdavVaultSource {
     /// that wanted the collection made said so by calling `ensure_dir`.
     async fn write_text(&self, rel: &str, data: &str) -> Result<()> {
         let path = named_file(&vault_relative_path(rel)?)?.to_string();
-        self.send(
-            DavOperation::Write,
-            WebdavMethod::Put,
-            &path,
-            DavRequestOptions {
-                body: Some(data.to_string()),
-                content_type: Some(TEXT_CONTENT_TYPE),
-                ..Default::default()
-            },
-        )
-        .await?;
-
-        let sent = content_hash(data);
-        // NOT normalised on either side, deliberately: this comparison is about
-        // what the server stored on the wire, which is a different question from
-        // what a read of this resource will return. Normalising here would accept a
-        // server that rewrote line endings on the way through.
-        let stored = content_hash(&self.fetch_text(DavOperation::Write, &path).await?);
-        if stored != sent {
-            return Err(BasesError::new(format!(
-                "WebDAV write: PUT \"{path}\" was accepted but the bytes read back are not the \
-                 bytes sent (wrote {sent}, read back {stored}). The server stored something else, \
-                 so the write is refused rather than reported as done."
-            ))
-            .with_construct("webdav"));
-        }
-        // Only now, after the read-back agreed: a cache updated from an
-        // unverified write would report the requested bytes for a resource
-        // holding others. Normalised, because that is what the next
-        // [`VaultSource::read_note`] of this resource will hand back.
-        self.text_cache
-            .write()
-            .unwrap()
-            .insert(path.clone(), normalise_line_endings(data));
-        self.hash_cache.write().unwrap().remove(&path);
-        *self.files.write().unwrap() = None;
+        self.put(&path, data, false).await?;
         Ok(())
+    }
+
+    /// `If-None-Match: *` makes the SERVER refuse when the name is taken, which
+    /// is the only party that can. The check first is for a server that ignores
+    /// the header: there the gap stays open, and this narrows it to one request.
+    async fn write_new(&self, rel: &str, data: &str) -> Result<()> {
+        let path = named_file(&vault_relative_path(rel)?)?.to_string();
+        if self.exists(&path).await? {
+            return Err(already_exists(rel));
+        }
+        match self.put(&path, data, true).await {
+            Err(PutError::Refused(refusal)) if refusal.status == Some(412) => {
+                Err(already_exists(rel))
+            }
+            other => Ok(other?),
+        }
     }
 
     /// Create intermediate collections, tolerating the ones already there.

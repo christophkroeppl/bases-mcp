@@ -36,8 +36,20 @@ pub const NAME: &str = "bases-mcp";
 /// original's configuration testable at all.
 pub type Env = BTreeMap<String, String>;
 
+/// The process environment.
+///
+/// Lossy where a value is not UTF-8: `std::env::vars()` PANICS on one, so any
+/// unrelated variable could stop the server from starting. A mangled value of our
+/// own is still refused by the check that reads it, naming what it saw.
 pub fn process_env() -> Env {
-    std::env::vars().collect()
+    std::env::vars_os()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
 }
 
 /// The vault this process will serve for its whole life.

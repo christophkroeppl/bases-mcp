@@ -321,28 +321,39 @@ fn is_east_asian_wide(code: u32) -> bool {
 fn render_as_table(base: &BaseFile, result: &QueryResult) -> Result<String> {
     let columns = render_columns(base, &result.view);
 
-    if let Some(groups) = &result.groups {
+    // A grouped view with no rows has no groups, and still has columns: it falls
+    // through to the empty table an ungrouped view gets rather than to nothing.
+    if let Some(groups) = result.groups.as_ref().filter(|groups| !groups.is_empty()) {
         let mut out = String::new();
         for group in groups {
             out.push_str(&format!("**{}**\n\n", group.key));
-            out.push_str(&table_for(&columns, &group.rows, TableAlign::Left, None));
+            // Summarised per group, which is what Obsidian's own table shows.
+            out.push_str(&table_with_footer(&columns, &result.view, &group.rows)?);
             out.push_str("\n\n");
         }
         return Ok(one_trailing_newline(&out));
     }
+    table_with_footer(&columns, &result.view, &result.rows)
+}
 
+/// A left-aligned table, and its summaries footer when the view has one.
+fn table_with_footer(
+    columns: &[RenderColumn],
+    view: &BaseView,
+    rows: &[ResolvedRow],
+) -> Result<String> {
     // Measure the summaries footer together with the rows, so the footer lines up
     // under the table instead of being squeezed to its own narrower widths.
-    let cells = summary_cells(&columns, &result.view, &result.rows)?;
-    let widths = column_widths(&columns, &result.rows, cells.as_deref().unwrap_or(&[]));
+    let cells = summary_cells(columns, view, rows)?;
+    let widths = column_widths(columns, rows, cells.as_deref().unwrap_or(&[]));
 
-    let table = table_for(&columns, &result.rows, TableAlign::Left, Some(&widths));
+    let table = table_for(columns, rows, TableAlign::Left, Some(&widths));
     let Some(cells) = cells else {
         return Ok(table);
     };
     Ok(format!(
         "{table}\n\n{}",
-        summary_table(&columns, &cells, &widths)
+        summary_table(columns, &cells, &widths)
     ))
 }
 
@@ -511,8 +522,8 @@ fn summarise(spec: &str, values: &[&BasesValue]) -> Result<String> {
         "Checked" => checked.to_string(),
         "Unchecked" => unchecked.to_string(),
         "Count" => values.len().to_string(),
-        "Earliest" => boundary_time(values, f64::min),
-        "Latest" => boundary_time(values, f64::max),
+        "Earliest" => boundary_time(values, |candidate, best| candidate < best),
+        "Latest" => boundary_time(values, |candidate, best| candidate > best),
         // A custom summary expression over `values` is not supported yet.
         _ => {
             return Err(BasesError::new(format!(
@@ -538,26 +549,28 @@ fn reduce_numbers(numbers: &[f64], reduce: impl Fn(&[f64]) -> f64) -> String {
 /// Both are documented as date summaries, and both are overloaded onto whatever
 /// orderable values are present. A date-only summary keeps no time component
 /// because a summary of timestamps is unreadable at a glance.
-fn boundary_time(values: &[&BasesValue], pick: fn(f64, f64) -> f64) -> String {
-    let times: Vec<f64> = values
-        .iter()
-        .filter_map(|value| epoch_millis(value))
-        .collect();
-    let Some(first) = times.first() else {
-        return String::new();
-    };
-    let picked = times.iter().copied().fold(*first, pick);
-    let date = BasesDate::from_millis(picked as i64);
-    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
-}
-
-/// The epoch milliseconds of a date or a duration, and `None` for anything else.
-fn epoch_millis(value: &BasesValue) -> Option<f64> {
-    match value {
-        BasesValue::Date(date) => Some(date.millis() as f64),
-        BasesValue::Duration(duration) => Some(duration.millis as f64),
-        _ => None,
+///
+/// The winning date is printed as ITSELF rather than rebuilt from its timestamp:
+/// a rebuilt one is in UTC, so east of Greenwich the local midnight a date-only
+/// property holds came out as the day before.
+fn boundary_time(values: &[&BasesValue], beats: fn(i64, i64) -> bool) -> String {
+    let mut best: Option<BasesDate> = None;
+    for value in values {
+        let candidate = match value {
+            BasesValue::Date(date) => date.clone(),
+            BasesValue::Duration(duration) => BasesDate::from_millis(duration.millis),
+            _ => continue,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|best| beats(candidate.millis(), best.millis()))
+        {
+            best = Some(candidate);
+        }
     }
+    best.map_or_else(String::new, |date| {
+        format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+    })
 }
 
 /// The number a value contributes to a numeric summary, or `None` when it is
@@ -585,7 +598,9 @@ fn js_number(text: &str) -> Option<f64> {
     trimmed
         .parse::<f64>()
         .ok()
-        .filter(|number| !number.is_nan())
+        // Rust also reads `inf` and `nan`, which JavaScript does not; one property
+        // spelled "inf" would otherwise make the whole column infinite.
+        .filter(|number| number.is_finite())
 }
 
 /// Format a summary number, or `""` when there was nothing to summarise.
