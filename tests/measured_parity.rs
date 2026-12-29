@@ -778,6 +778,10 @@ fn list_aggregates_count_only_real_numbers() {
         // `unique` is strict: 1 and "1" differ, true is its own value, and the
         // two nulls collapse to one.
         ("[1,\"1\",true,1,null,null].unique().length", "4"),
+        (
+            "[date(\"2024-01-01\"),date(\"2024-01-01 00:00:00\"),date(\"2024-01-02\")].unique().length",
+            "2",
+        ),
         // Links dedupe by resolved target and subpath: ZzB and ZzB.md are one
         // place, ZzB#Sec another.
         (

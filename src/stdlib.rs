@@ -2170,6 +2170,7 @@ fn m_list_unique(
 #[derive(Default)]
 struct Seen<'a> {
     scalars: HashSet<(std::mem::Discriminant<BasesValue>, String)>,
+    dates: HashSet<&'a BasesDate>,
     places: HashSet<(String, String)>,
     resolved_targets: HashSet<&'a str>,
     unresolved_targets: HashSet<&'a str>,
@@ -2182,6 +2183,7 @@ impl<'a> Seen<'a> {
             BasesValue::Link {
                 target, resolved, ..
             } => return self.is_new_link(target, resolved, ctx),
+            BasesValue::Date(date) => return self.dates.insert(date),
             BasesValue::Null => String::new(),
             BasesValue::Bool(flag) => flag.to_string(),
             BasesValue::Number(number) if !number.is_nan() => format_number(*number),

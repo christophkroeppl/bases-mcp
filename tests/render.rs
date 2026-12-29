@@ -1334,7 +1334,7 @@ fn project_substitutes_every_region_and_leaves_the_prose_alone() {
     });
     assert_eq!(
         rendered,
-        "---\nstatus: active\n---\n\n## Tickets\n\n```base-rendered path=\"Tickets.base\"\n| rendered |\n```\n"
+        "---\nstatus: active\n---\n\n## Tickets\n\n```base-rendered path=\"Tickets.base\"\n| rendered |\n<!-- end of rows -->\n```\n"
     );
 }
 
@@ -1412,6 +1412,7 @@ the two hosts under `Projects/` do.
 | file name | priority |
 | --- | --- |
 | Root Ticket | 1 – high |
+<!-- end of rows -->
 ```
 
 ## Inline
@@ -1422,6 +1423,7 @@ binds `this` to the containing note, so this resolves identically.
 ```base-rendered context="Root Project.md"
 - Root Ticket
   - status: active
+<!-- end of rows -->
 ```
 "#;
 
@@ -2010,10 +2012,9 @@ fn a_line_lost_from_an_edited_projection_takes_no_other_line_with_it_unreported(
         if lines.is_empty() {
             continue;
         }
-        let deleted = lines.remove(below(lines.len()));
-        // Without its opening line a fence is text the agent wrote.
-        if deleted.contains("base-rendered") {
-            continue;
+        let mut deleted = vec![lines.remove(below(lines.len()))];
+        if below(3) == 0 && !lines.is_empty() {
+            deleted.push(lines.remove(below(lines.len())));
         }
         let prose: Vec<usize> = (0..lines.len())
             .filter(|&at| lines[at].starts_with("text "))
@@ -2025,6 +2026,11 @@ fn a_line_lost_from_an_edited_projection_takes_no_other_line_with_it_unreported(
         }
         if below(2) == 0 {
             lines.insert(below(lines.len() + 1), "| added");
+        }
+        if below(2) == 0 {
+            let fence = ["```", "````", "`````"][below(3)];
+            let at = below(lines.len() + 1);
+            lines.splice(at..at, [fence, "added", fence]);
         }
         let edited: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let result = reconcile_note("N.md", &note, &edited);
@@ -2043,7 +2049,7 @@ fn a_line_lost_from_an_edited_projection_takes_no_other_line_with_it_unreported(
                     left.remove(at);
                 }
                 None => assert!(
-                    line == deleted || line == changed,
+                    deleted.contains(&line) || line == changed,
                     "{line}\nnote:\n{note}\nedited:\n{edited}"
                 ),
             }

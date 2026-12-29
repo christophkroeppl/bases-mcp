@@ -23,6 +23,7 @@ use serde::Serialize;
 
 use crate::note::{
     ParsedNote, Segment, escape_attr, fence_attrs, is_base_region, parse_note_with_embeds,
+    serialise,
 };
 
 /// The fence language for a rendered base. Deliberately not `base`.
@@ -171,6 +172,44 @@ pub fn wrap_in_fence(body: &str, provenance: &FenceProvenance) -> RenderedRegion
     }
 }
 
+/// The most backticks on a Projection's fence, unless the rows need more. One line of
+/// the note sets the length of every fence, so without a bound a small note could ask
+/// for a very large Projection.
+const LONGEST_PROJECTED_FENCE: usize = 64;
+
+/// How long [`project`] makes its fences at least: longer than any the note has itself,
+/// so none of those can end one.
+fn projected_ticks(note: &ParsedNote) -> usize {
+    let longest = note
+        .segments
+        .iter()
+        .filter(|segment| !is_base_region(segment))
+        .flat_map(|segment| segment.raw().lines())
+        .map(|line| leading_ticks(Margin::IndentOrQuote.strip(line)))
+        .max()
+        .unwrap_or_default();
+    (longest + 1).min(LONGEST_PROJECTED_FENCE)
+}
+
+fn leading_ticks(line: &str) -> usize {
+    line.bytes().take_while(|&byte| byte == b'`').count()
+}
+
+/// The last line inside each fence of a Projection, one the note does not hold.
+///
+/// Backticks alone cannot say where the rows end. When a closing line is lost, the
+/// fence closes on the next line that would do, and takes the text in between along.
+/// The marker also gives away rows that were moved to where no fence is looked for.
+fn end_marker(note: &str) -> String {
+    let mut marker = "<!-- end of rows -->".to_string();
+    let mut number = 1;
+    while note.contains(&marker) {
+        number += 1;
+        marker = format!("<!-- end of rows {number} -->");
+    }
+    marker
+}
+
 fn longest_run(text: &str) -> usize {
     text.split(|c| c != '`')
         .map(str::len)
@@ -178,16 +217,14 @@ fn longest_run(text: &str) -> usize {
         .unwrap_or_default()
 }
 
-/// The same fence with at least `ticks` backticks, or `text` when it is not one.
-///
-/// See [`leaves_a_fence_open`] for what the length is for.
-fn widen_fence(text: &str, ticks: usize) -> String {
-    let run = text.bytes().take_while(|&byte| byte == b'`').count();
-    let fence = &text[..run];
-    match text[run..].strip_suffix(fence) {
-        Some(inside) if (3..ticks).contains(&run) => {
-            let fence = "`".repeat(ticks);
-            format!("{fence}{inside}{fence}")
+/// The same fence with at least `ticks` backticks and `marker` as its last line, or
+/// `text` when it is not one.
+fn seal_fence(text: &str, ticks: usize, marker: &str) -> String {
+    let run = leading_ticks(text);
+    match text[run..].strip_suffix(&text[..run]) {
+        Some(inside) if run >= 3 => {
+            let fence = "`".repeat(run.max(ticks));
+            format!("{fence}{inside}{marker}\n{fence}")
         }
         _ => text.to_string(),
     }
@@ -255,13 +292,8 @@ where
     F: FnMut(&BaseRegionRef) -> String,
 {
     let mut regions = base_regions(note).into_iter();
-    let longest = note
-        .segments
-        .iter()
-        .filter(|segment| !is_base_region(segment))
-        .map(|segment| longest_run(segment.raw()))
-        .max()
-        .unwrap_or_default();
+    let ticks = projected_ticks(note);
+    let marker = end_marker(&serialise(&note.segments));
     let mut out = String::new();
     for (at, segment) in note.segments.iter().enumerate() {
         if !is_base_region(segment) {
@@ -269,7 +301,7 @@ where
             continue;
         }
         let region = regions.next().expect("every Base region has a ref");
-        out.push_str(&widen_fence(&render(&region), longest + 1));
+        out.push_str(&seal_fence(&render(&region), ticks, &marker));
         if !ends_its_own_line(&out, note.segments.get(at + 1)) {
             out.push('\n');
         }
@@ -439,7 +471,7 @@ add_note_to_base to be guided through creating a matching note."
 /// the lines after it mean: it ends a list, and a fence left open further up would
 /// close on it. An unedited Projection comes out as the note it was made from.
 fn restore_rendered(original: &str, originals: &[BaseRegionRef], edited: &str) -> String {
-    let quoted = longest_quoted_fence(original, originals, Margin::None);
+    let quoted = longest_quoted_fence(original, originals);
     let fences: Vec<BaseRegionRef> = rendered_fences(edited, Margin::None)
         .into_iter()
         .filter(|fence| fence.closed && fence.ticks > quoted)
@@ -469,8 +501,8 @@ fn restore_rendered(original: &str, originals: &[BaseRegionRef], edited: &str) -
 ///
 /// [`project`] leaves those alone and makes its own fences longer, so the length says
 /// whose a fence is, whatever was edited in or around it.
-fn longest_quoted_fence(original: &str, originals: &[BaseRegionRef], margin: Margin) -> usize {
-    rendered_fences(original, margin)
+fn longest_quoted_fence(original: &str, originals: &[BaseRegionRef]) -> usize {
+    rendered_fences(original, Margin::None)
         .into_iter()
         .filter(|fence| {
             !originals
@@ -494,6 +526,15 @@ struct RenderedFence {
 enum Margin {
     None,
     IndentOrQuote,
+}
+
+impl Margin {
+    fn strip(self, line: &str) -> &str {
+        match self {
+            Margin::None => line,
+            Margin::IndentOrQuote => line.trim_start_matches([' ', '\t', '>']),
+        }
+    }
 }
 
 /// Every rendered fence, whatever is around it.
@@ -527,11 +568,8 @@ fn rendered_fences(text: &str, margin: Margin) -> Vec<RenderedFence> {
     let mut start = 0;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\r', '\n']);
-        let fenced = match margin {
-            Margin::None => content,
-            Margin::IndentOrQuote => content.trim_start_matches([' ', '\t', '>']),
-        };
-        let ticks = fenced.bytes().take_while(|&byte| byte == b'`').count();
+        let fenced = margin.strip(content);
+        let ticks = leading_ticks(fenced);
         let rest = &fenced[ticks..];
         if let Some(fence) = open.take_if(|fence| ticks >= fence.run) {
             let closed = rest.trim().is_empty();
@@ -569,63 +607,49 @@ pub fn refuse_reconciled(
     edited: &str,
     result: &ReconcileResult,
 ) -> Option<&'static str> {
-    if leaves_a_fence_open(original, edited) {
+    if breaks_a_fence(original, edited) {
         return Some(
-            "A `base-rendered` fence has lost its closing line, so the text after it would be \
-             lost with the rows.",
+            "The first line or the last two lines of a `base-rendered` fence are missing or were \
+             changed, so where its rows end is unclear and other text could be lost with them.",
         );
     }
-    keeps_rendered_rows(original, result).then_some(
+    keeps_rendered_rows(original, &result.text).then_some(
         "It still holds a `base-rendered` fence that stands for no region of the note, and its \
          rows would be a dead copy.",
     )
 }
 
-/// Whether a fence of the Projection was left open.
-///
-/// [`project`] makes its fences longer than any the note has, so one without its
-/// closing line cannot close on a line of the note's own. A note may quote an open
-/// fence itself, and that one is as open in every Projection of it.
-fn leaves_a_fence_open(original: &str, edited: &str) -> bool {
-    let open_fences = |text: &str| {
-        let mut openers: BTreeMap<String, usize> = BTreeMap::new();
-        for fence in rendered_fences(text, Margin::None) {
-            if !fence.closed {
-                let opener = text[fence.region.start..].lines().next();
-                *openers
-                    .entry(opener.unwrap_or_default().to_string())
-                    .or_default() += 1;
-            }
+/// Whether a fence of the Projection is no longer the whole of one, from its opening
+/// line to the end marker and the closing line under it.
+fn breaks_a_fence(original: &str, edited: &str) -> bool {
+    let marker = end_marker(original);
+    let regions = base_regions(&parse_note_with_embeds("", original));
+    let quoted = longest_quoted_fence(original, &regions);
+    let mut whole = 0;
+    for fence in rendered_fences(edited, Margin::None) {
+        let text = &edited[fence.region.start..fence.region.end];
+        if fence.closed && ends_with_marker(text, &marker) {
+            whole += 1;
+        } else if fence.ticks > quoted && !original.contains(text) {
+            return true;
         }
-        openers
-    };
-    let untouched = project(&parse_note_with_embeds("", original), |_| {
-        wrap_in_fence("", &FenceProvenance::new()).text
-    });
-    let known = open_fences(&untouched);
-    open_fences(edited)
-        .iter()
-        .any(|(opener, count)| *count > known.get(opener).copied().unwrap_or_default())
+    }
+    edited.matches(&marker).count() != whole
+}
+
+fn ends_with_marker(fence: &str, marker: &str) -> bool {
+    fence
+        .rsplit_once('\n')
+        .is_some_and(|(above, _)| above.lines().next_back() == Some(marker))
 }
 
 /// Whether rows of the Projection are left in the text, indented or quoted ones too.
 ///
-/// A note may quote such a fence and have the quote edited, so one it did not hold
-/// before counts when it is as long as the Projection's own or there are more of them.
-fn keeps_rendered_rows(original: &str, result: &ReconcileResult) -> bool {
-    let before = rendered_fences(original, Margin::IndentOrQuote);
-    let after = rendered_fences(&result.text, Margin::IndentOrQuote);
-    let known: BTreeSet<&str> = before
-        .iter()
-        .map(|fence| &original[fence.region.start..fence.region.end])
-        .collect();
-    let regions = base_regions(&parse_note_with_embeds("", original));
-    let quoted = longest_quoted_fence(original, &regions, Margin::IndentOrQuote);
-    after.len() > before.len()
-        || after.iter().any(|fence| {
-            fence.ticks > quoted
-                && !known.contains(&result.text[fence.region.start..fence.region.end])
-        })
+/// A note may quote such a fence and have the quote edited, so only one more of them
+/// than before counts when it has no end marker.
+fn keeps_rendered_rows(original: &str, text: &str) -> bool {
+    let fences = |text: &str| rendered_fences(text, Margin::IndentOrQuote).len();
+    text.contains(&end_marker(original)) || fences(text) > fences(original)
 }
 
 /// The report for a Base region the agent deleted outright.

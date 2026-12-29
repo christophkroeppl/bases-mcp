@@ -902,7 +902,7 @@ fn code_blocks(text: &str) -> Vec<CodeBlock<'_>> {
                 });
             }
         }
-        after_blank = blank || shape.is_heading();
+        after_blank = blank || (shape.is_heading() && shape.is_near(list));
     }
     if let Some(fence) = open {
         // With no line after the opening one there is no body, and no Base in it.
@@ -1027,14 +1027,17 @@ impl<'a> LineShape<'a> {
 
     fn opens_fence(&self, list: Option<ListItem>) -> bool {
         let (mark, run, rest) = self.run();
+        // A backtick in the info string makes the line inline code.
+        run >= 3 && !(mark == b'`' && rest.contains('`')) && self.is_near(list)
+    }
+
+    /// Whether the text is less than a code block's indentation past its container.
+    fn is_near(&self, list: Option<ListItem>) -> bool {
         let container = match list {
             Some(item) if self.item.is_none() && !self.quoted => item.content,
             _ => 0,
         };
-        // A backtick in the info string makes the line inline code.
-        run >= 3
-            && !(mark == b'`' && rest.contains('`'))
-            && self.inner_indent < container + CODE_INDENT
+        self.inner_indent < container + CODE_INDENT
     }
 
     /// Whether the line starts something of its own rather than running on.

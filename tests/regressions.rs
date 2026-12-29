@@ -14,7 +14,9 @@ use std::sync::Arc;
 use bases_mcp::base::{QueryOptions, QueryResult};
 use bases_mcp::drafts::{AddNoteOptions, AddNoteToBaseResult};
 use bases_mcp::error::Result;
+use bases_mcp::note::parse_note_with_embeds;
 use bases_mcp::render::markdown::{RenderStyle, render_markdown};
+use bases_mcp::render::project::{FenceProvenance, project, wrap_in_fence};
 use bases_mcp::service::{NoteOptions, Resolver};
 use common::futures_block_on as run;
 use tempfile::TempDir;
@@ -769,6 +771,130 @@ fn a_lost_closing_line_is_refused_whatever_else_was_edited() {
         assert_eq!(refused.as_deref(), Some("base-rendered"), "{text}");
         assert_eq!(&disk, text);
     }
+}
+
+const END: &str = "<!-- end of rows -->\n";
+
+#[test]
+fn a_lost_closing_line_is_refused_when_another_fence_could_stand_in_for_it() {
+    let one = "![[T.base]]\n\nImportant\n\nend\n";
+    let own_block = "![[T.base]]\n\nImportant\n\n```\nx\n```\n\nend\n";
+    let two = "![[T.base]]\n\nmiddle\n\n![[T.base]]\n\nend\n";
+    let closer = |ticks: &str| format!("{END}{ticks}\n");
+    let added = |ticks: &str| format!("\n{ticks}\ncode\n{ticks}\n");
+    type Edit<'a> = &'a dyn Fn(&str) -> String;
+    let cases: [(&str, Edit<'_>); 4] = [
+        (one, &|content| {
+            content.replacen(&closer("```"), END, 1) + &added("```")
+        }),
+        (own_block, &|content| {
+            content.replacen(&closer("````"), END, 1) + &added("````")
+        }),
+        (own_block, &|content| {
+            content
+                .replacen(&closer("````"), END, 1)
+                .replacen("````base", "```base", 1)
+        }),
+        (two, &|content| {
+            let second = content.rfind("```base-rendered").expect("a second fence");
+            let (first, rest) = content.split_at(second);
+            let rows = rest.split_once('\n').expect("rows").1;
+            first.replacen(&closer("```"), END, 1) + rows
+        }),
+    ];
+    for (text, edit) in cases {
+        let (refused, disk) = write_edited(text, |content| {
+            let edited = edit(content);
+            assert_ne!(edited, content);
+            edited
+        });
+        assert_eq!(refused.as_deref(), Some("base-rendered"), "{text}");
+        assert_eq!(disk, text);
+    }
+}
+
+#[test]
+fn rendered_rows_reach_the_note_in_no_other_shape() {
+    let text = "- item\n\n![[T.base]]\n\nend\n";
+    let fence_of = |content: &str| {
+        let start = content.find("```base-rendered").expect("a fence");
+        let end = content.find(END).expect("an end marker") + END.len() + "```".len();
+        content[start..end].to_string()
+    };
+    type Reshape<'a> = &'a dyn Fn(&str) -> String;
+    let shapes: [Reshape<'_>; 5] = [
+        &|fence| format!("- {}", fence.replace('\n', "\n  ")),
+        &|fence| format!("1. {}", fence.replace('\n', "\n   ")),
+        &|fence| format!("> {}", fence.replace('\n', "\n> ")),
+        &|fence| fence.replace("```", "~~~"),
+        &|fence| fence.lines().skip(1).collect::<Vec<_>>().join("\n"),
+    ];
+    for reshape in shapes {
+        for keep in [true, false] {
+            let (refused, disk) = write_edited(text, |content| {
+                let fence = fence_of(content);
+                let reshaped = reshape(&fence);
+                match keep {
+                    true => format!("{content}\n{reshaped}\n"),
+                    false => content.replacen(&fence, &reshaped, 1),
+                }
+            });
+            assert_eq!(refused.as_deref(), Some("base-rendered"));
+            assert_eq!(disk, text);
+        }
+    }
+}
+
+#[test]
+fn a_code_block_can_be_added_next_to_a_rendered_fence() {
+    let text = "![[T.base]]\n\nend\n";
+    let (refused, disk) = write_edited(text, |content| format!("{content}\n````\ncode\n````\n"));
+    assert_eq!(refused, None);
+    assert_eq!(disk, format!("{text}\n````\ncode\n````\n"));
+}
+
+#[test]
+fn a_note_that_quotes_an_open_or_a_whole_projection_can_be_edited() {
+    for (text, from, to) in [
+        (
+            "~~~\n```base-rendered path=\"T.base\"\n~~~\n\n![[T.base]]\n\nend\n",
+            "path=\"T.base\"\n~~~",
+            "path=\"U.base\"\n~~~",
+        ),
+        (
+            "~~~\n```base-rendered path=\"T.base\"\n~~~\n\ntext\n\n```\ncode\n```\n\nend\n",
+            "```\ncode\n```\n\n",
+            "",
+        ),
+        (
+            "```base-rendered path=\"x\"``` is a fence\n\nprose\n",
+            "is a",
+            "was a",
+        ),
+        (
+            "````\n```base-rendered\nold\n<!-- end of rows -->\n```\n````\n\n![[T.base]]\n\nend\n",
+            "old",
+            "older",
+        ),
+    ] {
+        let (refused, disk) = write_edited(text, |content| content.replacen(from, to, 1));
+        assert_eq!(refused, None, "{text}");
+        assert_eq!(disk, text.replacen(from, to, 1));
+    }
+}
+
+#[test]
+fn a_long_line_of_backticks_does_not_multiply_the_projection() {
+    let ticks = "`".repeat(20_000);
+    let note = format!("{ticks}\ncode\n{ticks}\n{}", "![[T.base]]\n".repeat(100));
+    let projection = project(&parse_note_with_embeds("N.md", &note), |_| {
+        wrap_in_fence("row", &FenceProvenance::new()).text
+    });
+    assert!(
+        projection.len() < note.len() + 100 * 200,
+        "{}",
+        projection.len()
+    );
 }
 
 #[test]

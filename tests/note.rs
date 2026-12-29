@@ -756,6 +756,11 @@ fn code_begins_and_ends_where_obsidian_says_it_does() {
         ("- > ```\n  > [[in]]\n  > ```\n[[out]]\n", "out"),
         ("-\ta\n\n\t```\n\t[[in]]\n\t```\n[[out]]\n", "out"),
         ("# h\n    [[code]]\n", ""),
+        ("text\n   # h\n    [[code]]\n", ""),
+        ("text\n    # h\n    [[x]]\n", "x"),
+        ("- a\n     # h\n      [[code]]\n", ""),
+        ("- a\n      # h\n      [[x]]\n", "x"),
+        ("> ```\n> [[in]]\n    # h\n[[p]]\n", "p"),
     ] {
         let found: Vec<String> = extract_links(text)
             .into_iter()

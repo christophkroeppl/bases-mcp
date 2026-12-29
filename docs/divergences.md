@@ -130,10 +130,10 @@ do not notice a formula quietly returning `null` on every row.
 The regions go back before the text is parsed, so what a fence would do to the
 lines around it does not matter. A write is refused, and nothing is written, when
 a `base-rendered` fence is left that stands for no region of the note, or when one
-has lost its closing line and would take the text after it along. Rendered fences
-are longer than any run of backticks in the note's own text. That is how one without
-its closing line is noticed, and how one the note quotes in its own code is told
-apart and left alone.
+is no longer whole and could take the text after it along. To tell, the last line
+inside each rendered fence is `<!-- end of rows -->`, numbered when the note holds
+that text itself. Rendered fences are also longer than any fence in the note's own
+text, so one the note quotes in its own code is told apart and left alone.
 
 The fence is replaced silently rather than refused, because round-tripping is
 the DESIGNED flow: read the note, edit the prose, write it back. Reporting a
@@ -623,7 +623,7 @@ Measured on 1.16.2 with one note holding each shape, read back through
 | Where a fence opens | After at most three spaces, a quote mark or a list marker: ```` - ``` ```` opens one. A backtick after the opening run makes the line inline code. |
 | Where a fence closes | At a run of the same character, at least as long, in the same quote or list item, indented by at most three spaces more. ```` > ``` ```` does not close a fence outside a quote. |
 | A fence whose quote or list item ends | Runs on through lines that follow directly. It ends at a blank line and a line outside, or at a line that starts an item, a heading, a quote or a fence. |
-| Indented code | Four columns past the content of the list item the line is in, after a blank line, a heading or a fence. An item numbered `1.` to `9.` needs one column more. |
+| Indented code | Four columns past the content of the list item the line is in, after a blank line, a heading indented less than that, or a fence. An item numbered `1.` to `9.` needs one column more. |
 | Markdown links | A percent-encoded href is decoded, except for `%23`, `%2F` and the other characters with a meaning in a URL, and `![alt](x.png)` is an embed. |
 | `tags: [x, 42, "a,b", "sp ace", null]` | `#x` and `#a,b`. An entry that is not text, or holds a space, is not a tag; a comma does not split a list entry. |
 | `tags: [[nest]]`, or a map | No tags. |
