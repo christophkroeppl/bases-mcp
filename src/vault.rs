@@ -313,13 +313,14 @@ impl Vault {
         mtime: DateTime<FixedOffset>,
     ) -> Arc<Self> {
         let previous = self.index();
+        // As `create_note` will write it, so the verdict and the size are about the
+        // note that lands and not about the CRLF an agent's editor may have sent.
+        let text = normalise_line_endings(text);
         let stat = FileStat {
             size: text.len() as u64,
             mtime,
         };
-        // Normalised as every backend's read is: the draft comes from the agent,
-        // so it is the one note that could still carry CRLF here.
-        let record = record_for(path, &normalise_line_endings(text), stat, None);
+        let record = record_for(path, &text, stat, None);
         let mut notes = previous.notes.clone();
         notes.insert(path.to_string(), record);
         let index = build_index(&previous, notes, previous.bases.clone());

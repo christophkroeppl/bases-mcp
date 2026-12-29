@@ -71,6 +71,29 @@ fn expressions_answer_what_obsidian_answers() {
     // Every row measured.
     for (expression, expected) in [
         ("10 - 3 - 2", Some("5")),
+        (r#"date("2026-01-05") + "1d""#, Some("2026-01-06")),
+        (r#"date("2026-01-05") + "0h""#, Some("2026-01-05")),
+        (r#"date("2026-01-05") + "12h""#, Some("2026-01-05T12:00:00")),
+        (r#"date("2026-01-05") + "24h""#, Some("2026-01-06T00:00:00")),
+        (r#"date("2026-01-05") - "12h""#, Some("2026-01-04T12:00:00")),
+        (
+            r#"date("2026-01-05") + (date("2026-01-07") - date("2026-01-05"))"#,
+            Some("2026-01-07T00:00:00"),
+        ),
+        (
+            r#"date("2026-03-29 01:30") + "2h""#,
+            Some("2026-03-29T03:30:00"),
+        ),
+        (
+            r#"date("2026-10-25 01:30") + "2h""#,
+            Some("2026-10-25T03:30:00"),
+        ),
+        (r#"duration("24h") == duration("1d")"#, Some("true")),
+        (r#"number(" 12abc")"#, Some("12")),
+        (r#"number("1,000")"#, Some("1")),
+        (r#"number("-.5e1x")"#, Some("-5")),
+        (r#"number("1e")"#, Some("1")),
+        (r#"number("0x10")"#, Some("0")),
         ("100 / 10 / 5", Some("2")),
         ("!null", None),
         ("-null", None),
@@ -128,6 +151,10 @@ fn no_expression_can_end_the_process() {
         r#"date("2026-01-01é10:00")"#,
         r#"date("9999999999999-01-01")"#,
         "date(1e300)",
+        r#""a".repeat(60000).split("").reduce([acc], 0)"#,
+        r#""a".repeat(16000000).split("")"#,
+        r#""a".repeat(60000).split("").join("b".repeat(1000000))"#,
+        r#""a".repeat(8000000).replace(/a+/, "$&$&$&$&$&$&$&$&")"#,
         &deep,
         &calls,
         &nested,
@@ -137,6 +164,53 @@ fn no_expression_can_end_the_process() {
         if let Err(error) = value(expression) {
             assert!(!error.message().is_empty(), "{shown}");
         }
+    }
+}
+
+#[test]
+fn a_result_too_large_or_too_deep_is_refused_by_name() {
+    for (expression, named) in [
+        (r#""a".repeat(200).split("").reduce([acc], 0)"#, "levels"),
+        (r#""a".repeat(70000).split("")"#, "`split`"),
+        (
+            r#""a".repeat(60000).split("").join("b".repeat(1000))"#,
+            "`join`",
+        ),
+        (
+            r#""a".repeat(8000000).replace(/a+/, "$&$&$&")"#,
+            "`replace`",
+        ),
+    ] {
+        let error = value(expression).expect_err(expression);
+        assert!(error.message().contains(named), "{}", error.message());
+    }
+    // The limit argument is applied before the cap, not after.
+    assert_eq!(
+        text(r#""a".repeat(70000).split("", 2).join("-")"#).as_deref(),
+        Some("a-a")
+    );
+}
+
+#[test]
+fn a_record_is_weighed_when_it_is_rendered() {
+    // A record sits behind a pointer, so a list of thousands of references to one
+    // cost nothing to build and gigabytes to turn into text.
+    let note = format!("---\nrec:\n  k: {}\n---\n", "x".repeat(100_000));
+    for formula in [
+        r#""a".repeat(5000).split("").map(note.rec).join(",")"#,
+        r#""a".repeat(5000).split("").map(note.rec) + "x""#,
+        r#""a".repeat(5000).split("").map(note.rec).toString()"#,
+    ] {
+        let base = format!(
+            "filters: 'file.ext == \"md\"'\nformulas:\n  x: '{formula}'\nviews:\n  - type: table\n    name: V\n    order: [formula.x]\n"
+        );
+        let (_dir, resolver) = vault(&[("T.base", &base), ("N.md", &note)]);
+        let error = query(&resolver, None).expect_err(formula);
+        assert!(
+            error.message().contains("larger than"),
+            "{}",
+            error.message()
+        );
     }
 }
 
@@ -404,5 +478,54 @@ fn of_two_writes_from_one_read_exactly_one_lands() {
         });
         assert_eq!(landed.len(), 1);
         assert_eq!(on_disk(&dir, "N.md"), landed[0]);
+    }
+}
+
+#[test]
+fn a_created_note_is_stored_as_lf_too() {
+    let (dir, resolver) = vault(&[("N.md", "")]);
+    run(resolver.create_note("New.md", "a\r\nb\r\n")).expect("creates");
+    assert_eq!(on_disk(&dir, "New.md"), "a\nb\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_is_not_reported_as_a_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, resolver) = vault(&[("a/b/N.md", "")]);
+    let locked = dir.path().join("a");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("a mode");
+    let refused = run(resolver.create_note("a/b/New.md", "x\n"));
+    // Root reads through any mode, and then there is nothing to report.
+    let is_root = fs::read_dir(&locked).is_ok();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("a mode");
+    if !is_root {
+        let message = refused.expect_err("the directory is locked").to_string();
+        assert!(!message.contains("symlink"), "{message}");
+    }
+}
+
+#[test]
+fn a_draft_does_not_seed_a_column_that_reaches_into_a_value() {
+    let base = "views:\n  - type: table\n    name: V\n    order: [note.tags.length, status]\n";
+    let (_dir, resolver) = vault(&[("T.base", base)]);
+    let options = bases_mcp::drafts::AddNoteOptions {
+        base: Some("T.base".to_string()),
+        path: Some("New.md".to_string()),
+        ..Default::default()
+    };
+    let proposed = format!(
+        "{:?}",
+        run(resolver.add_note_to_base(&options)).expect("a draft")
+    );
+    assert!(proposed.contains("status:"), "{proposed}");
+    assert!(!proposed.contains("tags.length"), "{proposed}");
+}
+
+#[test]
+fn text_with_no_leading_number_is_refused_rather_than_read_as_one() {
+    // Rust's own parser reads the first three as numbers.
+    for text in ["NaN", "inf", "infinity", "", "--1", ".", "x1"] {
+        assert!(value(&format!("number(\"{text}\")")).is_err(), "{text}");
     }
 }
