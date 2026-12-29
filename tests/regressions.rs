@@ -169,6 +169,29 @@ fn a_result_too_large_or_too_deep_is_refused_by_name() {
 }
 
 #[test]
+fn a_record_is_weighed_when_it_is_rendered() {
+    // A record sits behind a pointer, so a list of thousands of references to one
+    // cost nothing to build and gigabytes to turn into text.
+    let note = format!("---\nrec:\n  k: {}\n---\n", "x".repeat(100_000));
+    for formula in [
+        r#""a".repeat(5000).split("").map(note.rec).join(",")"#,
+        r#""a".repeat(5000).split("").map(note.rec) + "x""#,
+        r#""a".repeat(5000).split("").map(note.rec).toString()"#,
+    ] {
+        let base = format!(
+            "filters: 'file.ext == \"md\"'\nformulas:\n  x: '{formula}'\nviews:\n  - type: table\n    name: V\n    order: [formula.x]\n"
+        );
+        let (_dir, resolver) = vault(&[("T.base", &base), ("N.md", &note)]);
+        let error = query(&resolver, None).expect_err(formula);
+        assert!(
+            error.message().contains("larger than"),
+            "{}",
+            error.message()
+        );
+    }
+}
+
+#[test]
 fn a_sort_over_mixed_values_is_total_and_keeps_nulls_last() {
     // The old comparator contradicted itself across kinds, and `sort_by` panics
     // on an order that is not total once there are enough rows to notice.

@@ -1886,8 +1886,8 @@ fn m_list_join(target: &BasesValue, args: &[BasesValue], _ctx: &EvalContext) -> 
     budget.spend_units(sep.len().saturating_mul(items.len()))?;
     let mut out = String::new();
     for (i, item) in items.iter().enumerate() {
+        budget.spend(item)?;
         let text = item.to_display_string();
-        budget.spend_units(text.len())?;
         if i > 0 {
             out.push_str(&sep);
         }
@@ -2407,7 +2407,12 @@ fn too_many_elements(construct: &str) -> BasesError {
     .with_construct(construct)
 }
 
-/// How much one formula result may weigh: a unit per element and per text byte.
+/// How much one formula result may weigh, in bytes: the size of every value in it
+/// plus the text each holds.
+///
+/// Close to what it really occupies, on purpose. Text rendered from a value is
+/// never much longer than its weight, so weighing the operands of a `+` or a
+/// `join` bounds the string they make.
 ///
 /// Counting elements alone is not enough. `reduce(acc + acc, "x")` doubles a
 /// string per element and `reduce([acc, acc], 1)` doubles a tree, so forty
@@ -2439,20 +2444,29 @@ impl ValueBudget {
     /// `Clone`, `Drop` -- recurses, so a deep value ends the process.
     fn spend_within(&mut self, value: &BasesValue, depth: &crate::depth::Depth) -> Result<()> {
         let _level = depth.enter("List")?;
+        self.spend_units(std::mem::size_of::<BasesValue>())?;
         match value {
             BasesValue::String(s) | BasesValue::Tag(s) | BasesValue::Url { text: s } => {
-                self.spend_units(s.len() + 1)
+                self.spend_units(s.len())
             }
             BasesValue::Link {
                 target, display, ..
-            } => self.spend_units(target.len() + display.as_ref().map_or(0, String::len) + 1),
-            BasesValue::List(items) => {
-                self.spend_units(1)?;
-                items
-                    .iter()
-                    .try_for_each(|item| self.spend_within(item, depth))
-            }
-            _ => self.spend_units(1),
+            } => self.spend_units(target.len() + display.as_ref().map_or(0, String::len)),
+            BasesValue::File(file) => self.spend_units(file.path.len()),
+            BasesValue::Regex(literal) => self.spend_units(literal.to_pattern().len()),
+            BasesValue::List(items) => items
+                .iter()
+                .try_for_each(|item| self.spend_within(item, depth)),
+            // A record behind an `Arc` is cheap to hold and not to render.
+            BasesValue::Namespace(map) => map.iter().try_for_each(|(key, item)| {
+                self.spend_units(key.len())?;
+                self.spend_within(item, depth)
+            }),
+            BasesValue::Null
+            | BasesValue::Bool(_)
+            | BasesValue::Number(_)
+            | BasesValue::Date(_)
+            | BasesValue::Duration(_) => Ok(()),
         }
     }
 
