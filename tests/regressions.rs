@@ -846,6 +846,25 @@ fn rendered_rows_reach_the_note_in_no_other_shape() {
 }
 
 #[test]
+fn a_row_that_holds_the_end_marker_does_not_get_in_the_way_of_an_edit() {
+    let marker = END.trim_end();
+    let base = "views:\n  - type: table\n    name: V\n    order: [file.name, note.x]\n";
+    let row = format!("---\nx: \"a\\n{marker}\\nb {marker}\"\n---\n");
+    let text = "![[T.base]]\n\nend\n";
+    let (dir, resolver) = vault(&[("T.base", base), ("Z.md", &row), ("N.md", text)]);
+    let read = run(resolver.read_note("N.md", NoteOptions::projection())).expect("reads");
+    assert_eq!(
+        read.content.matches("end of rows").count(),
+        3,
+        "{}",
+        read.content
+    );
+    let edited = read.content.replace("\nend\n", "\nthe end\n");
+    run(resolver.write_note("N.md", &edited, Some(&read.base_hash))).expect("writes");
+    assert_eq!(on_disk(&dir, "N.md"), text.replace("end", "the end"));
+}
+
+#[test]
 fn a_code_block_can_be_added_next_to_a_rendered_fence() {
     let text = "![[T.base]]\n\nend\n";
     let (refused, disk) = write_edited(text, |content| format!("{content}\n````\ncode\n````\n"));

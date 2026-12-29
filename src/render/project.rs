@@ -218,12 +218,13 @@ fn longest_run(text: &str) -> usize {
 }
 
 /// The same fence with at least `ticks` backticks and `marker` as its last line, or
-/// `text` when it is not one.
+/// `text` when it is not one. Rows that hold the marker themselves have it escaped.
 fn seal_fence(text: &str, ticks: usize, marker: &str) -> String {
     let run = leading_ticks(text);
     match text[run..].strip_suffix(&text[..run]) {
         Some(inside) if run >= 3 => {
             let fence = "`".repeat(run.max(ticks));
+            let inside = inside.replace(marker, &marker.replacen('<', "&lt;", 1));
             format!("{fence}{inside}{marker}\n{fence}")
         }
         _ => text.to_string(),
