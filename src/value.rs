@@ -499,7 +499,8 @@ pub fn strip_note_extension(path: &str) -> &str {
     }
 }
 
-/// How much text a nested value may build before it is written plainly instead.
+/// How much text a nested value may build, every level counted, before it is
+/// written plainly instead.
 /// See [`BasesValue::nested_text`].
 const NESTED_TEXT_LIMIT: usize = 64 * 1024;
 

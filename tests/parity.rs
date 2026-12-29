@@ -196,6 +196,7 @@ fn the_cli_cannot_bind_this_and_returns_an_empty_result() {
 
 #[test]
 fn we_scope_to_the_host_note_where_the_cli_returns_nothing() {
+    let _alone = one_at_a_time();
     let resolver = resolver();
     let some = futures_block_on(resolver.query(
         "Tickets.base",
@@ -220,6 +221,7 @@ fn we_scope_to_the_host_note_where_the_cli_returns_nothing() {
 
 #[test]
 fn no_host_is_a_hard_error_never_a_silent_empty_array() {
+    let _alone = one_at_a_time();
     let resolver = resolver();
     let error = futures_block_on(resolver.query("Tickets.base", &QueryOptions::default()))
         .expect_err("must refuse");
@@ -228,6 +230,7 @@ fn no_host_is_a_hard_error_never_a_silent_empty_array() {
 
 #[test]
 fn the_flat_surface_is_the_one_we_compare() {
+    let _alone = one_at_a_time();
     // Asserts the wiring rather than the output: `render` is the FLAT surface,
     // which is what format=md parity is about. If someone changed it to
     // structured, the markdown parity test above would start failing against
@@ -258,6 +261,7 @@ fn the_flat_surface_is_the_one_we_compare() {
 /// rather than as an empty result deep in a tool call.
 #[test]
 fn the_oracle_base_parses_and_exposes_the_views_the_parity_tests_use() {
+    let _alone = one_at_a_time();
     let base = futures_block_on(resolver().load_base("AllNotes.base")).expect("parses");
     let names: Vec<&str> = base.views.iter().map(|v| v.name.as_str()).collect();
     assert_eq!(names, ["All", "ByPriority", "AsList"]);
@@ -295,6 +299,19 @@ const PROBE_NOTES: &[(&str, &str)] = &[
          2: \"[[ZzParityF]]\"\n---\n",
     ),
     ("ZzParityF.md", "---\ng: [b]\n---\n"),
+    // Two notes of one name, which a link chooses between by where it stands. They
+    // are outside the `ZzParity` filter, since rows of one name have no set order.
+    ("ZzParityNear/ZzTwin.md", ""),
+    ("ZzParityO/ZzTwin.md", ""),
+    (
+        "ZzParityNear/ZzParityG.md",
+        "---\ntwin: \"[[ZzTwin]]\"\ntags: [\"[[ZzParityC]]\"]\nmd: \"[m](../ZzParityB.md)\"\ntwo: \"[[ZzParityA]] and [[ZzParityC]]\"\n---\n\
+         [[./ZzTwin]] [[/ZzParityB]] [x](#Own) [y](foo:bar)\n",
+    ),
+    (
+        "ZzParityH.md",
+        "---\ntwin: \"[[ZzTwin]]\"\n---\n[[O/ZzTwin]]\n",
+    ),
 ];
 
 const ONLY_PROBES: &str = "filters: 'file.name.startsWith(\"ZzParity\")'\n";
@@ -322,23 +339,36 @@ fn probe_formulas(expressions: &[&str]) -> String {
 }
 
 /// Files written into the registered vault, removed however the test ends.
-struct Temporary(Vec<std::path::PathBuf>);
+#[derive(Default)]
+struct Temporary {
+    files: Vec<std::path::PathBuf>,
+    folders: Vec<std::path::PathBuf>,
+}
 
 impl Temporary {
     fn write(&mut self, dir: &std::path::Path, name: &str, text: &str) {
         let path = dir.join(name);
+        let folder = path.parent().expect("a probe is in the vault");
+        if folder != dir && !self.folders.iter().any(|made| made == folder) {
+            std::fs::create_dir(folder).expect("a probe folder is not taken");
+            self.folders.push(folder.to_path_buf());
+        }
         // `create_new`, so a real file of that name is never overwritten and
         // then deleted.
         let mut file = std::fs::File::create_new(&path).expect("a probe name is not taken");
-        self.0.push(path);
+        self.files.push(path);
         std::io::Write::write_all(&mut file, text.as_bytes()).expect("the vault is writable");
     }
 }
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        for path in &self.0 {
+        for path in &self.files {
             let _ = std::fs::remove_file(path);
+        }
+        // Not `remove_dir_all`: a folder that holds anything else is left alone.
+        for path in &self.folders {
+            let _ = std::fs::remove_dir(path);
         }
     }
 }
@@ -452,6 +482,17 @@ fn temporary_bases_answer_as_the_cli_answers() {
             ]),
         ),
         (
+            "Twins",
+            probe_formulas(&[
+                "note.twin.asFile().path",
+                "note.twin == link(\"ZzTwin\")",
+                "file.links[0] == note.twin",
+                "note.twin == \"ZzTwin\"",
+                "file.hasLink(\"ZzTwin\")",
+                "link(\"ZzTwin\").asFile().path",
+            ]),
+        ),
+        (
             "GroupOrderBlank",
             probe_base(
                 "",
@@ -534,7 +575,7 @@ fn temporary_bases_answer_as_the_cli_answers() {
     ];
 
     let dir = registered_vault(&cli);
-    let mut files = Temporary(Vec::new());
+    let mut files = Temporary::default();
     for (name, text) in PROBE_NOTES {
         files.write(&dir, name, text);
     }

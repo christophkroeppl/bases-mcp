@@ -295,9 +295,9 @@ pub struct ParsedNote {
     pub segments: Vec<Segment>,
     /// The note's frontmatter properties, shared with its frontmatter segment.
     pub frontmatter: Arc<Properties>,
-    /// The frontmatter strings that may be wikilinks, in the order `file.links`
+    /// The links in the frontmatter as target and text, in the order `file.links`
     /// lists them, which [`Properties`] has already lost.
-    pub frontmatter_links: Vec<String>,
+    pub frontmatter_links: Vec<(String, Option<String>)>,
     /// Every link in the body, in document order.
     pub links: Vec<WikiLink>,
     /// The embeds among those links, in document order.
@@ -550,14 +550,15 @@ fn parse_frontmatter(yaml: &str) -> Option<Yaml> {
     serde_yaml::from_str::<Yaml>(yaml).ok()
 }
 
-/// Every `[[...]]` string in the frontmatter, at any depth, as Obsidian walks it.
+/// Every link in the frontmatter, at any depth, as Obsidian walks it.
 ///
-/// That is the written order, except that whole-number keys come first and in
-/// ascending order: Obsidian holds a mapping as a JavaScript object. Measured on
-/// 1.16.2. Whatever `tags` types as a tag is not a link.
-fn collect_frontmatter_links(value: &Yaml, out: &mut Vec<String>) {
+/// A string is a link when all of it is one, `[[wiki]]` or `[markdown](style)`, and
+/// that goes for a tag too. The order is the written one, except that whole-number
+/// keys come first and in ascending order: Obsidian holds a mapping as a JavaScript
+/// object. Measured on 1.16.2.
+fn collect_frontmatter_links(value: &Yaml, out: &mut Vec<(String, Option<String>)>) {
     match value {
-        Yaml::String(text) if text.starts_with("[[") => out.push(text.clone()),
+        Yaml::String(text) => out.extend(frontmatter_link(text)),
         Yaml::Sequence(items) => items
             .iter()
             .for_each(|item| collect_frontmatter_links(item, out)),
@@ -568,10 +569,8 @@ fn collect_frontmatter_links(value: &Yaml, out: &mut Vec<String>) {
                 .collect();
             // A stable sort, so every other key keeps its place.
             entries.sort_by_key(|(key, _)| array_index(key).unwrap_or(u32::MAX));
-            for (key, item) in entries {
-                if !is_tag_list(&yaml_property_value(&key, item)) {
-                    collect_frontmatter_links(item, out);
-                }
+            for (_, item) in entries {
+                collect_frontmatter_links(item, out);
             }
         }
         Yaml::Tagged(tagged) => collect_frontmatter_links(&tagged.value, out),
@@ -579,15 +578,44 @@ fn collect_frontmatter_links(value: &Yaml, out: &mut Vec<String>) {
     }
 }
 
+fn frontmatter_link(text: &str) -> Option<(String, Option<String>)> {
+    let inner = text
+        .strip_prefix("[[")
+        .and_then(|rest| rest.strip_suffix("]]"));
+    let (target, display) = if let Some(inner) = inner {
+        match inner.split_once('|') {
+            Some((target, display)) => (target.to_string(), Some(display.to_string())),
+            None => (inner.to_string(), None),
+        }
+    } else {
+        let caps = frontmatter_md_link_re().captures(text)?;
+        let href = caps.get(2)?.as_str();
+        let href = href
+            .strip_prefix('<')
+            .and_then(|href| href.strip_suffix('>'))
+            .unwrap_or(href)
+            .trim();
+        if !is_vault_href(href) {
+            return None;
+        }
+        let display = caps.get(1).map(|display| display.as_str().to_string());
+        (percent_decode(href), display)
+    };
+    let target = target.trim();
+    (!target.is_empty()).then(|| (target.to_string(), display))
+}
+
+/// Whether a markdown href names something in the vault: anything with a colon is
+/// a URL to Obsidian, unless it says that it is relative.
+fn is_vault_href(href: &str) -> bool {
+    href.starts_with("./") || href.starts_with("../") || !href.contains(':')
+}
+
 /// The number a key spells, when JavaScript would order the key by it.
 fn array_index(key: &str) -> Option<u32> {
     key.parse::<u32>()
         .ok()
         .filter(|index| *index < u32::MAX && index.to_string() == key)
-}
-
-fn is_tag_list(value: &BasesValue) -> bool {
-    matches!(value, BasesValue::List(items) if matches!(items.first(), Some(BasesValue::Tag(_))))
 }
 
 /// A YAML mapping as note properties.
@@ -935,11 +963,7 @@ pub fn extract_links(text: &str) -> Vec<WikiLink> {
             .or_else(|| caps.get(3))
             .expect("one of the two href spellings matched")
             .as_str();
-        // External and in-page links are not vault references.
-        if external_scheme_re().is_match(href)
-            || href.starts_with('#')
-            || href.starts_with("mailto:")
-        {
+        if !is_vault_href(href) {
             continue;
         }
         let (target, subpath) = match href.split_once('#') {
@@ -1324,7 +1348,13 @@ pattern!(
 pattern!(wiki_link_re, r"(!)?\[\[([^\]\n]+?)\]\]");
 pattern!(
     md_link_re,
-    r#"\[([^\]\n]*)\]\((?:<([^>\n]+)>|([^)\s<][^)\s]*))(?:\s+"[^"]*")?\)"#
+    r#"\[([^\]\n]*)\]\([ \t]*(?:<([^>\n]+)>|([^)\s<][^)\s]*))(?:\s+"[^"]*")?[ \t]*\)"#
+);
+// Obsidian's own pattern for a frontmatter string. It allows a space in the href,
+// and what follows the space is then taken for a title.
+pattern!(
+    frontmatter_md_link_re,
+    r#"^\[(.*?)\]\(\s*(<[^>]*?>|[^ "]+?)(?:\s+(?:[^ ]+|"[^"]+"|'[^']+'|\([^']+\)))?\s*\)$"#
 );
 // Everything but whitespace and punctuation, with `-`, `_` and `/` let through:
 // `#Überblick`, `#日本` and an emoji are all tags.
@@ -1335,7 +1365,6 @@ pattern!(
 pattern!(html_comment_re, r"(?s)<!--.*?-->");
 pattern!(list_item_re, r"^[ \t>]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)");
 pattern!(task_re, r"^[ \t]*[-*+][ \t]+\[([ xX/-])\][ \t]*(.*)$");
-pattern!(external_scheme_re, r"(?i)^[a-z]+://");
 
 // `base_embed_re` is anchored per line, so it needs the multi-line flag; every
 // other pattern is applied to a single line or to the whole note.

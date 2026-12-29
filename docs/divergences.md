@@ -518,7 +518,8 @@ Obsidian on all of these; each is pinned by a test so it cannot regress.
 | `file.basename` | Supported but **undocumented** | Absent from the official `file.*` table, yet live: labels as `file base name`. |
 | JSON keys are labels | Keys are display labels, not Property IDs | `file.path` is emitted as `file path`; a formula can appear as `Priority` via `displayName`. |
 | Exit codes | Obsidian prints `Error:` and still exits 0 | The exit code is meaningless; only output shape is trustworthy. |
-| Ambiguous link resolution | Resolves to the **shortest path**, not a same-folder sibling | `[[Root Project]]` resolves to `Root Project.md`, not anything under `Projects/`. |
+| Ambiguous link resolution | A note **below the linking note's folder** first, then the **shortest path**. `link()`, `file()` and a string ask from the vault root | This row used to say that the folder does not count. It was measured with `[[Root Project]]`, a name only one note has. With `a/Dup.md` and `b/sub/Dup.md`, `[[Dup]]` in `b/Near.md` leads to the second, so there `note.p == link("Dup")` is false. |
+| Accents in a link | They count: `[[Pagina]]` does not reach `Página.md` | Case does not count. Ours is as strict for links, and ignores accents only in a note name an agent passes to a tool. |
 | `format=md` cell alignment | Every cell is **centred**, short values padded with spaces on both sides | Centred text is harder to scan than left-aligned, so it is tempting to "fix" — but `flat` is byte-compared against the CLI, so the centring is load-bearing. Only `structured` left-aligns. See D2. |
 | **Notes are always LF** | Obsidian writes `\n` on every platform, and converts a note's CRLF back to LF when it opens it | It looks like a bug when a Windows vault is full of CRLF and Obsidian "changed" every file on open. It is Obsidian doing the normalising, not the server. |
 | **The string methods do NOT share one case rule** | `contains` is **case-insensitive**; `==`, `startsWith` and `endsWith` are **case-sensitive** | The obvious expectation is that a family of search methods behaves uniformly. It does not, and it is Obsidian's asymmetry. See the table below. |
@@ -610,13 +611,15 @@ Measured on 1.16.2 with one note holding each shape, read back through
 | A `#` inside `[[...]]` | Never a tag: not in `[[#Own]]`, not in an alias. The text of a markdown link can hold one. |
 | Before the `#` | Start of line, whitespace, or inline markup (`*`, `_`, `~`, `=`, `[`, `]`, the `>` of a quote or an HTML tag, the `\|` of a table). **Not** a letter or other punctuation: `(#x)` and `,#x` are not tags. |
 | Code | Nothing in a fence (backtick, tilde or quoted), an indented block or an inline span is a tag or a link. A `%% comment %%` does count; an HTML comment does not. |
-| Links in frontmatter | Every wikilink counts, under any key and at any depth. Plain text naming a note does not. |
 | Markdown links | A percent-encoded href is decoded, and `![alt](x.png)` is an embed. |
 | `tags: [x, 42, "a,b", "sp ace", null]` | `#x` and `#a,b`. An entry that is not text, or holds a space, is not a tag; a comma does not split a list entry. |
 | `tags: [[nest]]`, or a map | No tags. |
 | Order and repeats in `file.tags` | The body's tags first, then the frontmatter's. Repeats go only when spelt the same: `#body` and `#Body` both stay. |
 | `file.hasTag("deep")` | Matches `#deep` and `#deep/er`, in any case; not `"dee"`, `"deep/"` or `""`. |
 | Order and repeats in `file.links` | Frontmatter, then links, then embeds. Repeats are kept. Frontmatter links come as written, nested ones too, except that whole-number keys go first. |
+| Links in frontmatter strings | Only when the whole string is one link, `[[wiki]]` or `[text](href)`, under `tags` too. `see [[x]]` is none. The markdown form counts for `file.links` and backlinks although the property stays text. |
+| An href with a colon | A URL, not a link, unless it starts with `./` or `../`. `[x](#Own)` links to its own note. |
+| `./`, `../` and `/` in a link | Relative to the note's folder, and to the root. |
 | The extension in a link | Only `.md` may be left out. `[[Foo.base]]` and `[[Foo.pdf]]` do not reach `Foo.md`; `[[v1.2]]` reaches `v1.2.md`. |
 | A link with a subpath | `[[ZzB#Sec]]` shows as `[[ZzB#Sec\|ZzB > Sec]]`, `[[#Own]]` as `[[#Own\|Own]]`. |
 | A note that links to itself | Is in its own `file.links` AND its own `file.backlinks`. |
@@ -1157,8 +1160,9 @@ Each was measured on 1.16.2. None is reachable from a Base the app writes itself
 | A `.base` file whose root is a list | Refused, naming what was expected | Read as an empty Base: one default view of every note |
 | `groupBy` with both empty-string and missing values | One `(empty)` group | Two groups, both without a heading |
 | `note.tags` where the list holds a null | The list, with a null in it | The cell shows an error. `file.tags` is fine in both |
+| `[a, b].unique()` for maps that differ only in the order of their keys | One | Two |
 | `n[0]` where `n` is a number | null | The cell shows an error |
-| A map as text | Keys in sorted order. Past 64 KiB of nested text, maps nest as plain JSON objects | Keys as written. A map in a map is always a string of JSON, so its text doubles with every level |
+| A map as text | Keys in sorted order. Once 64 KiB have been built, counting the text of every level, maps nest as plain JSON objects | Keys as written. A map in a map is always a string of JSON, so its text doubles with every level |
 | `[2, "a", 1].unique()` | First appearance decides the order | Whole numbers come first, in ascending order. Which values count as equal is the same in both: `1` and `"1"` stay apart |
 
 ---

@@ -411,7 +411,10 @@ impl Resolver {
             return render_markdown_in(&base, &result, RenderStyle::Structured, &file);
         };
 
-        let target = self.resolve_base_path(base_path)?;
+        let target = match self.vault.resolve_base_from(base_path, note_path) {
+            Some(target) => target,
+            None => self.resolve_base_path(base_path)?,
+        };
         let base = self.load_base(&target).await?;
         // An embedded Base always binds `this` to the note containing it, unless
         // the caller overrode it; a region that pinned a view wins over both.

@@ -339,8 +339,8 @@ pub(crate) fn link_subpath(target: &str) -> String {
     }
 }
 
-/// The note a link leads to. A frontmatter link is stored unresolved, so this is
-/// where the vault gets asked.
+/// The note a link leads to. A link the vault read already knows; one that
+/// `link()` or a string made is looked up from the root.
 pub(crate) fn link_resolved_path(
     target: &str,
     resolved: &Option<String>,
@@ -524,10 +524,8 @@ impl SortKey {
         match value {
             BasesValue::Null => SortKey::Null,
             BasesValue::String(s) if s.is_empty() => SortKey::Blank,
-            // By where it points, so an alias does not move a row.
-            BasesValue::Link { .. } => {
-                SortKey::Text(CollationKey::new(value.link_target().unwrap_or_default()))
-            }
+            // By the target as written, so an alias does not move a row.
+            BasesValue::Link { target, .. } => SortKey::Text(CollationKey::new(target)),
             BasesValue::Date(d) => SortKey::Date(d.millis()),
             BasesValue::Duration(d) => SortKey::Number(TotalF64(d.millis as f64)),
             BasesValue::Number(_) | BasesValue::String(_) => match to_number_loose(value) {
@@ -2115,6 +2113,12 @@ fn strict_equals(a: &BasesValue, b: &BasesValue, ctx: &EvalContext) -> bool {
         (BasesValue::Url { text: x }, BasesValue::Url { text: y }) => x == y,
         (BasesValue::Regex(x), BasesValue::Regex(y)) => x == y,
         (BasesValue::File(x), BasesValue::File(y)) => x.path == y.path,
+        (BasesValue::Namespace(x), BasesValue::Namespace(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|((xk, xv), (yk, yv))| xk == yk && strict_equals(xv, yv, ctx))
+        }
         _ => false,
     }
 }

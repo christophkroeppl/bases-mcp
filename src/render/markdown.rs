@@ -149,9 +149,7 @@ pub fn render_columns(base: &BaseFile, view: &BaseView) -> Vec<RenderColumn> {
 
 /// The value a row holds for a Property ID, or `None` when it holds none.
 ///
-/// Absent and `null` are the same thing to a CELL -- both render blank, exactly
-/// as they do in Obsidian -- but they are not the same thing to a summary, which
-/// counts a column's blanks, so the difference is kept rather than flattened.
+/// Absent and `null` are the same thing: both render blank, as they do in Obsidian.
 fn cell_value<'a>(row: &'a ResolvedRow, id: &str) -> Option<&'a BasesValue> {
     row.values
         .get(id)

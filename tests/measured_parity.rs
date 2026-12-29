@@ -1124,6 +1124,7 @@ fn frontmatter_links_are_listed_as_written_and_not_by_key() {
             "[[B|ten]]",
             "[[B|B]]",
             "[[A|A]]",
+            "[[tag|tag]]",
             "[[B|ny]]",
             "[[A|n1]]",
             "[[B|n2]]",
@@ -1262,4 +1263,119 @@ fn summaries_of_columns_the_view_does_not_show_print_no_footer() {
         render_markdown(&base, &result, RenderStyle::Structured).expect("renders")
     };
     assert_eq!(render("    summaries: {n: Sum}\n"), render(""));
+}
+
+#[test]
+fn maps_are_equal_by_what_they_hold() {
+    let base = "formulas:\n  twice: '[note.m, note.m].unique().length'\n  alike: '[note.m, note.n].unique().length'\n  typed: '[note.m, note.o].unique().length'\n  equal: 'note.m == note.n'\nviews:\n  - type: table\n    name: V\n    order: [formula.twice, formula.alike, formula.typed, formula.equal]\n";
+    let result = query_files(&[
+        ("T.base", base),
+        (
+            "a.md",
+            "---\nm: {a: 1, b: x}\nn: {a: 1, b: x}\no: {a: \"1\", b: x}\n---\n",
+        ),
+    ]);
+    let row = &result.rows[0].values;
+    let answers: Vec<BasesValue> = ["twice", "alike", "typed", "equal"]
+        .iter()
+        .map(|name| row[&format!("formula.{name}")].clone())
+        .collect();
+    assert_eq!(displays(&answers), ["1", "1", "2", "true"]);
+}
+
+#[test]
+fn a_frontmatter_string_that_is_all_one_markdown_link_is_a_link() {
+    let entries = |text: &str| {
+        let host = format!("---\nk: '{text}'\n---\n");
+        let (_dir, vault) = loaded_vault(&[("T.md", ""), ("A B.md", ""), ("Host.md", &host)]);
+        displays(&vault.links_for("Host.md")).join(" ")
+    };
+    for (text, shown) in [
+        ("[Biz](T.md)", "[[T.md|Biz]]"),
+        ("[](T.md)", "[[T.md]]"),
+        ("[Biz](A%20B.md)", "[[A B.md|Biz]]"),
+        ("[Biz](<A B.md>)", "[[A B.md|Biz]]"),
+        ("[Biz](T.md \"title\")", "[[T.md|Biz]]"),
+        ("[Biz](A B.md)", "[[A|Biz]]"),
+        ("[a [n] b](T.md)", "[[T.md|a [n] b]]"),
+        ("[Biz](#Own)", "[[#Own|Biz]]"),
+        ("see [Biz](T.md)", ""),
+        ("[Biz](T.md) x", ""),
+        ("![Biz](T.md)", ""),
+        ("[u](https://x.y/z)", ""),
+        ("[m](mailto:a@b)", ""),
+        ("[x]()", ""),
+        ("[[]]", ""),
+        ("see [[T]]", ""),
+    ] {
+        assert_eq!(entries(text), shown, "{text}");
+    }
+    let (_dir, vault) = loaded_vault(&[
+        ("T.md", ""),
+        ("Host.md", "---\nk: \"[Biz](./T.md)\"\n---\n"),
+    ]);
+    assert_eq!(displays(&vault.backlinks_for("T.md")), ["[[Host.md|Host]]"]);
+}
+
+#[test]
+fn a_shared_name_leads_a_link_and_a_property_to_the_note_near_them() {
+    let near = "---\np: \"[[Dup]]\"\n---\n[[Dup]]\n";
+    let (_dir, vault) = loaded_vault(&[
+        ("a/Dup.md", ""),
+        ("b/sub/Dup.md", ""),
+        ("Root.md", near),
+        ("b/Near.md", near),
+    ]);
+    assert_eq!(
+        displays(&vault.backlinks_for("a/Dup.md")),
+        ["[[Root.md|Root]]"]
+    );
+    assert_eq!(
+        displays(&vault.backlinks_for("b/sub/Dup.md")),
+        ["[[b/Near.md|Near]]"]
+    );
+
+    let base = "formulas:\n  reaches: 'note.p.asFile().path'\n  root: 'note.p == link(\"Dup\")'\n  entry: 'file.links[0] == note.p'\n  written: 'note.p == \"Dup\"'\nviews:\n  - type: table\n    name: V\n    filters: 'file.hasProperty(\"p\")'\n    order: [file.name, formula.reaches, formula.root, formula.entry, formula.written]\n";
+    let result = query_files(&[
+        ("T.base", base),
+        ("a/Dup.md", ""),
+        ("b/sub/Dup.md", ""),
+        ("Root.md", near),
+        ("b/Near.md", near),
+    ]);
+    let answers: Vec<Vec<String>> = result
+        .rows
+        .iter()
+        .map(|row| {
+            ["reaches", "root", "entry", "written"]
+                .iter()
+                .map(|name| row.values[&format!("formula.{name}")].to_display_string())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            ["b/sub/Dup.md", "false", "true", "true"],
+            ["a/Dup.md", "true", "true", "true"],
+        ]
+    );
+}
+
+#[test]
+fn a_property_link_follows_when_a_nearer_note_of_that_name_appears() {
+    let (dir, vault) = loaded_vault(&[
+        ("a/Dup.md", ""),
+        ("b/Near.md", "---\np: \"[[Dup]]\"\n---\n"),
+    ]);
+    let destination = || {
+        vault.note("b/Near.md").expect("indexed").frontmatter["p"]
+            .link_target()
+            .map(str::to_string)
+    };
+    assert_eq!(destination().as_deref(), Some("a/Dup.md"));
+    put(&dir, "b/Dup.md", "");
+    run(vault.refresh_note("b/Dup.md")).expect("the note is indexed");
+    assert_eq!(destination().as_deref(), Some("b/Dup.md"));
+    assert!(vault.backlinks_for("a/Dup.md").is_empty());
 }

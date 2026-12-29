@@ -20,11 +20,8 @@
 //!
 //!  - A bare `[[Alias]]` does NOT resolve. `aliases` feeds the link *suggester*,
 //!    which emits the piped form `[[Real Name|Alias]]`. Verified on 1.13.7.
-//!  - An exact spelling is answered by FIRST REGISTRATION WINS, over an index
-//!    built from a sorted path list. A spelling that matches no key exactly falls
-//!    through to a folded comparison, and THERE the answer is the shortest path.
-//!    The original's own comments merge the two into one sentence, which its code
-//!    does not do; both are pinned separately in `tests/vault_equivalence.rs`.
+//!  - Of two notes with one name, a link reaches the one below its own note's
+//!    folder first, and then the one with the shortest path. See [`resolve`].
 //!
 //! The index is immutable once built and lives behind one `RwLock<Arc<_>>`: a
 //! reload builds a whole new one and swaps the pointer. The vault is handed out
@@ -37,7 +34,7 @@ pub mod source;
 pub mod webdav;
 
 pub use fs::{FsVaultSource, content_hash};
-pub use resolve::{PathIndex, fold_key, match_path};
+pub use resolve::{PathIndex, fold_key, match_name, match_path};
 pub use source::{
     FileStat, SourceKind, VaultSource, is_base_path, is_indexable, is_note_path,
     normalise_line_endings,
@@ -60,9 +57,7 @@ use regex::Regex;
 
 use crate::error::{BasesError, Result};
 use crate::note::{ParsedNote, TaskItem, WikiLink, parse_note_with_embeds};
-use crate::value::{
-    BasesDate, BasesValue, FileAccessors, FileValue, strip_extension, strip_note_extension,
-};
+use crate::value::{BasesDate, BasesValue, FileAccessors, FileValue, strip_extension};
 
 /// One indexed note, with its frontmatter already coerced.
 #[derive(Debug, Clone)]
@@ -86,8 +81,8 @@ pub struct NoteRecord {
 struct Index {
     /// `Arc` per record so `note()` can hand one out without holding the map
     /// borrowed. The map is a `BTreeMap` rather than an insertion-ordered one
-    /// because key order IS registration order, whatever order a backend lists in
-    /// -- and registration order is what breaks link ties.
+    /// because path order, whatever order a backend lists in, is what breaks a link
+    /// tie between paths of one length.
     notes: BTreeMap<String, Arc<NoteRecord>>,
     bases: Vec<String>,
     by_path: Arc<PathIndex>,
@@ -338,7 +333,7 @@ impl Vault {
         })
     }
 
-    /// Every indexed note, in registration order.
+    /// Every indexed note, in path order.
     pub fn note_paths(&self) -> Vec<String> {
         self.index().notes.keys().cloned().collect()
     }
@@ -357,8 +352,16 @@ impl Vault {
     }
 
     /// Resolve a link target to a vault path, or `None` when unresolved.
+    ///
+    /// For a name an agent gives. A link inside a note goes through
+    /// [`match_path`], which also asks where the link stands.
     pub fn resolve(&self, target: &str) -> Option<String> {
-        self.index().resolve(target)
+        match_name(target, &self.index().by_path)
+    }
+
+    /// Where a link leads that stands in no note: `link()`, `file()` and text.
+    pub fn resolve_from_root(&self, target: &str) -> Option<String> {
+        self.index().resolve(target, "")
     }
 
     /// Resolve what a caller or an embed calls a Base to its vault path.
@@ -366,10 +369,15 @@ impl Vault {
     /// A full path, or a bare file name for a Base in any folder. The `.base` is
     /// required, because without it the name is a note's.
     pub fn resolve_base(&self, target: &str) -> Option<String> {
+        self.resolve_base_from(target, "")
+    }
+
+    /// The same for an embed in the note at `source`, which prefers the Bases near it.
+    pub fn resolve_base_from(&self, target: &str, source: &str) -> Option<String> {
         if !target.to_lowercase().ends_with(source::BASE_EXT) {
             return None;
         }
-        match_path(target, &self.index().bases_by_path)
+        match_path(target, source, &self.index().bases_by_path)
     }
 
     /// A `FileValue` with accessors bound to this vault.
@@ -431,7 +439,7 @@ impl Vault {
         let vault = Arc::clone(self);
         let resolve = Arc::new(move |target: &str| {
             vault
-                .resolve(target)
+                .resolve_from_root(target)
                 .map(|resolved| vault.file_value(&resolved))
         });
 
@@ -485,17 +493,17 @@ impl Vault {
         dedupe(out)
     }
 
-    /// `file.links`: every wikilink in the frontmatter, then the body's links and
+    /// `file.links`: every link in the frontmatter, then the body's links and
     /// embeds.
     pub fn links_for(&self, path: &str) -> Vec<BasesValue> {
         self.index().links_for(path)
     }
 
     pub fn embeds_for(&self, path: &str) -> Vec<BasesValue> {
-        let Some(note) = self.note(path) else {
+        let index = self.index();
+        let Some(note) = index.notes.get(path) else {
             return Vec::new();
         };
-        let index = self.index();
         note.parsed
             .embeds
             .iter()
@@ -531,11 +539,6 @@ impl Vault {
         note.parsed.tasks.iter().map(task_value).collect()
     }
 
-    /// Wrap a link target as a link, resolving it when possible.
-    pub fn link_value(&self, target: &str, display: Option<&str>) -> BasesValue {
-        self.index().link_value(target, display)
-    }
-
     /// `file.properties` for a note, or an empty map for one that is not indexed.
     fn properties_for(&self, path: &str) -> BTreeMap<String, BasesValue> {
         self.note(path)
@@ -556,19 +559,8 @@ impl Vault {
 }
 
 impl Index {
-    fn resolve(&self, target: &str) -> Option<String> {
-        match_path(target, &self.by_path)
-    }
-
-    fn link_value(&self, target: &str, display: Option<&str>) -> BasesValue {
-        BasesValue::Link {
-            target: target.to_string(),
-            display: display.map(str::to_string),
-            // A `#heading` or `#^block` suffix names a place INSIDE the note, so
-            // resolution uses the part before it — measured against Obsidian
-            // 1.14.4, `[[Some Note#Section]].asFile().path` is the note's path.
-            resolved: self.resolve(target.split('#').next().unwrap_or(target)),
-        }
+    fn resolve(&self, target: &str, source: &str) -> Option<String> {
+        match_path(target, source, &self.by_path)
     }
 
     /// A link as an element of `source`'s `file.links` or `file.embeds`.
@@ -576,16 +568,75 @@ impl Index {
     /// `[[#Heading]]` has no target of its own: it leads back into `source`,
     /// which makes the note its own backlink.
     fn link_value_for(&self, source: &str, target: &str, alias: Option<&str>) -> BasesValue {
-        let before = target.split('#').next().unwrap_or(target);
         BasesValue::Link {
             target: target.to_string(),
             display: link_display(target, alias),
-            resolved: if before.is_empty() {
-                Some(source.to_string())
-            } else {
-                self.resolve(before)
-            },
+            resolved: self.destination(source, target),
         }
+    }
+
+    /// The note a link in `source` leads to. The `#subpath` names a place inside it.
+    fn destination(&self, source: &str, target: &str) -> Option<String> {
+        let before = target.split('#').next().unwrap_or(target);
+        if before.is_empty() {
+            Some(source.to_string())
+        } else {
+            self.resolve(before, source)
+        }
+    }
+
+    /// `value` with its links resolved from `source`, or `None` when it holds none.
+    ///
+    /// A property keeps where its links lead, because the note that wrote them
+    /// decides that and an expression reading them has forgotten which it was.
+    fn with_destinations(&self, source: &str, value: &BasesValue) -> Option<BasesValue> {
+        match value {
+            BasesValue::Link {
+                target, display, ..
+            } => Some(BasesValue::Link {
+                target: target.clone(),
+                display: display.clone(),
+                resolved: self.destination(source, target),
+            }),
+            BasesValue::List(items) => {
+                let linked: Vec<Option<BasesValue>> = items
+                    .iter()
+                    .map(|item| self.with_destinations(source, item))
+                    .collect();
+                linked.iter().any(Option::is_some).then(|| {
+                    BasesValue::List(
+                        linked
+                            .into_iter()
+                            .zip(items)
+                            .map(|(linked, item)| linked.unwrap_or_else(|| item.clone()))
+                            .collect(),
+                    )
+                })
+            }
+            BasesValue::Namespace(map) => self
+                .properties_with_destinations(source, map)
+                .map(|map| BasesValue::Namespace(Arc::new(map))),
+            _ => None,
+        }
+    }
+
+    fn properties_with_destinations(
+        &self,
+        source: &str,
+        properties: &BTreeMap<String, BasesValue>,
+    ) -> Option<BTreeMap<String, BasesValue>> {
+        let linked: Vec<(&String, BasesValue)> = properties
+            .iter()
+            .filter_map(|(key, value)| Some((key, self.with_destinations(source, value)?)))
+            .collect();
+        if linked.is_empty() {
+            return None;
+        }
+        let mut out = properties.clone();
+        for (key, value) in linked {
+            out.insert(key.clone(), value);
+        }
+        Some(out)
     }
 
     /// Repeats are kept: a note that links somewhere twice holds two links.
@@ -598,10 +649,8 @@ impl Index {
             return Vec::new();
         };
         let mut out: Vec<BasesValue> = Vec::new();
-        for text in &note.parsed.frontmatter_links {
-            if let Some((target, display)) = wikilink(text, |inner| inner.split_once('|')) {
-                out.push(self.link_value_for(path, &target, display.as_deref()));
-            }
+        for (target, display) in &note.parsed.frontmatter_links {
+            out.push(self.link_value_for(path, target, display.as_deref()));
         }
         let (embeds, links): (Vec<_>, Vec<_>) =
             note.parsed.links.iter().partition(|link| link.embedded);
@@ -718,34 +767,13 @@ fn record_for(
     })
 }
 
-/// Every path under the four keys Obsidian's resolver accepts: full path, path
-/// without `.md`, and the basename with and without its `.md`.
-fn build_by_path(notes: &BTreeMap<String, Arc<NoteRecord>>) -> PathIndex {
-    let mut by_path = PathIndex::default();
-    for path in notes.keys() {
-        register(&mut by_path, path, path);
-        register(&mut by_path, path, strip_note_extension(path));
-        let base = path.rsplit('/').next().unwrap_or(path);
-        register(&mut by_path, path, base);
-        register(&mut by_path, path, strip_note_extension(base));
+/// In path order, which breaks a tie between paths of one length.
+fn path_index<'a>(paths: impl IntoIterator<Item = &'a String>) -> PathIndex {
+    let mut index = PathIndex::new();
+    for path in paths {
+        index.insert(path);
     }
-    by_path
-}
-
-fn build_bases_by_path(bases: &[String]) -> PathIndex {
-    let mut bases_by_path = PathIndex::default();
-    for path in bases {
-        register(&mut bases_by_path, path, path);
-    }
-    // `![[Tickets.base]]` names a Base by file name wherever it lives, and the
-    // shortest path wins a tie, as it does for a note.
-    let mut by_length: Vec<&String> = bases.iter().collect();
-    by_length.sort_by_key(|path| path.chars().count());
-    for path in by_length {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        register(&mut bases_by_path, path, name);
-    }
-    bases_by_path
+    index
 }
 
 /// The notes `path` links to, each once however often it is linked.
@@ -782,12 +810,12 @@ fn build_index(
     let by_path = if same_paths {
         Arc::clone(&previous.by_path)
     } else {
-        Arc::new(build_by_path(&notes))
+        Arc::new(path_index(notes.keys()))
     };
     let bases_by_path = if same_bases {
         Arc::clone(&previous.bases_by_path)
     } else {
-        Arc::new(build_bases_by_path(&bases))
+        Arc::new(path_index(&bases))
     };
 
     let mut next = Index {
@@ -798,6 +826,28 @@ fn build_index(
         backlinks: HashMap::new(),
         loaded: true,
     };
+
+    let relinked: Vec<(String, BTreeMap<String, BasesValue>)> = next
+        .notes
+        .iter()
+        .filter(|(path, record)| {
+            // Untouched, among the same paths: its links lead where they did.
+            !same_paths
+                || !previous
+                    .notes
+                    .get(*path)
+                    .is_some_and(|old| Arc::ptr_eq(old, record))
+        })
+        .filter_map(|(path, record)| {
+            let linked = next.properties_with_destinations(path, &record.frontmatter)?;
+            (linked != *record.frontmatter).then(|| (path.clone(), linked))
+        })
+        .collect();
+    for (path, frontmatter) in relinked {
+        if let Some(record) = next.notes.get_mut(&path) {
+            Arc::make_mut(record).frontmatter = Arc::new(frontmatter);
+        }
+    }
 
     if same_paths {
         next.backlinks = previous.backlinks.clone();
@@ -851,26 +901,14 @@ fn remove_backlink(backlinks: &mut HashMap<String, Vec<Arc<str>>>, target: &str,
     }
 }
 
-/// First registration wins, which is what breaks a tie in link resolution.
-fn register(index: &mut PathIndex, path: &str, key: &str) {
-    index.insert_if_absent(key, path);
-}
-
 fn epoch() -> DateTime<FixedOffset> {
     DateTime::from_timestamp_millis(0)
         .expect("the epoch is representable")
         .fixed_offset()
 }
 
-/// Drop repeats, keeping the first occurrence.
-///
-/// Keyed on the value's own rendered text, which is what every kind of value
-/// here renders to except one: the original keyed on `String(value)`, and
-/// `String()` of a link object is `"[object Object]"`, so its `file.links` and
-/// `file.embeds` collapsed to a single element however many links a note had.
-/// Keying on the rendered text is the evident intent, and the corpus never has
-/// two links on one note, so no assertion in either suite can tell the two
-/// implementations apart.
+/// A note's tags without repeats, keeping the first of each. Spelling counts:
+/// `#body` and `#Body` both stay. Measured on 1.16.2.
 fn dedupe(values: Vec<BasesValue>) -> Vec<BasesValue> {
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
     let mut out: Vec<BasesValue> = Vec::new();
@@ -936,7 +974,7 @@ fn coerce_value(value: &BasesValue) -> BasesValue {
 /// Nothing is trimmed: Obsidian's own matchers run against the string as
 /// written, so `" [[Some Note]] "` and `" 2026-01-05 "` are plain strings.
 fn coerce_string(text: &str) -> BasesValue {
-    if let Some((target, display)) = wikilink(text, |inner| inner.rsplit_once('|')) {
+    if let Some((target, display)) = wikilink(text) {
         return BasesValue::Link {
             target,
             display,
@@ -956,24 +994,21 @@ fn coerce_string(text: &str) -> BasesValue {
 
 /// `[[Target]]`, `[[Target|Display]]` and `[[Target#Subpath]]`.
 ///
-/// `split` says which `|` ends the target, because Obsidian has two answers for
-/// `[[a|b|c]]`. As an entry of `file.links` it leads to `a`, wherever in the note
-/// it stands; as a property VALUE its target is `a|b`. Measured on 1.16.2.
+/// The LAST `|` ends the target of a link that is a property VALUE: `[[a|b|c]]`
+/// has the target `a|b`. The entry it makes in `file.links` ends at the first one,
+/// and [`crate::note`] reads that. Measured on 1.16.2.
 ///
 /// The `#Subpath` stays **in the target**: `[[Some Note#Section]]` has a target
 /// of `Some Note#Section`, a length of 17, and `contains("#")` is true. The link
 /// still resolves, because resolution takes the part before the `#`.
-fn wikilink(
-    text: &str,
-    split: impl Fn(&str) -> Option<(&str, &str)>,
-) -> Option<(String, Option<String>)> {
+fn wikilink(text: &str) -> Option<(String, Option<String>)> {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let inner = PATTERN
         .get_or_init(|| Regex::new(r"^\[\[([^\]]*)\]\]$").expect("the wikilink pattern is valid"))
         .captures(text)?
         .get(1)?
         .as_str();
-    Some(match split(inner) {
+    Some(match inner.rsplit_once('|') {
         Some((target, display)) => (target.to_string(), Some(display.to_string())),
         None => (inner.to_string(), None),
     })

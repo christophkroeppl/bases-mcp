@@ -386,6 +386,7 @@ fn links_are_extracted_in_document_order_with_byte_offsets() {
             ("B", Some("sub"), Some("C"), false),
             ("Tickets.base", None, None, true),
             ("Target.md", None, Some("D"), false),
+            ("", Some("anchor"), Some("F"), false),
         ]
     );
     // A span covers the link syntax, not just the target, and offsets are bytes.

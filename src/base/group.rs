@@ -167,11 +167,7 @@ fn group_key(value: &BasesValue) -> String {
     match value {
         blank if is_blank(blank) => EMPTY.to_string(),
         BasesValue::List(items) => items.iter().map(group_key).collect::<Vec<_>>().join(", "),
-        // Falling back to the written target when unresolved keeps the row
-        // somewhere rather than dropping it into "(empty)".
-        BasesValue::Link {
-            target, resolved, ..
-        } => resolved.clone().unwrap_or_else(|| target.clone()),
+        BasesValue::Link { target, .. } => target.clone(),
         other => other.to_display_string(),
     }
 }

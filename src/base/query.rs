@@ -177,7 +177,7 @@ pub fn query_base(
 
     // `groupOrder` is a filter as much as an order: a row whose group is not
     // listed is not in the view, so it goes before the count and the limit.
-    let resolve = |target: &str| vault.resolve(target);
+    let resolve = |target: &str| vault.resolve_from_root(target);
     let group_order = view
         .group_by
         .as_ref()
