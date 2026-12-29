@@ -18,7 +18,7 @@
 //! claims are observable.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use bases_mcp::error::{BasesError, Result};
@@ -108,6 +108,11 @@ impl FakeDav {
     /// A server that never answers, so the request budget is what ends the call.
     pub fn wedged(&self) {
         *self.timeout.write().unwrap() = true;
+    }
+
+    /// Store bytes as an outside writer would, with no request recorded.
+    pub fn put_outside(&self, path: &str, content: &str) {
+        self.store(path, content.to_string());
     }
 
     /// The bytes at a vault path, as the server holds them.
@@ -244,6 +249,17 @@ impl FakeDav {
         }
         self.dirs.write().unwrap().insert(path.to_string());
         refusal(201, "Created")
+    }
+}
+
+/// A `FakeDav` behind the transport trait, shared so the test can read the
+/// request log after handing the server to a source.
+pub struct SharedTransport(pub Arc<FakeDav>);
+
+#[async_trait]
+impl WebdavTransport for SharedTransport {
+    async fn send(&self, request: DavRequest) -> Result<DavResponse> {
+        self.0.send(request).await
     }
 }
 

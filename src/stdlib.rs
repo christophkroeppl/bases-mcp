@@ -10,6 +10,7 @@
 //! satisfy more than one structural test.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use chrono::{
@@ -1565,24 +1566,35 @@ fn m_str_replace(
     }
 }
 
-/// A regex literal, compiled and kept.
+thread_local! {
+    static REGEX_CACHE: std::cell::RefCell<Vec<(RegexLiteral, Rc<regex::Regex>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const REGEX_CACHE_LIMIT: usize = 32;
+
+/// A regex literal, compiled and kept in a small most-recently-used list.
 ///
 /// The lexer already compiled it once to reject a bad pattern, but the AST keeps
 /// only its text, and a column applies one literal to every note in the vault.
-fn compile_regex(literal: &RegexLiteral) -> Result<regex::Regex> {
-    thread_local! {
-        static LAST: std::cell::RefCell<Option<(RegexLiteral, regex::Regex)>> =
-            const { std::cell::RefCell::new(None) };
-    }
-    LAST.with_borrow_mut(|last| {
-        if let Some((known, compiled)) = last
-            && known == literal
-        {
-            return Ok(compiled.clone());
+///
+/// Shared by `Rc` and not cloned: a cloned `Regex` starts with no scratch space,
+/// and would allocate it again for every row.
+fn compile_regex(literal: &RegexLiteral) -> Result<Rc<regex::Regex>> {
+    REGEX_CACHE.with_borrow_mut(|cache| {
+        if let Some(at) = cache.iter().position(|(known, _)| known == literal) {
+            let entry = cache.remove(at);
+            let compiled = Rc::clone(&entry.1);
+            cache.push(entry);
+            return Ok(compiled);
         }
         let compiled = regex::Regex::new(&literal.to_pattern())
             .map_err(|e| BasesError::new(format!("Invalid regular expression: {e}")))?;
-        *last = Some((literal.clone(), compiled.clone()));
+        let compiled = Rc::new(compiled);
+        cache.push((literal.clone(), Rc::clone(&compiled)));
+        if cache.len() > REGEX_CACHE_LIMIT {
+            cache.remove(0);
+        }
         Ok(compiled)
     })
 }
@@ -2735,4 +2747,42 @@ pub fn add_months(d: &BasesDate, months: i64) -> Result<BasesDate> {
         d.at_wall_clock(day.and_time(wall.time()))
     })();
     shifted.ok_or_else(|| BasesError::new("Date arithmetic overflowed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_regex_cache_stays_bounded() {
+        for index in 0..40 {
+            let literal = RegexLiteral {
+                body: format!("pattern{index}"),
+                flags: String::new(),
+            };
+            let compiled = compile_regex(&literal).expect("the pattern compiles");
+            assert!(compiled.is_match(&format!("pattern{index}")));
+        }
+        REGEX_CACHE.with_borrow(|cache| {
+            assert!(
+                cache.len() <= REGEX_CACHE_LIMIT,
+                "the cache holds {} entries",
+                cache.len()
+            );
+        });
+
+        let first = RegexLiteral {
+            body: "alpha".to_string(),
+            flags: String::new(),
+        };
+        let second = RegexLiteral {
+            body: "beta".to_string(),
+            flags: String::new(),
+        };
+        for _ in 0..3 {
+            assert!(compile_regex(&first).expect("compiles").is_match("alpha"));
+            assert!(compile_regex(&second).expect("compiles").is_match("beta"));
+            assert!(!compile_regex(&first).expect("compiles").is_match("beta"));
+        }
+    }
 }

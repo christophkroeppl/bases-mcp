@@ -1045,6 +1045,7 @@ Before this the index was built once at startup and rebuilt only by our own
 writes, so an edit made in Obsidian was invisible until then. The interval exists
 for WebDAV, where a listing is one request per folder. One query always sees one
 index: a refresh swaps in a new one and never edits the old one under a reader.
+After one of our own writes the next tool call re-lists at once.
 
 ---
 

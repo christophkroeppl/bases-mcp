@@ -19,7 +19,7 @@ use crate::evaluator::{
     EvalContext, ThisContext, evaluate, evaluate_expression, find_this_reference, query_clock,
     read_member,
 };
-use crate::parser::{parse, try_parse};
+use crate::parser::parse;
 use crate::stdlib::SortKey;
 use crate::value::{BasesDate, BasesValue};
 use crate::vault::Vault;
@@ -32,9 +32,9 @@ use super::parse::{BaseFile, BaseView, Direction, FilterNode, SortEntry, select_
 pub struct ResolvedRow {
     pub path: String,
     /// Computed formula values, keyed by formula name.
-    pub formula: BTreeMap<String, BasesValue>,
+    pub formula: Arc<BTreeMap<String, BasesValue>>,
     /// Cached property values, keyed by canonical Property ID.
-    pub values: BTreeMap<String, BasesValue>,
+    pub values: Arc<BTreeMap<String, BasesValue>>,
 }
 
 /// Rows sharing one `groupBy` value.
@@ -91,19 +91,20 @@ pub fn query_base(
     // not a per-row value: a note's mtime is a property of the note.
     let clock = query_clock();
 
-    // Formulas first: they may reference each other, so order them.
-    let formula_order = order_formulas(&base.formulas)?;
-    let mut compiled: Vec<Node> = Vec::with_capacity(formula_order.len());
-    for name in &formula_order {
-        let node = parse(&base.formulas[name]).map_err(|error| {
+    // Formulas first: they may reference each other, so order them. A cycle is
+    // reported before any parse error, and parse errors surface in evaluation
+    // order, as they did when the ordering pass parsed on its own.
+    let mut formulas: Vec<(String, Node)> = Vec::with_capacity(base.formulas.len());
+    for (name, parsed) in compile_formulas(&base.formulas)? {
+        let node = parsed.map_err(|error| {
             BasesError::new(format!(
                 "Formula \"{name}\" failed to parse: {}",
                 error.display_message()
             ))
-            .with_construct(name)
+            .with_construct(&name)
             .with_note(base_path)
         })?;
-        compiled.push(node);
+        formulas.push((name, node));
     }
 
     // Pre-parse the filters once rather than per note.
@@ -118,9 +119,9 @@ pub fn query_base(
     // `this` behind a short-circuit would otherwise be reached for some notes and
     // not for others, and D1 promises a refusal rather than a partial answer.
     if this_value.is_none() {
-        let reference = compiled
+        let reference = formulas
             .iter()
-            .find_map(find_this_reference)
+            .find_map(|(_, node)| find_this_reference(node))
             .or_else(|| global_filter.as_ref().and_then(filter_this_reference))
             .or_else(|| view_filter.as_ref().and_then(filter_this_reference));
         if let Some(base) = reference {
@@ -128,19 +129,14 @@ pub fn query_base(
         }
     }
 
-    let mut rows: Vec<ResolvedRow> = Vec::new();
+    let mut matched: Vec<EvalContext> = Vec::new();
     for note_path in vault.note_paths() {
-        let mut ctx = context_for(
-            vault,
-            &note_path,
-            BTreeMap::new(),
-            this_value.as_ref(),
-            &clock,
-        );
+        let mut ctx = context_for(vault, &note_path, this_value.as_ref(), &clock);
         // Every formula, once, for this note. `ctx.formula` is filled as we go so
         // a formula referencing another sees the value already computed for it.
-        for (name, node) in formula_order.iter().zip(&compiled) {
-            ctx.formula.insert(name.clone(), evaluate(node, &ctx)?);
+        for (name, node) in &formulas {
+            let value = evaluate(node, &ctx)?;
+            Arc::make_mut(&mut ctx.formula).insert(name.clone(), value);
         }
         if let Some(filter) = &global_filter
             && !run_filter(filter, &ctx)?
@@ -152,29 +148,32 @@ pub fn query_base(
         {
             continue;
         }
-        rows.push(ResolvedRow {
-            path: note_path,
-            formula: ctx.formula,
-            values: BTreeMap::new(),
-        });
+        matched.push(ctx);
     }
 
-    let total = rows.len();
+    let total = matched.len();
 
     // Cache the property values each row needs, after filtering: a note that
-    // matched nothing never pays for them.
-    let needed = collect_properties(base, view);
-    for row in &mut rows {
-        let ctx = context_for(
-            vault,
-            &row.path,
-            row.formula.clone(),
-            this_value.as_ref(),
-            &clock,
-        );
-        for id in &needed {
-            row.values.insert(id.clone(), resolve_property(id, &ctx)?);
+    // matched nothing never pays for them. The columns stay a second pass, so
+    // a filter error in a later note still wins over a column error earlier.
+    let columns: Vec<(String, CompiledProperty)> = collect_properties(base, view)
+        .into_iter()
+        .map(|id| {
+            let column = CompiledProperty::compile(&id, this_value.is_some());
+            (id, column)
+        })
+        .collect();
+    let mut rows: Vec<ResolvedRow> = Vec::with_capacity(total);
+    for ctx in matched {
+        let mut values = BTreeMap::new();
+        for (id, column) in &columns {
+            values.insert(id.clone(), column.resolve(&ctx)?);
         }
+        rows.push(ResolvedRow {
+            path: ctx.file.path.clone(),
+            formula: ctx.formula,
+            values: Arc::new(values),
+        });
     }
 
     // Sort. `sort` is authoritative; `groupBy` then applies within groups.
@@ -235,8 +234,8 @@ pub fn resolve_host_note(vault: &Arc<Vault>, context: Option<&str>) -> Result<Op
     };
     let record = vault.note(&resolved).expect("a resolved path is indexed");
     Ok(Some(ThisContext {
-        file: vault.file_value(&resolved),
-        note: (*record.frontmatter).clone(),
+        file: Arc::new(vault.file_value(&resolved)),
+        note: Arc::clone(&record.frontmatter),
     }))
 }
 
@@ -417,14 +416,28 @@ fn run_filter_within(filter: &CompiledFilter, ctx: &EvalContext, depth: &Depth) 
 /// ordered would mean an insertion-ordered map in [`BaseFile`] purely to move a
 /// rotation inside a refusal message, which is not a trade worth making.
 pub fn order_formulas(formulas: &BTreeMap<String, String>) -> Result<Vec<String>> {
-    // A formula that does not parse has no dependencies here; compiling it is
-    // what reports it.
-    let deps: BTreeMap<&str, BTreeSet<&str>> = formulas
+    Ok(compile_formulas(formulas)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Parse each formula once and order them, sharing the work between
+/// [`order_formulas`] and [`query_base`]. A formula that does not parse has
+/// no dependencies; its error rides along and is reported by the caller in
+/// evaluation order, after any cycle.
+fn compile_formulas(
+    formulas: &BTreeMap<String, String>,
+) -> Result<Vec<(String, std::result::Result<Node, BasesError>)>> {
+    let parsed: BTreeMap<&str, std::result::Result<Node, BasesError>> = formulas
         .iter()
-        .map(|(name, source)| {
-            let ast = try_parse(source);
+        .map(|(name, source)| (name.as_str(), parse(source)))
+        .collect();
+    let deps: BTreeMap<&str, BTreeSet<&str>> = formulas
+        .keys()
+        .map(|name| {
             let mut found = Vec::new();
-            if let Some(ast) = &ast {
+            if let Ok(ast) = &parsed[name.as_str()] {
                 ast.formula_references(&mut found);
             }
             let known = found
@@ -441,7 +454,18 @@ pub fn order_formulas(formulas: &BTreeMap<String, String>) -> Result<Vec<String>
     for name in deps.keys() {
         visit(name, &deps, &mut done, &mut out)?;
     }
-    Ok(out)
+
+    let mut parsed: BTreeMap<String, std::result::Result<Node, BasesError>> = parsed
+        .into_iter()
+        .map(|(name, result)| (name.to_string(), result))
+        .collect();
+    Ok(out
+        .into_iter()
+        .map(|name| {
+            let result = parsed.remove(&name).expect("every name was parsed");
+            (name, result)
+        })
+        .collect())
 }
 
 /// Depth-first, recording the path so a cycle reports the chain that closed it.
@@ -521,29 +545,61 @@ pub fn canonical(id: &str) -> String {
 }
 
 pub fn resolve_property(id: &str, ctx: &EvalContext) -> Result<BasesValue> {
-    let prop = canonical(id);
-    if let Some(name) = prop.strip_prefix("formula.") {
-        return Ok(ctx.formula.get(name).cloned().unwrap_or(BasesValue::Null));
-    }
-    if let Some(key) = prop.strip_prefix("note.") {
-        // Looked up, not evaluated: a Property ID is a key and not an
-        // expression, so `due-date` is a property and not a subtraction.
-        if let Some(value) = ctx.note.get(key) {
-            return Ok(value.clone());
+    CompiledProperty::compile(id, ctx.this_value.is_some()).resolve(ctx)
+}
+
+/// A Property ID, compiled once per query.
+enum CompiledProperty {
+    Formula(String),
+    Note(String),
+    /// `file.*` members are handled natively by the FileValue, and expression
+    /// syntax covers them, so the evaluator is reused.
+    File(Node),
+    /// A parse failure, or a `this` reference with no host: evaluated from its
+    /// source at row time, so the error only occurs when there is a row.
+    Refused(String),
+}
+
+impl CompiledProperty {
+    fn compile(id: &str, has_host: bool) -> Self {
+        let prop = canonical(id);
+        if let Some(name) = prop.strip_prefix("formula.") {
+            return Self::Formula(name.to_string());
         }
-        // A dotted ID can still reach INTO a value, as `note.tags.length` does.
-        return Ok(match key.split_once('.') {
-            Some((head, rest)) => {
-                let root = ctx.note.get(head).unwrap_or(&BasesValue::Null);
-                rest.split('.')
-                    .fold(root.clone(), |value, part| read_member(&value, part))
-            }
-            None => BasesValue::Null,
-        });
+        if let Some(key) = prop.strip_prefix("note.") {
+            return Self::Note(key.to_string());
+        }
+        match parse(&prop) {
+            Ok(node) if has_host || find_this_reference(&node).is_none() => Self::File(node),
+            _ => Self::Refused(prop),
+        }
     }
-    // `file.*` members are handled natively by the FileValue; expression syntax
-    // covers them too (e.g. `file.name`), so reuse the evaluator.
-    evaluate_expression(&prop, ctx)
+
+    fn resolve(&self, ctx: &EvalContext) -> Result<BasesValue> {
+        match self {
+            Self::Formula(name) => Ok(ctx.formula.get(name).cloned().unwrap_or(BasesValue::Null)),
+            Self::Note(key) => Ok(resolve_note_key(key, ctx)),
+            Self::File(node) => evaluate(node, ctx),
+            Self::Refused(source) => evaluate_expression(source, ctx),
+        }
+    }
+}
+
+fn resolve_note_key(key: &str, ctx: &EvalContext) -> BasesValue {
+    // Looked up, not evaluated: a Property ID is a key and not an
+    // expression, so `due-date` is a property and not a subtraction.
+    if let Some(value) = ctx.note.get(key) {
+        return value.clone();
+    }
+    // A dotted ID can still reach INTO a value, as `note.tags.length` does.
+    match key.split_once('.') {
+        Some((head, rest)) => {
+            let root = ctx.note.get(head).unwrap_or(&BasesValue::Null);
+            rest.split('.')
+                .fold(root.clone(), |value, part| read_member(&value, part))
+        }
+        None => BasesValue::Null,
+    }
 }
 
 /// The evaluation context for one note.
@@ -553,16 +609,13 @@ pub fn resolve_property(id: &str, ctx: &EvalContext) -> Result<BasesValue> {
 fn context_for(
     vault: &Arc<Vault>,
     path: &str,
-    formula: BTreeMap<String, BasesValue>,
     this_value: Option<&ThisContext>,
     clock: &BasesDate,
 ) -> EvalContext {
-    let mut ctx = EvalContext::new(vault.file_value(path), clock.clone());
-    ctx.note = vault
-        .note(path)
-        .map(|record| (*record.frontmatter).clone())
-        .unwrap_or_default();
-    ctx.formula = formula;
+    let mut ctx = EvalContext::new(Arc::new(vault.file_value(path)), clock.clone());
+    if let Some(record) = vault.note(path) {
+        ctx.note = Arc::clone(&record.frontmatter);
+    }
     ctx.this_value = this_value.cloned();
     ctx
 }

@@ -184,17 +184,6 @@ impl Resolver {
         self.vault.backend()
     }
 
-    /// The backend, shared, so a verification vault can splice a note into it.
-    ///
-    /// The overlay the verify step builds wraps the REAL backend rather than a
-    /// copy of the listing: link resolution, tag collection and frontmatter
-    /// coercion are exactly the machinery a filter like
-    /// `project.contains(link(this.file.name))` depends on, and a hand-built
-    /// stand-in would be a second, drifting implementation of all three.
-    pub fn shared_backend(&self) -> Arc<dyn VaultSource> {
-        self.vault.shared_source()
-    }
-
     pub fn drafts(&self) -> &crate::drafts::DraftStore {
         &self.drafts
     }
@@ -220,8 +209,8 @@ impl Resolver {
     /// A failure here is not the write's: reporting one would tell the agent to
     /// repeat an edit that is on disk. The index is marked stale instead, so the
     /// next call reloads or reports the problem as its own.
-    async fn reindex_after_write(&self) {
-        if let Err(error) = self.vault.reload().await {
+    async fn reindex_after_write(&self, path: &str) {
+        if let Err(error) = self.vault.refresh_note(path).await {
             self.vault.mark_stale();
             eprintln!(
                 "bases-mcp: the write landed but reindexing failed: {}",
@@ -266,13 +255,8 @@ impl Resolver {
     /// An exact indexed path wins, then link resolution, and then a refusal
     /// naming what was asked for.
     pub fn resolve_base_path(&self, path: &str) -> Result<String> {
-        if let Some(exact) = self
-            .vault
-            .base_paths()
-            .into_iter()
-            .find(|candidate| candidate == path)
-        {
-            return Ok(exact);
+        if self.vault.has_base(path) {
+            return Ok(path.to_string());
         }
         match self.vault.resolve_base(path) {
             Some(resolved) => Ok(resolved),
@@ -434,13 +418,8 @@ impl Resolver {
 
     /// The vault path of a note, from whatever the caller called it.
     pub fn resolve_note_path(&self, path: &str) -> Result<String> {
-        if let Some(exact) = self
-            .vault
-            .note_paths()
-            .into_iter()
-            .find(|candidate| candidate == path)
-        {
-            return Ok(exact);
+        if self.vault.has_note(path) {
+            return Ok(path.to_string());
         }
         match self.vault.resolve(path) {
             Some(resolved) if resolved.ends_with(".md") => Ok(resolved),
@@ -532,7 +511,7 @@ impl Resolver {
 
         if result.text != original {
             self.backend().write_text(&resolved, &result.text).await?;
-            self.reindex_after_write().await;
+            self.reindex_after_write(&resolved).await;
         }
         Ok((resolved, result).into())
     }
@@ -549,7 +528,7 @@ impl Resolver {
             self.backend().ensure_dir(&path[..slash]).await?;
         }
         self.backend().write_new(path, content).await?;
-        self.reindex_after_write().await;
+        self.reindex_after_write(path).await;
         Ok(path.to_string())
     }
 

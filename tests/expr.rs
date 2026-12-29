@@ -84,12 +84,12 @@ fn make_ctx(options: Option<AccessorsOptions>) -> EvalContext {
     );
 
     let mut ctx = EvalContext::new(file, opts.clock.clone().unwrap_or_else(|| clock_at(0)));
-    ctx.note = opts.note.clone();
+    ctx.note = Arc::new(opts.note.clone());
     if let Some(this_path) = &opts.this_path {
         let host = FileValue::new(this_path.to_string(), accessors_shim());
         ctx.this_value = Some(ThisContext {
-            file: host,
-            note: opts.this_note.clone(),
+            file: Arc::new(host),
+            note: Arc::new(opts.this_note.clone()),
         });
     }
     ctx
