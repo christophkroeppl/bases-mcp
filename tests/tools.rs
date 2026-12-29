@@ -268,6 +268,30 @@ fn list_bases_answers_with_both_channels_and_a_count() {
     );
 }
 
+#[test]
+fn a_broken_base_is_listed_with_its_error_and_hides_no_other() {
+    let dir = tempfile::TempDir::new().expect("a temp dir");
+    std::fs::write(dir.path().join("Bad.base"), "views: null\n").expect("writes");
+    std::fs::write(
+        dir.path().join("Good.base"),
+        "views:\n  - type: table\n    name: All\n",
+    )
+    .expect("writes");
+    let resolver = futures_block_on(Resolver::open_dir(dir.path())).expect("the vault opens");
+    let surface = ToolSurface::new(std::sync::Arc::new(resolver));
+    let result = call(&surface, "list_bases", json!({}));
+
+    assert!(is_ok(&result));
+    assert_eq!(health_of(&result), "partial-with-errors");
+    let bases = &structured(&result)["bases"];
+    assert_eq!(bases[0]["path"], "Bad.base");
+    assert_eq!(bases[0]["views"], json!([]));
+    let error = bases[0]["error"].as_str().expect("an error");
+    assert!(error.contains("Bad.base"), "{error}");
+    assert_eq!(bases[1]["views"][0]["name"], "All");
+    assert!(bases[1].get("error").is_none(), "{}", bases[1]);
+}
+
 // ---------------------------------------------------------------------------
 // resolve_base
 // ---------------------------------------------------------------------------

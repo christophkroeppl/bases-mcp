@@ -42,7 +42,10 @@ use crate::vault::{FsVaultSource, Vault, VaultSource, normalise_line_endings};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseSummary {
     pub path: String,
+    /// Empty only for a Base that cannot be read: a readable one has a view.
     pub views: Vec<ViewSummary>,
+    /// Why the file cannot be read as a Base, when it cannot.
+    pub error: Option<String>,
 }
 
 /// One view, by name and layout type.
@@ -221,25 +224,24 @@ impl Resolver {
 
     /// Every base in the vault, with the views each declares.
     ///
-    /// A base that fails to parse fails the whole listing rather than being
-    /// skipped: an agent asking what exists cannot act on a list with a silent
-    /// hole in it, and the error names the file.
+    /// A base that fails to parse is listed with its error. Leaving it out would
+    /// be a silent hole, and failing the listing would let one bad file hide every
+    /// good one.
     pub async fn list_bases(&self) -> Result<Vec<BaseSummary>> {
         let mut out = Vec::new();
         for path in self.vault.base_paths() {
             let text = self.vault.read_note(&path).await?;
-            let base = parse_base(&path, &text)?;
-            out.push(BaseSummary {
-                path,
-                views: base
-                    .views
-                    .iter()
-                    .map(|view| ViewSummary {
-                        name: view.name.clone(),
-                        view_type: view.view_type.clone(),
-                    })
-                    .collect(),
-            });
+            let (views, error) = match parse_base(&path, &text) {
+                Ok(base) => {
+                    let views = base.views.into_iter().map(|view| ViewSummary {
+                        name: view.name,
+                        view_type: view.view_type,
+                    });
+                    (views.collect(), None)
+                }
+                Err(error) => (Vec::new(), Some(error.display_message())),
+            };
+            out.push(BaseSummary { path, views, error });
         }
         Ok(out)
     }

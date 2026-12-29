@@ -277,27 +277,38 @@ impl ToolSurface {
     async fn list_bases(&self) -> Result<Audited, BasesError> {
         let bases = self.resolver.list_bases().await?;
         let count = bases.len();
+        let broken = bases.iter().filter(|base| base.error.is_some()).count();
+        let mut note = format!("Every base queries the whole vault. {count} base(s) found.");
+        let mut health = Health::Ok;
+        if broken > 0 {
+            health = Health::PartialWithErrors;
+            note.push_str(&format!(
+                " {broken} of them cannot be read; `error` says why, and resolve_base will \
+                 refuse them until the file is fixed."
+            ));
+        }
         let payload = json!({
             "bases": bases
                 .iter()
-                .map(|base| json!({
-                    "path": base.path,
-                    "views": base.views
-                        .iter()
-                        .map(|view| json!({ "name": view.name, "type": view.view_type }))
-                        .collect::<Vec<_>>(),
-                }))
+                .map(|base| {
+                    let mut listed = json!({
+                        "path": base.path,
+                        "views": base.views
+                            .iter()
+                            .map(|view| json!({ "name": view.name, "type": view.view_type }))
+                            .collect::<Vec<_>>(),
+                    });
+                    if let Some(error) = &base.error {
+                        listed["error"] = json!(error);
+                    }
+                    listed
+                })
                 .collect::<Vec<_>>(),
-            "health": Health::Ok.as_str(),
+            "health": health.as_str(),
         });
         // No single path: the call is about the whole vault, so the trail
         // records no target rather than one of the bases it listed.
-        Ok(Audited::new(data(
-            payload,
-            Some(format!(
-                "Every base queries the whole vault. {count} base(s) found."
-            )),
-        )))
+        Ok(Audited::new(data(payload, Some(note))))
     }
 
     async fn resolve_base(&self, arguments: &Map<String, Json>) -> Result<Audited, BasesError> {
@@ -869,7 +880,8 @@ pub fn tool_definitions() -> Vec<Tool> {
             "List every `.base` file in the vault with its views and layout types. A base \
              queries the WHOLE vault -- there is no `from` clause -- so this is the only way to \
              find out what exists before resolving one. Pass a `view` name from this list \
-             verbatim to resolve_base; with no `view`, resolve_base uses the base's first view.",
+             verbatim to resolve_base; with no `view`, resolve_base uses the base's first view. \
+             A file that cannot be read as a base is listed with an `error` and no views.",
             json!({ "type": "object", "properties": {}, "required": [] }),
         ),
         tool(
