@@ -286,6 +286,9 @@ impl Vault {
         if !previous.loaded || is_base_path(path) || !is_indexable(path) {
             return self.relist().await;
         }
+        // A listing already under way when the write landed may have been kept since,
+        // and it would answer `stat` with the size the note had before.
+        self.source.invalidate();
         let text = self.source.read_note(path).await?;
         let stat = self.source.stat(path).await?;
         let record = record_for(path, &text, stat, previous.notes.get(path));

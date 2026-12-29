@@ -370,6 +370,18 @@ fn a_note_that_could_not_be_reindexed_still_forces_the_next_listing() {
     assert!(resolver.vault().has_note("B.md"));
 }
 
+#[test]
+fn a_reindexed_note_is_measured_afresh_even_when_a_listing_is_in_hand() {
+    let (server, resolver) = dav_resolver(dav_files(2));
+    let longer = "---\nstatus: active\n---\n\nlonger than it was when it was listed\n";
+    // The listing predates this text, as one that raced the write does.
+    server.put_outside("Notes/Note0.md", longer);
+    futures_block_on(resolver.backend().read_fresh("Notes/Note0.md")).expect("reads");
+    futures_block_on(resolver.vault().refresh_note("Notes/Note0.md")).expect("reindexes");
+    let record = resolver.vault().note("Notes/Note0.md").expect("indexed");
+    assert_eq!(record.size, longer.len() as u64);
+}
+
 struct XorShift(u64);
 
 impl XorShift {
@@ -888,14 +900,8 @@ views:
     assert!(empty.rows.is_empty());
     let error = futures_block_on(resolver.query("Match.base", &QueryOptions::default()))
         .expect_err("a row reaches the broken column");
-    assert!(
-        error.message().to_lowercase().contains("parse")
-            || error.message().contains("file.[")
-            || error.message().contains("property name")
-            || error.message().contains("Unexpected"),
-        "the broken column is what fails: {}",
-        error.message()
-    );
+    let refusal = bases_mcp::parser::parse("file.[").expect_err("not an expression");
+    assert_eq!(error.message(), refusal.message());
 }
 
 #[test]

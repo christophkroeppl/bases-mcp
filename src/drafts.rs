@@ -613,13 +613,15 @@ async fn commit_draft(
         .with_note(&stored.path));
     }
 
+    // Before the verdict and not after it: another session's write may have landed
+    // without being indexed yet, and it holds this lock until it is.
+    let _writing = resolver.lock_writes().await;
     let failures = verification_failures(resolver, &base, &view, &stored, &content)?;
     if !failures.is_empty() {
         let yaml = resolver.vault().read_note(&stored.base).await?;
         return Err(verification_error(&stored, &view, &failures, &yaml));
     }
 
-    let _writing = resolver.lock_writes().await;
     // The absence check that ran when the draft was PROPOSED cannot answer this.
     // Between then and now a human may have created a note at this path -- minutes
     // later, while they read the proposal.
@@ -1534,5 +1536,47 @@ mod tests {
             0,
             "verification performs no backend I/O"
         );
+    }
+
+    /// Session A's edit removes the link that makes session B's draft a row. B
+    /// must not be told `verified` on the strength of the index from before it.
+    #[tokio::test]
+    async fn a_draft_is_judged_after_a_write_already_under_way() {
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let base = "filters: 'file.backlinks.length > 0'\nviews:\n  - type: table\n    name: V\n";
+        std::fs::write(dir.path().join("T.base"), base).expect("a base");
+        std::fs::write(dir.path().join("Other.md"), "[[Draft]]\n").expect("a note");
+        let resolver = Resolver::open_dir(dir.path()).await.expect("opens");
+        let propose = AddNoteOptions {
+            base: Some("T.base".to_string()),
+            path: Some("Draft.md".to_string()),
+            ..Default::default()
+        };
+        let proposal = add_note_to_base(&resolver, &propose)
+            .await
+            .expect("proposes");
+        let commit = AddNoteOptions {
+            draft_id: Some(proposal.draft_id().to_string()),
+            content: Some("# Draft\n".to_string()),
+            ..Default::default()
+        };
+
+        let writing = resolver.lock_writes().await;
+        let other_session = async {
+            resolver
+                .backend()
+                .write_text("Other.md", "no link\n")
+                .await
+                .expect("writes");
+            resolver
+                .vault()
+                .refresh_note("Other.md")
+                .await
+                .expect("reindexes");
+            drop(writing);
+        };
+        let (verdict, ()) = futures::join!(add_note_to_base(&resolver, &commit), other_session);
+        verdict.expect_err("nothing links to the draft any more");
+        assert!(!dir.path().join("Draft.md").exists());
     }
 }
