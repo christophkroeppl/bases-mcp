@@ -46,9 +46,10 @@
 //!     tests exercise the real tool surface without a transport, a peer, or a
 //!     `LocalSet`. See `tests/tools.rs`.
 //!
-//! rmcp's `local` feature is enabled in `Cargo.toml` and is not optional: the
-//! Resolver holds an `Arc<Vault>` and every accessor into it is a `RefCell`, so
-//! the handler is `!Send` by construction. `local` is what tells rmcp that.
+//! rmcp's `local` feature is not enabled in `Cargo.toml`, and nothing here
+//! needs it: the handler holds an `Arc<Resolver>`, the vault behind it is
+//! `Arc`/`RwLock` with `Send + Sync` accessors, and `dispatch` is a plain
+//! `async fn` — the whole surface stays `Send` by construction.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -175,13 +176,15 @@ impl ToolSurface {
         caller: &AuditContext,
     ) -> Result<CallToolResult, McpError> {
         let started = std::time::Instant::now();
+        // Asked before the call, which may consume the draft.
+        let draft_base = self.draft_base(name, arguments);
         let outcome = match name {
-            "list_bases" => Some(attempt(self.list_bases()).await),
-            "resolve_base" => Some(attempt(self.resolve_base(arguments)).await),
-            "get_note" => Some(attempt(self.get_note(arguments)).await),
-            "write_note" => Some(attempt(self.write_note(arguments)).await),
-            "add_note_to_base" => Some(attempt(self.add_note_to_base(arguments)).await),
-            "backlinks" => Some(attempt(self.backlinks(arguments)).await),
+            "list_bases" => Some(self.on_fresh_index(self.list_bases()).await),
+            "resolve_base" => Some(self.on_fresh_index(self.resolve_base(arguments)).await),
+            "get_note" => Some(self.on_fresh_index(self.get_note(arguments)).await),
+            "write_note" => Some(self.on_fresh_index(self.write_note(arguments)).await),
+            "add_note_to_base" => Some(self.on_fresh_index(self.add_note_to_base(arguments)).await),
+            "backlinks" => Some(self.on_fresh_index(self.backlinks(arguments)).await),
             _ => None,
         };
         match outcome {
@@ -190,11 +193,15 @@ impl ToolSurface {
                 // became of it. A trail that says a call happened but not how
                 // it ended is half a trail.
                 let (call_status, construct) = outcome_of(&outcome.result);
+                let target = outcome
+                    .target
+                    .or_else(|| self.resolved_argument(name, arguments))
+                    .or(draft_base);
                 self.record(
                     name,
                     caller,
                     call_status,
-                    outcome.target.as_deref(),
+                    target.as_deref(),
                     construct.as_deref(),
                     started,
                 );
@@ -213,6 +220,45 @@ impl ToolSurface {
                 ))
             }
         }
+    }
+
+    /// The Base of the draft a call names by its `draft_id`.
+    fn draft_base(&self, tool: &str, arguments: &Map<String, Json>) -> Option<String> {
+        let id = arguments.get("draft_id")?.as_str()?;
+        (tool == "add_note_to_base")
+            .then(|| self.resolver.drafts().get(id).ok())
+            .flatten()
+            .map(|draft| draft.base)
+    }
+
+    /// The vault file a failed call named, or `None` when it named none that exists.
+    fn resolved_argument(&self, tool: &str, arguments: &Map<String, Json>) -> Option<String> {
+        let argument = |key: &str| arguments.get(key).and_then(Json::as_str);
+        match tool {
+            "resolve_base" | "add_note_to_base" => {
+                self.resolver.resolve_base_path(argument("base")?).ok()
+            }
+            "get_note" | "write_note" | "backlinks" => {
+                self.resolver.resolve_note_path(argument("path")?).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Run one tool against an index that has caught up with the vault.
+    ///
+    /// Before the tool rather than inside each one, so no tool can forget. A vault
+    /// that cannot be listed fails the call: an answer from an index of unknown
+    /// age is the plausible wrong answer this server exists to avoid.
+    async fn on_fresh_index<F>(&self, work: F) -> Audited
+    where
+        F: Future<Output = Result<Audited, BasesError>>,
+    {
+        attempt(async {
+            self.resolver.freshen().await?;
+            work.await
+        })
+        .await
     }
 
     /// Write one record for one call.
@@ -260,27 +306,38 @@ impl ToolSurface {
     async fn list_bases(&self) -> Result<Audited, BasesError> {
         let bases = self.resolver.list_bases().await?;
         let count = bases.len();
+        let broken = bases.iter().filter(|base| base.error.is_some()).count();
+        let mut note = format!("Every base queries the whole vault. {count} base(s) found.");
+        let mut health = Health::Ok;
+        if broken > 0 {
+            health = Health::PartialWithErrors;
+            note.push_str(&format!(
+                " {broken} of them cannot be read; `error` says why, and resolve_base will \
+                 refuse them until the file is fixed."
+            ));
+        }
         let payload = json!({
             "bases": bases
                 .iter()
-                .map(|base| json!({
-                    "path": base.path,
-                    "views": base.views
-                        .iter()
-                        .map(|view| json!({ "name": view.name, "type": view.view_type }))
-                        .collect::<Vec<_>>(),
-                }))
+                .map(|base| {
+                    let mut listed = json!({
+                        "path": base.path,
+                        "views": base.views
+                            .iter()
+                            .map(|view| json!({ "name": view.name, "type": view.view_type }))
+                            .collect::<Vec<_>>(),
+                    });
+                    if let Some(error) = &base.error {
+                        listed["error"] = json!(error);
+                    }
+                    listed
+                })
                 .collect::<Vec<_>>(),
-            "health": Health::Ok.as_str(),
+            "health": health.as_str(),
         });
         // No single path: the call is about the whole vault, so the trail
         // records no target rather than one of the bases it listed.
-        Ok(Audited::new(data(
-            payload,
-            Some(format!(
-                "Every base queries the whole vault. {count} base(s) found."
-            )),
-        )))
+        Ok(Audited::new(data(payload, Some(note))))
     }
 
     async fn resolve_base(&self, arguments: &Map<String, Json>) -> Result<Audited, BasesError> {
@@ -337,13 +394,20 @@ impl ToolSurface {
                 },
             )
             .await?;
+        // The note was read, so this is a success; a region that would not render
+        // makes it a partial one. See `Health`.
+        let health = if note.regions.iter().any(|region| region.error.is_some()) {
+            Health::PartialWithErrors
+        } else {
+            Health::Ok
+        };
         let payload = json!({
             "path": note.path,
             "raw": note.raw,
             "content": note.content,
             "base_hash": note.base_hash,
             "regions": note.regions.iter().map(fence_provenance).collect::<Vec<_>>(),
-            "health": Health::Ok.as_str(),
+            "health": health.as_str(),
         });
         // `raw: true` returns the stored text untouched, so the Projection
         // warning would be telling the agent to do something it deliberately did
@@ -845,7 +909,8 @@ pub fn tool_definitions() -> Vec<Tool> {
             "List every `.base` file in the vault with its views and layout types. A base \
              queries the WHOLE vault -- there is no `from` clause -- so this is the only way to \
              find out what exists before resolving one. Pass a `view` name from this list \
-             verbatim to resolve_base; with no `view`, resolve_base uses the base's first view.",
+             verbatim to resolve_base; with no `view`, resolve_base uses the base's first view. \
+             A file that cannot be read as a base is listed with an `error` and no views.",
             json!({ "type": "object", "properties": {}, "required": [] }),
         ),
         tool(
@@ -910,6 +975,9 @@ pub fn tool_definitions() -> Vec<Tool> {
                  lists that provenance -- one entry per base region, in document order. Each \
                  embedded base binds `this` to the note it lives in, so no host note has to be \
                  supplied here.\n",
+                "A base that cannot be rendered says why in its own fence and as `error` in \
+                 `regions`, and `health` is then `partial-with-errors`. The rest of the note is \
+                 unaffected.\n",
                 "This Projection is NEVER written back to disk. Obsidian treats a `base` fence \
                  as live YAML and would reject rendered markdown inside one. To edit a note, read \
                  it with raw=true, edit THAT, and send it to write_note.\n",
@@ -944,7 +1012,9 @@ pub fn tool_definitions() -> Vec<Tool> {
                 "A refusal means that part of your edit did NOT land: the base region was put \
                  back as it was, while the rest of your edit was applied. `health` is \
                  `partial-with-errors` whenever anything was refused, and `isError` stays false \
-                 because the write itself succeeded.\n",
+                 because the write itself succeeded. Nothing at all is written, and `isError` is \
+                 true, when a `base` fence was changed or added: where it ends decides \
+                 which text is prose.\n",
                 "Rows come from notes, not from the base file. To add a row, use \
                  add_note_to_base -- it authors a note whose properties satisfy the base's \
                  filter.\n",

@@ -48,6 +48,7 @@ use std::path::{Path, PathBuf};
 use bases_mcp::vault::{FsVaultSource, VaultSource};
 
 pub mod fake_dav;
+pub mod http_server;
 pub mod manifest;
 pub mod memory;
 

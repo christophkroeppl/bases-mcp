@@ -36,8 +36,21 @@ pub const NAME: &str = "bases-mcp";
 /// original's configuration testable at all.
 pub type Env = BTreeMap<String, String>;
 
+/// The process environment.
+///
+/// Lossy where a value is not UTF-8: `std::env::vars()` PANICS on one, so any
+/// unrelated variable could stop the server from starting. A mangled value of our
+/// own is refused by whatever parses it: [`utf8_refusal`] for free text, and the
+/// number and enum parsers for the rest.
 pub fn process_env() -> Env {
-    std::env::vars().collect()
+    std::env::vars_os()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
 }
 
 /// The vault this process will serve for its whole life.
@@ -122,6 +135,18 @@ pub enum ConfigResult {
     },
 }
 
+/// Refuse a value that arrived lossily decoded, naming only the variable.
+///
+/// `process_env` replaces invalid bytes with U+FFFD, so a mangled audit
+/// path would be created under the wrong name and a mangled password would
+/// show up as a 401. The value is never included: for a user, password or
+/// URL it could carry a credential.
+pub(crate) fn utf8_refusal(name: &str, value: &str) -> Option<String> {
+    value
+        .contains('\u{FFFD}')
+        .then(|| format!("{name} is not valid UTF-8."))
+}
+
 /// A variable with content in it: present, non-blank, trimmed.
 fn filled(env: &Env, name: &str) -> Option<String> {
     env.get(name)
@@ -132,6 +157,18 @@ fn filled(env: &Env, name: &str) -> Option<String> {
 
 /// Read the vault configuration out of the environment.
 pub fn parse_config(env: &Env) -> ConfigResult {
+    for name in [
+        "BASES_MCP_VAULT",
+        "BASES_MCP_WEBDAV_URL",
+        "BASES_MCP_WEBDAV_USER",
+        "BASES_MCP_WEBDAV_PASSWORD",
+    ] {
+        if let Some(value) = env.get(name)
+            && let Some(refusal) = utf8_refusal(name, value)
+        {
+            return ConfigResult::Err { message: refusal };
+        }
+    }
     for name in ["BASES_MCP_VAULT", "BASES_MCP_WEBDAV_URL"] {
         if env.contains_key(name) && filled(env, name).is_none() {
             return ConfigResult::Err {
@@ -410,6 +447,53 @@ pub fn open_source(
                 .with_construct("BASES_MCP_WEBDAV_URL")
             })?;
             Ok(Box::new(source))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mangled_env(pairs: &[(&str, &str)]) -> Env {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_non_utf8_vault_path_is_refused_by_name() {
+        let refusal = match parse_config(&mangled_env(&[("BASES_MCP_VAULT", "/vault/\u{FFFD}")])) {
+            ConfigResult::Err { message } => message,
+            ConfigResult::Ok { .. } => panic!("a mangled vault path is not a vault"),
+        };
+        assert_eq!(refusal, "BASES_MCP_VAULT is not valid UTF-8.");
+    }
+
+    #[test]
+    fn a_non_utf8_webdav_value_is_refused_without_the_value() {
+        for (name, value) in [
+            ("BASES_MCP_WEBDAV_URL", "http://dav/\u{FFFD}"),
+            ("BASES_MCP_WEBDAV_USER", "us\u{FFFD}r"),
+            ("BASES_MCP_WEBDAV_PASSWORD", "pa\u{FFFD}ss"),
+        ] {
+            let mut pairs: Vec<(&str, &str)> = vec![
+                ("BASES_MCP_WEBDAV_URL", "http://127.0.0.1:1/dav/"),
+                ("BASES_MCP_WEBDAV_USER", "agent"),
+                ("BASES_MCP_WEBDAV_PASSWORD", "secret"),
+            ];
+            pairs.retain(|(n, _)| *n != name);
+            pairs.push((name, value));
+            let refusal = match parse_config(&mangled_env(&pairs)) {
+                ConfigResult::Err { message } => message,
+                ConfigResult::Ok { .. } => panic!("a mangled {name} is refused"),
+            };
+            assert_eq!(refusal, format!("{name} is not valid UTF-8."));
+            assert!(
+                !refusal.contains('\u{FFFD}'),
+                "the refusal never carries the value: {refusal}"
+            );
         }
     }
 }

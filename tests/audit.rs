@@ -208,6 +208,31 @@ fn a_failure_is_recorded_with_the_construct_it_was_about() {
         "the trail names the construct, not the prose: {:?}",
         records[0]
     );
+    assert_eq!(records[0].target.as_deref(), Some("Tickets.base"));
+}
+
+#[test]
+fn a_failed_call_names_the_file_it_was_about_and_only_a_file_that_exists() {
+    let (_dir, surface, sink) = sandbox_with_trail();
+    let stale = json!({ "path": "Root Ticket", "content": "x", "base_hash": "stale" });
+    call(&surface, "write_note", stale);
+    let no_draft = json!({ "base": "Tickets.base", "path": "New.md", "view": "No such view" });
+    call(&surface, "add_note_to_base", no_draft);
+    call(&surface, "get_note", json!({ "path": "Nowhere" }));
+
+    let recorded: Vec<_> = records(&sink)
+        .iter()
+        .map(|record| (record.outcome.to_string(), record.target.clone()))
+        .collect();
+    let failed = |target: Option<&str>| ("failed".to_string(), target.map(str::to_string));
+    assert_eq!(
+        recorded,
+        [
+            failed(Some("Root Ticket.md")),
+            failed(Some("Tickets.base")),
+            failed(None)
+        ]
+    );
 }
 
 #[test]
@@ -476,4 +501,17 @@ fn a_file_sink_creates_the_directory_it_names() {
     let path = dir.path().join("logs").join("nested").join("audit.log");
     let _sink = bases_mcp::audit::FileSink::open(&path, 1024 * 1024).expect("the sink opens");
     assert!(path.is_file(), "the file is there: {}", path.display());
+}
+
+#[test]
+fn a_refused_commit_names_the_base_of_its_draft() {
+    let (_dir, surface, sink) = sandbox_with_trail();
+    let propose = json!({ "base": "AllNotes.base", "path": "New.md" });
+    let proposal = call(&surface, "add_note_to_base", propose);
+    let draft_id = proposal.structured_content.expect("a payload")["draft_id"].clone();
+    let commit = json!({ "draft_id": draft_id, "content": "---\n: [\n---\n" });
+    call(&surface, "add_note_to_base", commit);
+    let refused = records(&sink).pop().expect("a record");
+    assert_eq!(refused.outcome, "failed", "{refused:?}");
+    assert_eq!(refused.target.as_deref(), Some("AllNotes.base"));
 }

@@ -9,19 +9,23 @@
 //! happen: an unsorted view orders by `file.name` and not by path, and row order
 //! is part of the result rather than an accident of the map iteration.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::ast::Node;
 use crate::depth::{Depth, FILTER};
-use crate::error::{BasesError, Result};
-use crate::evaluator::{EvalContext, ThisContext, evaluate, evaluate_expression, query_clock};
-use crate::parser::{parse, try_parse};
-use crate::value::{BasesDate, BasesValue, compare};
+use crate::error::{BasesError, MissingThisContext, Result};
+use crate::evaluator::{
+    EvalContext, ThisContext, evaluate, evaluate_expression, find_this_reference, query_clock,
+    read_member,
+};
+use crate::parser::parse;
+use crate::stdlib::SortKey;
+use crate::value::{BasesDate, BasesValue};
 use crate::vault::Vault;
 use crate::vault::source::BASE_EXT;
 
+use super::group::{apply_limit, group_order_index, group_rows, typed_group_order};
 use super::parse::{BaseFile, BaseView, Direction, FilterNode, SortEntry, select_view};
 
 /// One note that matched, with everything the pipeline computed for it.
@@ -29,9 +33,9 @@ use super::parse::{BaseFile, BaseView, Direction, FilterNode, SortEntry, select_
 pub struct ResolvedRow {
     pub path: String,
     /// Computed formula values, keyed by formula name.
-    pub formula: BTreeMap<String, BasesValue>,
+    pub formula: Arc<BTreeMap<String, BasesValue>>,
     /// Cached property values, keyed by canonical Property ID.
-    pub values: BTreeMap<String, BasesValue>,
+    pub values: Arc<BTreeMap<String, BasesValue>>,
 }
 
 /// Rows sharing one `groupBy` value.
@@ -54,6 +58,8 @@ pub struct QueryResult {
     pub total: usize,
     /// The Host note bound to `this`, when one was supplied.
     pub context: Option<String>,
+    /// The instant every row was evaluated at, which the summaries share. See D13.
+    pub clock: BasesDate,
     /// Problems that did not prevent a result, e.g. one bad filter.
     pub warnings: Vec<String>,
 }
@@ -77,6 +83,8 @@ pub fn query_base(
     base: &BaseFile,
     options: &QueryOptions,
 ) -> Result<QueryResult> {
+    // One reading of the vault for the whole query, whatever reloads meanwhile.
+    let vault = &vault.snapshot();
     let view = select_view(base, options.view.as_deref())?;
     let this_value = resolve_host_note(vault, options.context.as_deref())?;
 
@@ -86,19 +94,20 @@ pub fn query_base(
     // not a per-row value: a note's mtime is a property of the note.
     let clock = query_clock();
 
-    // Formulas first: they may reference each other, so order them.
-    let formula_order = order_formulas(&base.formulas)?;
-    let mut compiled: Vec<Node> = Vec::with_capacity(formula_order.len());
-    for name in &formula_order {
-        let node = parse(&base.formulas[name]).map_err(|error| {
+    // Formulas first: they may reference each other, so order them. A cycle is
+    // reported before any parse error, and parse errors surface in evaluation
+    // order, as they did when the ordering pass parsed on its own.
+    let mut formulas: Vec<(String, Node)> = Vec::with_capacity(base.formulas.len());
+    for (name, parsed) in compile_formulas(&base.formulas)? {
+        let node = parsed.map_err(|error| {
             BasesError::new(format!(
                 "Formula \"{name}\" failed to parse: {}",
                 error.display_message()
             ))
-            .with_construct(name)
+            .with_construct(&name)
             .with_note(base_path)
         })?;
-        compiled.push(node);
+        formulas.push((name, node));
     }
 
     // Pre-parse the filters once rather than per note.
@@ -109,19 +118,28 @@ pub fn query_base(
         base_path,
     )?;
 
-    let mut rows: Vec<ResolvedRow> = Vec::new();
+    // Before any row, for the same reason `evaluate_expression` scans first: a
+    // `this` behind a short-circuit would otherwise be reached for some notes and
+    // not for others, and D1 promises a refusal rather than a partial answer.
+    if this_value.is_none() {
+        let reference = formulas
+            .iter()
+            .find_map(|(_, node)| find_this_reference(node))
+            .or_else(|| global_filter.as_ref().and_then(filter_this_reference))
+            .or_else(|| view_filter.as_ref().and_then(filter_this_reference));
+        if let Some(base) = reference {
+            return Err(MissingThisContext { base }.into());
+        }
+    }
+
+    let mut matched: Vec<EvalContext> = Vec::new();
     for note_path in vault.note_paths() {
-        let mut ctx = context_for(
-            vault,
-            &note_path,
-            BTreeMap::new(),
-            this_value.as_ref(),
-            &clock,
-        );
+        let mut ctx = context_for(vault, &note_path, this_value.as_ref(), &clock);
         // Every formula, once, for this note. `ctx.formula` is filled as we go so
         // a formula referencing another sees the value already computed for it.
-        for (name, node) in formula_order.iter().zip(&compiled) {
-            ctx.formula.insert(name.clone(), evaluate(node, &ctx)?);
+        for (name, node) in &formulas {
+            let value = evaluate(node, &ctx)?;
+            Arc::make_mut(&mut ctx.formula).insert(name.clone(), value);
         }
         if let Some(filter) = &global_filter
             && !run_filter(filter, &ctx)?
@@ -133,51 +151,64 @@ pub fn query_base(
         {
             continue;
         }
+        matched.push(ctx);
+    }
+
+    // Cache the property values each row needs, after filtering: a note that
+    // matched nothing never pays for them. The columns stay a second pass, so
+    // a filter error in a later note still wins over a column error earlier.
+    let columns: Vec<(String, CompiledProperty)> = collect_properties(base, view)
+        .into_iter()
+        .map(|id| {
+            let column = CompiledProperty::compile(&id, this_value.is_some());
+            (id, column)
+        })
+        .collect();
+    let mut rows: Vec<ResolvedRow> = Vec::with_capacity(matched.len());
+    for ctx in matched {
+        let mut values = BTreeMap::new();
+        for (id, column) in &columns {
+            values.insert(id.clone(), column.resolve(&ctx)?);
+        }
         rows.push(ResolvedRow {
-            path: note_path,
+            path: ctx.file.path.clone(),
             formula: ctx.formula,
-            values: BTreeMap::new(),
+            values: Arc::new(values),
+        });
+    }
+
+    // `groupOrder` is a filter as much as an order: a row whose group is not
+    // listed is not in the view, so it goes before the count and the limit.
+    let resolve = |target: &str| vault.resolve_from_root(target);
+    let group_order = view
+        .group_by
+        .as_ref()
+        .zip(view.group_order.as_ref())
+        .map(|(group, keys)| typed_group_order(&group.property, keys));
+    if let (Some(group), Some(keys)) = (&view.group_by, &group_order) {
+        let id = canonical(&group.property);
+        rows.retain(|row| {
+            let value = row.values.get(&id).unwrap_or(&BasesValue::Null);
+            group_order_index(value, keys, &resolve).is_some()
         });
     }
 
     let total = rows.len();
 
-    // Cache the property values each row needs, after filtering: a note that
-    // matched nothing never pays for them.
-    let needed = collect_properties(base, view);
-    for row in &mut rows {
-        let ctx = context_for(
-            vault,
-            &row.path,
-            row.formula.clone(),
-            this_value.as_ref(),
-            &clock,
-        );
-        for id in &needed {
-            row.values.insert(id.clone(), resolve_property(id, &ctx)?);
-        }
-    }
-
     // Sort. `sort` is authoritative; `groupBy` then applies within groups.
     sort_rows(&mut rows, &sort_spec(view));
 
-    // Limit. Obsidian's `limit` is a NUMBER and only a POSITIVE one counts:
-    // `limit: 0` is not "keep nothing", it is "no limit at all". And the
-    // truncation is applied to the SORTED list, BEFORE the grouping, so the
-    // budget is spent in sort order rather than in group order.
-    let budget = view
-        .limit
-        .filter(|limit| *limit > 0.0)
-        .map(|limit| limit as usize);
-    let rows = match budget {
-        Some(budget) => rows.into_iter().take(budget).collect(),
-        None => rows,
-    };
+    let rows = apply_limit(rows, view.limit);
 
-    let groups = view
-        .group_by
-        .as_ref()
-        .map(|group| group_rows(&rows, &group.property, group.direction));
+    let groups = view.group_by.as_ref().map(|group| {
+        group_rows(
+            &rows,
+            &group.property,
+            group.direction,
+            group_order.as_deref(),
+            &resolve,
+        )
+    });
 
     Ok(QueryResult {
         base_path: base_path.to_string(),
@@ -186,6 +217,7 @@ pub fn query_base(
         groups,
         total,
         context: options.context.clone(),
+        clock,
         warnings: Vec::new(),
     })
 }
@@ -208,16 +240,17 @@ pub fn resolve_host_note(vault: &Arc<Vault>, context: Option<&str>) -> Result<Op
 
     // `resolve` indexes notes only, so a value that lands here resolved to
     // nothing: it is a path, but not to a note.
-    let resolved = vault
-        .resolve(context)
+    let exact = vault.has_note(context).then(|| context.to_string());
+    let resolved = exact
+        .or_else(|| vault.resolve(context))
         .filter(|path| vault.note(path).is_some());
     let Some(resolved) = resolved else {
         return Err(bad_context(context, &describe_non_note(vault, context)));
     };
     let record = vault.note(&resolved).expect("a resolved path is indexed");
     Ok(Some(ThisContext {
-        file: vault.file_value(&resolved),
-        note: (*record.frontmatter).clone(),
+        file: Arc::new(vault.file_value(&resolved)),
+        note: Arc::clone(&record.frontmatter),
     }))
 }
 
@@ -325,6 +358,24 @@ fn compile_children(
         .collect()
 }
 
+/// The first `this` reference anywhere in a filter tree.
+fn filter_this_reference(filter: &CompiledFilter) -> Option<String> {
+    match filter {
+        CompiledFilter::Expression(node) => find_this_reference(node),
+        CompiledFilter::And(children)
+        | CompiledFilter::Or(children)
+        | CompiledFilter::Not(children) => children.iter().find_map(filter_this_reference),
+    }
+}
+
+/// Whether one filter tree holds for the note `ctx` was built from.
+pub(crate) fn filter_holds(node: &FilterNode, where_: &str, ctx: &EvalContext) -> Result<bool> {
+    match compile_filter(Some(node), where_, &ctx.file.path)? {
+        Some(filter) => run_filter(&filter, ctx),
+        None => Ok(true),
+    }
+}
+
 /// Evaluate a compiled filter.
 ///
 /// `not` is NAND -- "none of these are true" -- which is what the docs specify and
@@ -388,67 +439,95 @@ fn run_filter_within(filter: &CompiledFilter, ctx: &EvalContext, depth: &Depth) 
 /// ordered would mean an insertion-ordered map in [`BaseFile`] purely to move a
 /// rotation inside a refusal message, which is not a trade worth making.
 pub fn order_formulas(formulas: &BTreeMap<String, String>) -> Result<Vec<String>> {
-    let names: Vec<&str> = formulas.keys().map(String::as_str).collect();
-    let deps: BTreeMap<&str, BTreeSet<&str>> = names
+    Ok(compile_formulas(formulas)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Parse each formula once and order them, sharing the work between
+/// [`order_formulas`] and [`query_base`]. A formula that does not parse has
+/// no dependencies; its error rides along and is reported by the caller in
+/// evaluation order, after any cycle.
+fn compile_formulas(
+    formulas: &BTreeMap<String, String>,
+) -> Result<Vec<(String, std::result::Result<Node, BasesError>)>> {
+    let mut parsed: BTreeMap<&str, std::result::Result<Node, BasesError>> = formulas
         .iter()
+        .map(|(name, source)| (name.as_str(), parse(source)))
+        .collect();
+    let deps: BTreeMap<&str, BTreeSet<&str>> = formulas
+        .keys()
         .map(|name| {
-            let found = names
-                .iter()
-                .filter(|other| *other != name && references_formula(&formulas[*name], other))
-                .copied()
+            let mut found = Vec::new();
+            if let Ok(ast) = &parsed[name.as_str()] {
+                ast.formula_references(&mut found);
+            }
+            let known = found
+                .into_iter()
+                .filter_map(|other| formulas.get_key_value(other))
+                .map(|(other, _)| other.as_str())
                 .collect();
-            (*name, found)
+            (name.as_str(), known)
         })
         .collect();
 
-    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    let mut out: Vec<String> = Vec::with_capacity(formulas.len());
     let mut done: BTreeSet<&str> = BTreeSet::new();
-    for name in &names {
-        visit(name, &deps, &mut done, &mut Vec::new(), &mut out)?;
+    for name in deps.keys() {
+        visit(name, &deps, &mut done, &mut out)?;
     }
-    Ok(out)
+
+    Ok(out
+        .into_iter()
+        .map(|name| {
+            let result = parsed.remove(name.as_str()).expect("every name was parsed");
+            (name, result)
+        })
+        .collect())
 }
 
 /// Depth-first, recording the path so a cycle reports the chain that closed it.
 ///
 /// `stack` holds the names on the way down, which is what turns "there is a
-/// cycle" into "these formulas are a cycle".
+/// cycle" into "these formulas are a cycle". It is an explicit stack rather than
+/// recursion because a chain of formulas has no nesting limit: each one is a
+/// separate key, so ten thousand of them is a flat file and a stack overflow.
 fn visit<'a>(
-    name: &'a str,
+    start: &'a str,
     deps: &BTreeMap<&'a str, BTreeSet<&'a str>>,
     done: &mut BTreeSet<&'a str>,
-    stack: &mut Vec<&'a str>,
     out: &mut Vec<String>,
 ) -> Result<()> {
-    if done.contains(name) {
+    if done.contains(start) {
         return Ok(());
     }
-    if stack.contains(&name) {
-        let mut chain = stack.clone();
-        chain.push(name);
-        return Err(BasesError::new(format!(
-            "Formulas form a circular reference: {}",
-            chain.join(" -> ")
-        ))
-        .with_construct(name));
+    let children = |name: &str| deps.get(name).into_iter().flatten().copied();
+    let mut on_path = BTreeSet::from([start]);
+    let mut stack = vec![(start, children(start))];
+    while let Some((name, pending)) = stack.last_mut() {
+        let name = *name;
+        let Some(dep) = pending.next() else {
+            stack.pop();
+            on_path.remove(name);
+            done.insert(name);
+            out.push(name.to_string());
+            continue;
+        };
+        if done.contains(dep) {
+            continue;
+        }
+        if !on_path.insert(dep) {
+            let chain: Vec<&str> = stack.iter().map(|(name, _)| *name).chain([dep]).collect();
+            return Err(BasesError::new(format!(
+                "Formulas form a circular reference: {}",
+                chain.join(" -> ")
+            ))
+            .with_construct(dep));
+        }
+        stack.push((dep, children(dep)));
     }
-    stack.push(name);
-    for dep in deps.get(name).into_iter().flatten() {
-        visit(dep, deps, done, stack, out)?;
-    }
-    stack.pop();
-    done.insert(name);
-    out.push(name.to_string());
     Ok(())
-}
-
-fn references_formula(expr: &str, name: &str) -> bool {
-    // The substring test first, because `formula.ppu` parses as a member access
-    // whose OBJECT is `formula`, and an AST walk alone would not see the name.
-    if expr.contains(&format!("formula.{name}")) {
-        return true;
-    }
-    try_parse(expr).is_some_and(|ast| ast.mentions_formula(name))
 }
 
 /// Every Property ID the pipeline must resolve for the row cache.
@@ -485,13 +564,61 @@ pub fn canonical(id: &str) -> String {
 }
 
 pub fn resolve_property(id: &str, ctx: &EvalContext) -> Result<BasesValue> {
-    let prop = canonical(id);
-    if let Some(name) = prop.strip_prefix("formula.") {
-        return Ok(ctx.formula.get(name).cloned().unwrap_or(BasesValue::Null));
+    CompiledProperty::compile(id, ctx.this_value.is_some()).resolve(ctx)
+}
+
+/// A Property ID, compiled once per query.
+enum CompiledProperty {
+    Formula(String),
+    Note(String),
+    /// `file.*` members are handled natively by the FileValue, and expression
+    /// syntax covers them, so the evaluator is reused.
+    File(Node),
+    /// A parse failure, or a `this` reference with no host: evaluated from its
+    /// source at row time, so the error only occurs when there is a row.
+    Refused(String),
+}
+
+impl CompiledProperty {
+    fn compile(id: &str, has_host: bool) -> Self {
+        let prop = canonical(id);
+        if let Some(name) = prop.strip_prefix("formula.") {
+            return Self::Formula(name.to_string());
+        }
+        if let Some(key) = prop.strip_prefix("note.") {
+            return Self::Note(key.to_string());
+        }
+        match parse(&prop) {
+            Ok(node) if has_host || find_this_reference(&node).is_none() => Self::File(node),
+            _ => Self::Refused(prop),
+        }
     }
-    // `file.*` members are handled natively by the FileValue; expression syntax
-    // covers them too (e.g. `file.name`), so reuse the evaluator.
-    evaluate_expression(&prop, ctx)
+
+    fn resolve(&self, ctx: &EvalContext) -> Result<BasesValue> {
+        match self {
+            Self::Formula(name) => Ok(ctx.formula.get(name).cloned().unwrap_or(BasesValue::Null)),
+            Self::Note(key) => Ok(resolve_note_key(key, ctx)),
+            Self::File(node) => evaluate(node, ctx),
+            Self::Refused(source) => evaluate_expression(source, ctx),
+        }
+    }
+}
+
+fn resolve_note_key(key: &str, ctx: &EvalContext) -> BasesValue {
+    // Looked up, not evaluated: a Property ID is a key and not an
+    // expression, so `due-date` is a property and not a subtraction.
+    if let Some(value) = ctx.note.get(key) {
+        return value.clone();
+    }
+    // A dotted ID can still reach INTO a value, as `note.tags.length` does.
+    match key.split_once('.') {
+        Some((head, rest)) => {
+            let root = ctx.note.get(head).unwrap_or(&BasesValue::Null);
+            rest.split('.')
+                .fold(root.clone(), |value, part| read_member(&value, part))
+        }
+        None => BasesValue::Null,
+    }
 }
 
 /// The evaluation context for one note.
@@ -501,16 +628,13 @@ pub fn resolve_property(id: &str, ctx: &EvalContext) -> Result<BasesValue> {
 fn context_for(
     vault: &Arc<Vault>,
     path: &str,
-    formula: BTreeMap<String, BasesValue>,
     this_value: Option<&ThisContext>,
     clock: &BasesDate,
 ) -> EvalContext {
-    let mut ctx = EvalContext::new(vault.file_value(path), clock.clone());
-    ctx.note = vault
-        .note(path)
-        .map(|record| (*record.frontmatter).clone())
-        .unwrap_or_default();
-    ctx.formula = formula;
+    let mut ctx = EvalContext::new(Arc::new(vault.file_value(path)), clock.clone());
+    if let Some(record) = vault.note(path) {
+        ctx.note = Arc::clone(&record.frontmatter);
+    }
     ctx.this_value = this_value.cloned();
     ctx
 }
@@ -533,117 +657,73 @@ fn sort_spec(view: &BaseView) -> Vec<SortEntry> {
         })
 }
 
-/// A value as the boolean a sort folds it into.
+/// One row's place on one sort entry.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RowKey {
+    Checkbox(bool),
+    Value(SortKey),
+}
+
+/// Sort rows by each entry in turn, then by path so equal rows never swap
+/// between runs.
 ///
-/// Obsidian's comparator compares a boolean column with
-/// `(value.isTruthy() ? 1 : -1)`, so anything that is not truthy is `-1` --
-/// including a null, which is not truthy. This is what makes a missing
-/// checkbox sort with the unchecked ones.
-fn truthy(value: &BasesValue) -> bool {
-    value.is_truthy()
-}
-
-fn sort_rows(rows: &mut [ResolvedRow], sort: &[SortEntry]) {
-    rows.sort_by(|a, b| {
-        for entry in sort {
+/// Keys are computed per column BEFORE sorting, so the order is total whatever
+/// the column holds. A pairwise rule ("compare as booleans if either side is
+/// one") has cycles in a mixed column, and the standard sort may panic on one.
+///
+/// Two rules come from Obsidian, measured on 1.14.4 and again on 1.16.2:
+///
+/// * A null sorts last in BOTH directions, so the direction applies to the
+///   comparison of two values and not to the null check.
+/// * A checkbox column is the exception: it compares by truthiness, and a
+///   missing checkbox is not truthy, so it sorts with the unchecked ones.
+fn sort_rows(rows: &mut Vec<ResolvedRow>, sort: &[SortEntry]) {
+    let columns: Vec<(String, Direction, bool)> = sort
+        .iter()
+        .map(|entry| {
             let id = canonical(&entry.property);
-            let (Some(av), Some(bv)) = (a.values.get(&id), b.values.get(&id)) else {
-                continue;
-            };
-            // A null sorts last in BOTH directions, and a boolean column is
-            // the exception. See `docs/divergences.md`.
-            match (av, bv) {
-                (BasesValue::Null, BasesValue::Null) => continue,
-                (BasesValue::Bool(_), _) | (_, BasesValue::Bool(_)) => {
-                    let left = truthy(av);
-                    let right = truthy(bv);
-                    match left.cmp(&right) {
-                        Ordering::Equal => continue,
-                        ordering => {
-                            return match entry.direction {
-                                Direction::Desc => ordering.reverse(),
-                                Direction::Asc => ordering,
-                            };
-                        }
-                    }
-                }
-                (BasesValue::Null, _) => return Ordering::Greater,
-                (_, BasesValue::Null) => return Ordering::Less,
-                _ => {}
-            }
-            // A value that cannot be compared at all is treated as a tie on this
-            // key rather than as an error, so one odd cell cannot fail a whole
-            // query; the next key, then the path, decides.
-            match compare(av, bv) {
-                Some(Ordering::Equal) | None => continue,
-                Some(ordering) => {
-                    return match entry.direction {
-                        Direction::Desc => ordering.reverse(),
-                        Direction::Asc => ordering,
-                    };
-                }
-            }
-        }
-        // Deterministic tie-break on path, so equal rows never swap between runs.
-        a.path.cmp(&b.path)
-    });
-}
-
-fn group_rows(rows: &[ResolvedRow], property: &str, direction: Direction) -> Vec<QueryGroup> {
-    let id = canonical(property);
-    // A `BTreeMap` keys the groups, and `direction` reverses afterwards. Insertion
-    // order is therefore irrelevant: the sort is total over distinct keys.
-    let mut map: BTreeMap<String, Vec<ResolvedRow>> = BTreeMap::new();
-    for row in rows {
-        map.entry(group_key(row.values.get(&id)))
-            .or_default()
-            .push(row.clone());
-    }
-    let mut groups: Vec<QueryGroup> = map
-        .into_iter()
-        .map(|(key, mut rows)| {
-            // Within each group, the same deterministic path rule as the sort.
-            rows.sort_by(|a, b| a.path.cmp(&b.path));
-            QueryGroup { key, rows }
+            let mut present = rows
+                .iter()
+                .filter_map(|row| row.values.get(&id))
+                .filter(|value| !matches!(value, BasesValue::Null))
+                .peekable();
+            let is_checkbox = present.peek().is_some()
+                && present.all(|value| matches!(value, BasesValue::Bool(_)));
+            (id, entry.direction, is_checkbox)
         })
         .collect();
-    if direction == Direction::Desc {
-        groups.reverse();
-    }
-    groups
-}
 
-/// The group key for a value, as a display string.
-///
-/// `groupBy` ordering is over these strings, so a null and an empty string must
-/// land on the same key: they are both "this row has no value here", and putting
-/// them in different groups would show one bucket with a header and one without.
-fn group_key(value: Option<&BasesValue>) -> String {
-    let Some(value) = value else {
-        return "(empty)".to_string();
-    };
-    match value {
-        BasesValue::Null => "(empty)".to_string(),
-        BasesValue::String(text) if text.is_empty() => "(empty)".to_string(),
-        BasesValue::List(items) if items.is_empty() => "(empty)".to_string(),
-        BasesValue::List(items) => {
-            let mut keys = items
+    let mut keyed: Vec<(Vec<RowKey>, ResolvedRow)> = std::mem::take(rows)
+        .into_iter()
+        .map(|row| {
+            let keys = columns
                 .iter()
-                .map(|item| group_key(Some(item)))
-                .collect::<Vec<_>>();
-            keys.sort();
-            keys.join(", ")
+                .map(|(id, _, is_checkbox)| {
+                    let value = row.values.get(id).unwrap_or(&BasesValue::Null);
+                    if *is_checkbox {
+                        RowKey::Checkbox(value.is_truthy())
+                    } else {
+                        RowKey::Value(SortKey::of(value))
+                    }
+                })
+                .collect();
+            (keys, row)
+        })
+        .collect();
+
+    keyed.sort_by(|(a_keys, a), (b_keys, b)| {
+        for ((x, y), (_, direction, _)) in a_keys.iter().zip(b_keys).zip(&columns) {
+            let ordering = x.cmp(y);
+            let has_null = [x, y].contains(&&RowKey::Value(SortKey::Null));
+            let ordering = match direction {
+                Direction::Desc if !has_null => ordering.reverse(),
+                _ => ordering,
+            };
+            if ordering.is_ne() {
+                return ordering;
+            }
         }
-        // A link groups by where it points, so two spellings of one target share a
-        // group. Falling back to the written target when unresolved keeps the row
-        // somewhere rather than dropping it into "(empty)".
-        BasesValue::Link {
-            target, resolved, ..
-        } => resolved.clone().unwrap_or_else(|| target.clone()),
-        // A namespace has no label of its own, so it renders as its content. The
-        // TypeScript original stringified it as `[object Object]`, which is a
-        // property of `Object.prototype.toString` rather than a decision; the same
-        // repair is already recorded for `file.links` in `vault.rs`.
-        other => other.to_display_string(),
-    }
+        a.path.cmp(&b.path)
+    });
+    rows.extend(keyed.into_iter().map(|(_, row)| row));
 }

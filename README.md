@@ -102,8 +102,14 @@ read that is not here, and no variable is here that is not read.
 - **A WebDAV URL carries no credentials.** A URL with userinfo is refused, and
   the credentials are redacted in the message that says so. A query string or a
   fragment is dropped; a missing trailing slash is added.
-- **The audit trail file is created 0600.** The previous generation is kept at
-  `<path>.1`.
+- **An `https://` WebDAV server is checked against the system's trusted certificates**, so
+  a private CA works once the system trusts it. `SSL_CERT_FILE` names a PEM file to use
+  instead of the system's.
+- **The audit trail is a regular file, created 0600.** A symlink or a device is
+  refused. The previous generation is kept at `<path>.1`.
+- **The HTTP transport caps a request body at 4 MiB and open sessions at 256**, and
+  closes a session idle for 5 minutes with no stream open. It does not limit the request
+  rate; see "Limits of the listener" in `docs/tooling.md`.
 - **`MCP_HTTP_HOST` decides which `Host` headers are served.** A specific
   address is served on that address and on `localhost`; `0.0.0.0` serves
   **every** `Host` header, which makes the listener network-accessible.
@@ -131,7 +137,8 @@ listener is reachable from the machine and not from the network.
 **`--userns=keep-id` is not optional.** It is the difference between a container
 that can modify the vault and one that only reads it. Without it every write
 fails with `Permission denied (os error 13)` — which names the file and the
-syscall and says nothing about the uid, so it reads like an immutable file.
+syscall and says nothing about the uid, so it reads like an immutable file. The image
+runs as uid 1000; if `id -u` prints anything else, use `--userns=keep-id:uid=1000`.
 
 `compose.yaml` is **not** a standalone compose file: it is the unit source for
 `.guarden/service.yml`, which is why it carries no `build:`, no `ports:` and no

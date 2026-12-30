@@ -506,22 +506,22 @@ fn sort_accepts_the_legacy_column_spelling() {
 }
 
 #[test]
-fn sort_prefers_property_over_column_when_both_are_written() {
-    let yaml = "views:\n  - type: table\n    name: V\n    sort:\n      - property: note.status\n        column: file.name\n";
+fn sort_column_wins_over_property_when_both_are_written() {
+    let yaml = "views:\n  - type: table\n    name: V\n    sort:\n      - property: note.status\n        column: file.name\n        direction: ASC\n";
     let parsed = parse_base("T.base", yaml).expect("parses");
     assert_eq!(
         parsed.views[0]
             .sort
             .as_ref()
             .map(|s| s[0].property.as_str()),
-        Some("note.status")
+        Some("file.name")
     );
 }
 
 #[test]
 fn a_sort_entry_without_a_usable_property_is_dropped_rather_than_failing_the_view() {
     // One broken entry in a five-entry sort must not cost the agent the view.
-    let yaml = "views:\n  - type: table\n    name: V\n    sort:\n      - direction: ASC\n      - notamapping\n      - property: file.name\n";
+    let yaml = "views:\n  - type: table\n    name: V\n    sort:\n      - direction: ASC\n      - notamapping\n      - property: file.name\n        direction: ASC\n";
     let parsed = parse_base("T.base", yaml).expect("parses");
     assert_eq!(
         parsed.views[0].sort,
@@ -533,10 +533,11 @@ fn a_sort_entry_without_a_usable_property_is_dropped_rather_than_failing_the_vie
 }
 
 #[test]
-fn a_missing_or_lowercase_direction_is_ascending() {
-    // Anything Obsidian does not spell `DESC` sorts ascending, including a
-    // misspelling: refusing would lose a view over a one-character typo.
-    for direction in ["DESC", "desc", "Desc"] {
+fn only_an_exact_direction_counts_in_sort() {
+    for (direction, expected) in [
+        ("DESC", Some(Direction::Desc)),
+        ("ASC", Some(Direction::Asc)),
+    ] {
         let yaml = format!(
             "views:\n  - type: table\n    name: V\n    sort:\n      - property: file.name\n        direction: {direction}\n"
         );
@@ -546,53 +547,61 @@ fn a_missing_or_lowercase_direction_is_ascending() {
                 .as_ref()
                 .unwrap()[0]
                 .direction,
-            Direction::Desc
+            expected.unwrap()
         );
     }
-    for direction in ["", "ASC", "ascending", "ASCENDING", "nonsense"] {
+    for direction in ["", "desc", "Desc", "ascending", "ASCENDING", "nonsense"] {
         let yaml = format!(
             "views:\n  - type: table\n    name: V\n    sort:\n      - property: file.name\n        direction: {direction}\n"
         );
-        assert_eq!(
+        assert!(
             parse_base("T.base", &yaml).unwrap().views[0]
                 .sort
                 .as_ref()
-                .unwrap()[0]
-                .direction,
-            Direction::Asc
+                .unwrap()
+                .is_empty(),
+            "{direction} entry is ignored"
         );
     }
-}
-
-#[test]
-fn a_non_string_in_order_is_dropped_rather_than_failing_the_view() {
-    let yaml =
-        "views:\n  - type: table\n    name: V\n    order: [file.name, 7, status, null, true]\n";
-    let parsed = parse_base("T.base", yaml).expect("parses");
-    assert_eq!(
-        parsed.views[0].order,
-        Some(vec!["file.name".to_string(), "status".to_string()])
-    );
-}
-
-#[test]
-fn a_group_by_without_a_property_is_ignored() {
-    // A groupBy with nothing to group on cannot produce groups. Inventing a
-    // property name would put every row in a bucket the author never asked for.
-    let yaml = "views:\n  - type: cards\n    name: V\n    groupBy:\n      direction: ASC\n";
+    let yaml = "views:\n  - type: table\n    name: V\n    sort:\n      - property: file.name\n";
     assert!(
         parse_base("T.base", yaml).unwrap().views[0]
-            .group_by
-            .is_none()
+            .sort
+            .as_ref()
+            .unwrap()
+            .is_empty()
     );
 }
 
 #[test]
-fn a_view_with_no_name_is_numbered_by_position() {
+fn a_non_string_in_order_is_refused() {
+    let yaml =
+        "views:\n  - type: table\n    name: V\n    order: [file.name, 7, status, null, true]\n";
+    let error = parse_base("T.base", yaml).expect_err("a non-string order entry is refused");
+    assert_eq!(
+        error.message(),
+        "views[0].order must contain only strings in T.base"
+    );
+}
+
+#[test]
+fn a_group_by_without_both_keys_is_refused() {
+    let yaml = "views:\n  - type: cards\n    name: V\n    groupBy:\n      direction: ASC\n";
+    let error = parse_base("T.base", yaml).expect_err("a groupBy missing property is refused");
+    assert_eq!(
+        error.message(),
+        "views[0].groupBy must contain \"property\" and \"direction\" in T.base"
+    );
+}
+
+#[test]
+fn a_view_with_no_name_is_refused() {
     let yaml = "views:\n  - type: table\n  - type: cards\n    name: Named\n";
-    let parsed = parse_base("T.base", yaml).expect("parses");
-    assert_eq!(parsed.views[0].name, "View 1");
-    assert_eq!(parsed.views[1].name, "Named");
+    let error = parse_base("T.base", yaml).expect_err("a view with no name is refused");
+    assert_eq!(
+        error.message(),
+        "Missing or invalid \"name\" in view 1 in T.base"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -608,16 +617,12 @@ fn a_base_must_be_a_mapping_with_views() {
             "A base file must be a YAML mapping: T.base",
         ),
         (
-            "formulas: {}\n",
-            "A base file must define a \"views\" list: T.base",
-        ),
-        (
             "views: {}\n",
             "A base file must define a \"views\" list: T.base",
         ),
         (
-            "views: []\n",
-            "A base file must define at least one view: T.base",
+            "views:\n",
+            "A base file must define a \"views\" list: T.base",
         ),
     ];
     for (yaml, expected) in cases {
@@ -666,17 +671,16 @@ fn a_view_must_be_a_mapping_with_a_type() {
 }
 
 #[test]
-fn an_escaped_pipe_is_unescaped_before_parsing() {
-    // Obsidian's own writer escapes `|` inside filter expressions, which YAML
-    // would otherwise read as a block scalar indicator and turn the rest of the
-    // file into a string.
+fn an_escaped_pipe_reaches_the_expression_as_written() {
+    // Unescaping the whole file turned the literal pipe of a regex into an
+    // alternation. Measured on 1.16.2: `/a\|b/.matches("a")` is false.
     let yaml =
-        "filters:\n  and:\n    - 'status == \"a\\|b\"'\nviews:\n  - type: table\n    name: V\n";
+        "filters:\n  and:\n    - '/a\\|b/.matches(status)'\nviews:\n  - type: table\n    name: V\n";
     let parsed = parse_base("T.base", yaml).expect("parses");
     assert_eq!(
         parsed.filters,
         Some(FilterNode::And(vec![FilterNode::Expression(
-            "status == \"a|b\"".into()
+            "/a\\|b/.matches(status)".into()
         )]))
     );
 }
@@ -787,19 +791,15 @@ fn a_bare_string_is_a_whole_filter_expression() {
 }
 
 #[test]
-fn a_not_group_accepts_a_single_scalar() {
-    // `not: file.hasTag("x")` is what people write; requiring a list for it would
-    // refuse a spelling Obsidian accepts.
+fn a_not_group_with_a_scalar_is_refused() {
     let parsed = parse_base(
         "T.base",
         "filters:\n  not: 'file.hasTag(\"x\")'\nviews:\n  - type: table\n    name: V\n",
-    )
-    .unwrap();
+    );
+    let error = parsed.expect_err("a scalar not group is refused");
     assert_eq!(
-        parsed.filters,
-        Some(FilterNode::Not(vec![FilterNode::Expression(
-            "file.hasTag(\"x\")".into()
-        )]))
+        error.message(),
+        "Filter group \"filters.not\" in T.base must be a list"
     );
 }
 

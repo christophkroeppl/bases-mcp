@@ -7,5 +7,5 @@
 # the alternative is a green suite that checked nothing -- the exact failure this
 # project already made once.
 [alias]
-parity = "test --test parity"
+parity = "test --features parity --test parity"
 verify = "test -- --test-threads=1"

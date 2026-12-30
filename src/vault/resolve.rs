@@ -1,28 +1,14 @@
-//! Link resolution, matching Obsidian's rules.
+//! Link resolution, as Obsidian does it.
 //!
-//! The vault index registers each note under four keys — full path, path
-//! without extension, basename, basename without extension — and first
-//! registration wins. Because the index is built from a sorted path list, that
-//! ordering is deterministic, and it is what decides an ambiguous link.
-//!
-//! There are TWO rules here, and the original's header collapses them into one:
-//!
-//!   - An EXACT spelling is answered by first registration wins, over a sorted
-//!     path list. So `[[Readme]]` with both `Projects/Readme.md` and
-//!     `Readme.md` in the vault reaches `Projects/Readme.md` — the first in
-//!     sorted order, which is not the shortest path.
-//!   - A spelling that matches NO key exactly falls through to a folded
-//!     comparison, and THERE the answer is the SHORTEST path, counted in UTF-16
-//!     code units. Ties go to the first registration again.
-//!
-//! Both are pinned separately in `tests/vault_equivalence.rs`, and the second
-//! one is Obsidian's documented tie-break.
+//! A link names a file, and the note it stands in decides between two files of one
+//! name: those below that note's folder come first, and the shortest path wins.
+//! The rule is `getLinkpathDest` in the shipped bundle, measured on 1.16.2.
 
 use std::collections::HashMap;
 
 use unicode_normalization::UnicodeNormalization;
 
-use crate::value::strip_extension;
+use crate::value::strip_note_extension;
 
 /// ASCII-fold and lowercase, so `Página` matches `Pagina`.
 ///
@@ -46,20 +32,21 @@ fn is_combining_diacritic(c: char) -> bool {
     matches!(c, '\u{0300}'..='\u{036F}')
 }
 
-/// The vault's note index, keyed by every spelling a link may use.
-///
-/// Insertion-ordered, and the order is load-bearing rather than incidental:
-/// [`match_path`]'s folded fallback keeps the FIRST of several equally short
-/// candidates, so a hash map's arbitrary iteration order would make ambiguous
-/// resolution differ between runs on the same vault. JavaScript's `Map` is
-/// insertion-ordered and this has to be too.
+/// The files a link can reach, by file name.
 #[derive(Debug, Default)]
 pub struct PathIndex {
-    keys: Vec<String>,
-    paths: Vec<String>,
-    slots: HashMap<String, usize>,
-    /// `fold_key(strip_extension(key))` -> slots, in registration order.
-    folded: HashMap<String, Vec<usize>>,
+    files: Vec<IndexedPath>,
+    /// Lower-case file name, extension included -> positions in `files`.
+    by_name: HashMap<String, Vec<usize>>,
+    /// The same by [`fold_key`] of the name without `.md`, for [`match_name`].
+    by_folded_name: HashMap<String, Vec<usize>>,
+}
+
+#[derive(Debug)]
+struct IndexedPath {
+    path: String,
+    /// What a link is compared with: see [`link_key`].
+    key: String,
 }
 
 impl PathIndex {
@@ -67,97 +54,161 @@ impl PathIndex {
         Self::default()
     }
 
-    /// Register a spelling. First registration wins.
-    pub fn insert_if_absent(&mut self, key: &str, path: &str) {
-        if key.is_empty() || self.slots.contains_key(key) {
+    /// Add a file. Files of equal rank win in the order they were added, so add
+    /// them in path order.
+    pub fn insert(&mut self, path: &str) {
+        let key = link_key(path);
+        let name = file_name(&key).to_string();
+        if name.is_empty() {
             return;
         }
-        let slot = self.keys.len();
-        self.slots.insert(key.to_string(), slot);
-        self.keys.push(key.to_string());
-        self.paths.push(path.to_string());
-        self.folded
-            .entry(fold_key(&strip_extension(key)))
+        let at = self.files.len();
+        self.by_folded_name
+            .entry(fold_key(strip_note_extension(&name)))
             .or_default()
-            .push(slot);
-    }
-
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.slots.get(key).map(|slot| self.paths[*slot].as_str())
-    }
-
-    pub fn len(&self) -> usize {
-        self.keys.len()
+            .push(at);
+        self.by_name.entry(name).or_default().push(at);
+        self.files.push(IndexedPath {
+            path: path.to_string(),
+            key,
+        });
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.files.is_empty()
     }
 
-    /// Every registration, in registration order.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.keys
-            .iter()
-            .zip(self.paths.iter())
-            .map(|(k, p)| (k.as_str(), p.as_str()))
-    }
-
-    /// The slots whose folded key equals `folded`, in registration order.
-    pub fn folded_candidates(&self, folded: &str) -> &[usize] {
-        self.folded.get(folded).map(Vec::as_slice).unwrap_or(&[])
-    }
-
-    pub fn path_at(&self, slot: usize) -> &str {
-        self.paths[slot].as_str()
+    fn named(&self, name: &str) -> Option<&[usize]> {
+        self.by_name.get(name).map(Vec::as_slice)
     }
 }
 
-/// Resolve a link target against the index.
+/// Case does not count in a link, and neither does how an accent is encoded.
+fn link_key(text: &str) -> String {
+    text.nfc().collect::<String>().to_lowercase()
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The folder of a path, `""` at the root.
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// The file `target` leads to from the note at `source`; `""` is the vault root,
+/// which is where `link()` and `file()` stand.
 ///
-/// Handles the forms Obsidian accepts: `Note`, `Note.md`, `folder/Note` and
-/// `folder/Note.md`. Aliases are deliberately NOT consulted — a bare
-/// `[[Alias]]` does not resolve in Obsidian.
-pub fn match_path(target: &str, by_path: &PathIndex) -> Option<String> {
-    if target.is_empty() {
+/// `Note`, `Note.md`, `folder/Note`, `./Note`, `../Note` and `/Note` all work, and
+/// no extension but `.md` is optional. An alias does not resolve: a bare `[[Alias]]`
+/// does not in Obsidian either.
+pub fn match_path(target: &str, source: &str, index: &PathIndex) -> Option<String> {
+    let mut wanted = link_key(target);
+    if wanted.is_empty() {
         return None;
     }
-    if let Some(direct) = by_path.get(target) {
-        return Some(direct.to_string());
-    }
-    let without_ext = strip_extension(target);
-    if let Some(found) = by_path.get(&without_ext) {
-        return Some(found.to_string());
-    }
-    // Fall back to a folded comparison so case and diacritics do not matter.
-    let wanted = fold_key(&without_ext);
-    let mut best: Option<&str> = None;
-    // A lookup, not a fold over every key: a miss used to cost O(vault), which
-    // made `file.backlinks` O(vault^2).
-    for &slot in by_path.folded_candidates(&wanted) {
-        let path = by_path.path_at(slot);
-        if best.is_none_or(|current| link_length(path) < link_length(current)) {
-            best = Some(path);
+    // `v1.2` has a dot and no extension, so the name as written comes first.
+    let found = file_name(&wanted)
+        .contains('.')
+        .then(|| index.named(file_name(&wanted)))
+        .flatten();
+    let candidates = match found {
+        Some(candidates) => candidates,
+        None => {
+            wanted.push_str(".md");
+            index.named(file_name(&wanted))?
         }
+    };
+    if let [only] = candidates
+        && !wanted.contains('/')
+    {
+        return Some(index.files[*only].path.clone());
     }
-    best.map(str::to_string)
+
+    let source = link_key(source);
+    let mut here = folder(&source).to_string();
+    let exactly = |path: &str| {
+        candidates
+            .iter()
+            .map(|&at| &index.files[at])
+            .find(|file| file.key == path)
+            .map(|file| file.path.clone())
+    };
+    // A relative path that names no file is not given up: what it came to is then
+    // looked for like any other, so `./Note` can still reach `else/where/Note.md`.
+    if let Some((base, rest)) = relative_to(&wanted, &here) {
+        here = base;
+        wanted = format!("{here}{rest}");
+    }
+    let absolute = wanted.strip_prefix('/');
+    if let Some(hit) = exactly(absolute.unwrap_or(&wanted)) {
+        return Some(hit);
+    }
+    if absolute.is_some() {
+        return None;
+    }
+    // Obsidian asks how the path ENDS, so `b/Note` reaches `ab/Note.md`, and how it
+    // starts, so `ab` counts as below `a`.
+    candidates
+        .iter()
+        .map(|&at| &index.files[at])
+        .filter(|file| file.key.ends_with(&wanted))
+        .min_by_key(|file| (!file.key.starts_with(&here), utf16_length(&file.path)))
+        .map(|file| file.path.clone())
 }
 
-/// The length the original compared candidates with: `String.length`, a count of
-/// UTF-16 code units.
+/// The folder `./x` or `../x` starts from, with its slash, and the `x`; `None` for a
+/// target that is not relative.
+fn relative_to<'a>(target: &'a str, here: &str) -> Option<(String, &'a str)> {
+    let mut here = here;
+    let mut rest = target;
+    if let Some(below) = target.strip_prefix("./") {
+        rest = below;
+    } else if !target.starts_with("../") {
+        return None;
+    }
+    while let Some(above) = rest.strip_prefix("../") {
+        rest = above;
+        here = folder(here);
+    }
+    let base = if here.is_empty() {
+        String::new()
+    } else {
+        format!("{here}/")
+    };
+    Some((base, rest))
+}
+
+/// The file an agent means by `name`: a whole path, or a file name alone, with case,
+/// accents and `.md` not counting. Of several, the one spelt alike, then the
+/// shortest path.
 ///
-/// Not `str::len()`, which counts BYTES, and not `chars().count()`, which counts
-/// code points. `Café.md` is 7 units and 7 characters but 8 bytes, and the
-/// difference decides which of two candidates a folded link picks when both fold
-/// to the same name. A note with an emoji in it is where the two spellings part
-/// company for real.
-fn link_length(path: &str) -> usize {
-    path.chars().map(char::len_utf16).sum()
+/// Stricter than a link about folders, because a note is WRITTEN by this name:
+/// `s/Note` ends `Projects/Note` and reaches it as a link, and must not overwrite it.
+/// Looser about accents, which `[[Pagina]]` is not, or it would be a backlink of
+/// `Página.md` that Obsidian does not show.
+pub fn match_name(name: &str, index: &PathIndex) -> Option<String> {
+    let spelt = link_key(name);
+    let spelt = strip_note_extension(&spelt);
+    let wanted = fold_key(spelt);
+    index
+        .by_folded_name
+        // Split before folding, which turns the `／` a name may hold into a `/`.
+        .get(&fold_key(file_name(spelt)))?
+        .iter()
+        .map(|&at| &index.files[at])
+        .filter(|file| !spelt.contains('/') || fold_key(strip_note_extension(&file.key)) == wanted)
+        .min_by_key(|file| {
+            let key = strip_note_extension(&file.key);
+            let alike = key == spelt || file_name(key) == spelt;
+            (!alike, utf16_length(&file.path))
+        })
+        .map(|file| file.path.clone())
 }
 
-/// Whether a link target points at `path`. Used for link equality, which the
-/// docs define as "equivalent as long as they point to the same file".
-pub fn points_at(link_target: &str, path: &str) -> bool {
-    let a = fold_key(&strip_extension(link_target));
-    let b = fold_key(&strip_extension(path));
-    a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
+/// Obsidian ranks by `String.length`, a count of UTF-16 code units, and an emoji in
+/// a folder name is where that parts from characters and from bytes.
+fn utf16_length(path: &str) -> usize {
+    path.chars().map(char::len_utf16).sum()
 }

@@ -19,7 +19,7 @@ that connects and then produces nothing.
 |---|---|---|
 | Upstream address | `bases-mcp:8765` (same compose network) — or `127.0.0.1:8765` when the proxy runs on the host | `MCP_HTTP_PORT`, default `8765` (`src/transport.rs`) |
 | Upstream path | `/mcp`, **unchanged** | `HTTP_PATH` — `src/transport.rs`, mounted by `nest_service` in `src/main.rs` |
-| `Host` the server accepts | any, if the container binds `0.0.0.0`; otherwise `localhost` / the bound address | `allowed_hosts_for` — `src/transport.rs` |
+| `Host` the server accepts | any, if the container binds `0.0.0.0`; otherwise `localhost` / the bound address or name | `allowed_hosts_for` — `src/transport.rs` |
 | TLS termination | at the proxy | there is nothing to terminate in the server |
 
 ## What the server accepts as `Host`
@@ -31,12 +31,13 @@ is also not optional: rmcp rejects a `Host` it does not recognise with a bare
 | `MCP_HTTP_HOST` | `Host` that is served |
 |---|---|
 | `127.0.0.1` (default) | `localhost`, `127.0.0.1` |
-| a specific address | that address, plus `localhost` |
+| a specific address | that address, plus `localhost` and the loopback of its family |
+| a name | that name, plus the same for every address it resolves to |
 | `0.0.0.0` / `::` | **any** — every interface, so no address is knowable |
 
 The port is not part of the match. Every entry `allowed_hosts_for` builds has no
 port in it, and rmcp treats a portless allowed entry as matching any port
-(`host_is_allowed` in `rmcp-3.5.0`'s `streamable_http_server/tower.rs`). So
+(`host_is_allowed` in `rmcp-3.17.1`'s `streamable_http_server/tower.rs`). So
 `Host: 127.0.0.1:8765` and `Host: 127.0.0.1` are both accepted on a loopback
 bind. A proxy that forwards `Host: mcp.example.com` is **refused** on that bind
 and **accepted** only on the `0.0.0.0` bind.
@@ -56,8 +57,9 @@ proxy, and the listener is reachable only from the proxy. That is the boundary
 `docs/tooling.md` names — where the port is *published*, not where the server
 binds — and a reverse proxy is what lets the listener stay unpublished.
 
-The vault mount needs the uid mapping `docs/tooling.md` describes (`--userns=keep-id`
-under rootless podman). A container that can read the vault and not write it is
+The vault mount needs the uid mapping `docs/tooling.md` describes: under rootless
+podman, uncomment `userns_mode: keep-id` in the example (`podman-compose` also needs
+`--in-pod=false` with it, because a pod owns its containers' namespaces). A container that can read the vault and not write it is
 that section's failure, and it looks like a working server.
 
 If the proxy is **not** in this compose project, give the service a loopback
@@ -97,6 +99,8 @@ services:
       # forward the client's Host unchanged.
       MCP_HTTP_HOST: "0.0.0.0"
       MCP_HTTP_PORT: "8765"
+    # Rootless podman only; Docker refuses the value and does not need it.
+    # userns_mode: keep-id
     volumes:
       - /path/to/vault:/vault:rw
     expose: ["8765"]
@@ -154,6 +158,8 @@ services:
       BASES_MCP_VAULT: /vault
       MCP_HTTP_HOST: "0.0.0.0"
       MCP_HTTP_PORT: "8765"
+    # Rootless podman only; Docker refuses the value and does not need it.
+    # userns_mode: keep-id
     volumes:
       - /path/to/vault:/vault:rw
     expose: ["8765"]
@@ -207,6 +213,8 @@ services:
       BASES_MCP_VAULT: /vault
       MCP_HTTP_HOST: "0.0.0.0"
       MCP_HTTP_PORT: "8765"
+    # Rootless podman only; Docker refuses the value and does not need it.
+    # userns_mode: keep-id
     volumes:
       - /path/to/vault:/vault:rw
     expose: ["8765"]
@@ -294,19 +302,22 @@ what stops a single late keep-alive from closing a session that is still live.
   is written, and HTTP/1.0 has no chunked encoding for the stream to travel on.
 - **No buffering and no response compression.** Every response that matters is
   `text/event-stream` — rmcp sends it with `Cache-Control: no-cache` and
-  `X-Accel-Buffering: no` (`rmcp-3.5.0`, `common/server_side_http.rs`), and the
+  `X-Accel-Buffering: no` (`rmcp-3.17.1`, `common/server_side_http.rs`), and the
   POST replies are SSE too, not a single JSON body. A buffering proxy holds a
   frame until the buffer fills and the client sees a connected stream that
   produces nothing.
 
 ## Timeouts and connection limits belong at the edge
 
-**The listener configures none.** There is no header-read, idle, keep-alive or
-request timeout anywhere in `src/`, and no knob to set one
-(`src/main.rs` builds `axum::serve(...).with_graceful_shutdown(...)` and nothing
-else). An unauthenticated client that opens connections and dribbles headers
-holds them indefinitely, and with no connection cap that is a slowloris /
-file-descriptor exhaustion exposure.
+**The listener has no connection-level limits.** There is no header-read or
+request timeout, no connection cap and no rate limit in `src/`, and no knob to set
+one. An unauthenticated client that opens connections and dribbles headers
+holds them indefinitely, which is a slowloris / file-descriptor exhaustion exposure.
+
+What the server does bound is the request body (4 MiB, sent within 60 seconds), the number of open sessions
+(256) and an idle session's life (5 minutes, not counted while its stream is open); see "Limits of the listener" in
+`docs/tooling.md`. A body limit in the proxy must therefore be **at least** 4 MiB, or a
+large `write_note` fails at the proxy — nginx's `client_max_body_size` defaults to 1 MiB.
 
 The proxy is the place to close it, because it is also where the network
 boundary already is. What each one needs:
@@ -317,10 +328,13 @@ boundary already is. What each one needs:
 # http { } level
 limit_conn_zone $binary_remote_addr zone=mcp_per_ip:10m;
 
+# server { } level: nginx refuses this one inside a location
+client_header_timeout 10s;
+
 location /mcp {
     # ... the proxy_pass block above ...
-    client_header_timeout 10s;
     client_body_timeout   30s;
+    client_max_body_size  4m;   # the server's own cap; nginx defaults to 1m
     send_timeout          1h;   # the SSE stream is long-lived; do not cut it
     limit_conn            mcp_per_ip 8;
     limit_conn_status     429;

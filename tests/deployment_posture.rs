@@ -33,7 +33,16 @@
 //!
 //! A claim in prose decays silently. A claim in a test fails loudly.
 
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read};
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 
 use bases_mcp::config::{ConfigResult, Env, VaultConfig, parse_config};
 use bases_mcp::transport::HttpEndpoint;
@@ -42,6 +51,158 @@ use bases_mcp::vault::webdav::{DavRequest, WebdavMethod};
 /// The repository root, from the manifest directory.
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+/// One spawned server, killed and waited for on every path.
+struct Spawned {
+    child: Child,
+    stderr: Receiver<String>,
+    stdout: Receiver<String>,
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Spawned {
+    /// Read stderr lines until `done` accepts them, EOF, or the deadline.
+    fn read_stderr_until(
+        &mut self,
+        within: Duration,
+        done: impl Fn(&[String]) -> bool,
+    ) -> Vec<String> {
+        let deadline = Instant::now() + within;
+        let mut lines = Vec::new();
+        loop {
+            if done(&lines) {
+                return lines;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return lines;
+            }
+            match self.stderr.recv_timeout(remaining) {
+                Ok(line) => lines.push(line),
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    return lines;
+                }
+            }
+        }
+    }
+
+    fn wait_exit(&mut self, within: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("the child is pollable") {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Everything both pipes held, once the child has exited.
+    fn collect_output(&mut self) -> (String, String) {
+        let stderr = drain(&self.stderr);
+        let stdout = drain(&self.stdout);
+        (stdout, stderr)
+    }
+}
+
+fn drain(receiver: &Receiver<String>) -> String {
+    let mut out = String::new();
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(250)) {
+            Ok(line) => {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return out,
+        }
+    }
+}
+
+fn line_reader<R: Read + Send + 'static>(reader: R) -> Receiver<String> {
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        let mut lines = BufReader::new(reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match lines.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    let _ = sender.send(line.trim_end_matches(['\n', '\r']).to_string());
+                }
+            }
+        }
+    });
+    receiver
+}
+
+/// Spawn the real binary with a cleared environment plus `PATH` and `envs`.
+fn spawn(envs: &[(String, OsString)]) -> Spawned {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bases-mcp"));
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("the binary spawns");
+    let stderr = line_reader(child.stderr.take().expect("stderr is piped"));
+    let stdout = line_reader(child.stdout.take().expect("stdout is piped"));
+    Spawned {
+        child,
+        stderr,
+        stdout,
+    }
+}
+
+fn text_envs(pairs: &[(&str, &str)]) -> Vec<(String, OsString)> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), OsString::from(value)))
+        .collect()
+}
+
+fn http_envs(host: &str, vault: &Path) -> Vec<(String, OsString)> {
+    text_envs(&[
+        ("MCP_TRANSPORT", "http"),
+        ("MCP_HTTP_HOST", host),
+        ("MCP_HTTP_PORT", "0"),
+        (
+            "BASES_MCP_VAULT",
+            vault.to_str().expect("a UTF-8 temp path"),
+        ),
+    ])
+}
+
+/// Run one spawn to an exit, returning its status and both pipes.
+fn run_to_exit(envs: &[(String, OsString)], within: Duration) -> (ExitStatus, String, String) {
+    let mut spawned = spawn(envs);
+    let status = spawned
+        .wait_exit(within)
+        .unwrap_or_else(|| panic!("the process exits within {within:?}"));
+    let (stdout, stderr) = spawned.collect_output();
+    (status, stdout, stderr)
+}
+
+fn listening(lines: &[String]) -> Vec<&String> {
+    lines
+        .iter()
+        .filter(|line| line.contains("listening on"))
+        .collect()
 }
 
 /// A file in the repository, read as text.
@@ -184,23 +345,244 @@ fn the_guarden_manifest_states_the_trust_model() {
 /// The startup warning fires when every interface is bound.
 ///
 /// The operator who widens the bind has to be told, at the moment they widen
-/// it, that the listener has no authentication. This is the one place the
-/// server itself announces it.
+/// it, that the listener has no authentication. Asserted against the real
+/// binary's stderr rather than its source, so a warning that stopped being
+/// printed fails here even if the text still sits in the file.
 #[test]
 fn the_server_announces_a_widened_bind_at_startup() {
-    let source = read("src/main.rs");
+    let vault = tempfile::tempdir().expect("a temp vault is created");
+    let mut spawned = spawn(&http_envs("0.0.0.0", vault.path()));
+    let lines = spawned.read_stderr_until(Duration::from_secs(15), |lines| {
+        !listening(lines).is_empty()
+    });
+    let text = lines.join("\n");
     assert!(
-        source.contains("every interface is bound"),
-        "the startup line says every interface is bound"
+        !listening(&lines).is_empty(),
+        "the server announces where it listens: {text}"
     );
     assert!(
-        source.contains("has no authentication"),
-        "the startup line says the listener has no authentication"
+        text.contains("every interface is bound"),
+        "the startup line says every interface is bound: {text}"
     );
     assert!(
-        source.contains("safe only on a network you trust"),
-        "the startup line says what the binding is safe on"
+        text.contains("has no authentication"),
+        "the startup line says the listener has no authentication: {text}"
     );
+    assert!(
+        text.contains("safe only on a network you trust"),
+        "the startup line says what the binding is safe on: {text}"
+    );
+}
+
+/// A loopback bind prints no widening warning.
+#[test]
+fn a_loopback_bind_does_not_announce_a_widened_bind() {
+    let vault = tempfile::tempdir().expect("a temp vault is created");
+    let mut spawned = spawn(&http_envs("127.0.0.1", vault.path()));
+    let lines = spawned.read_stderr_until(Duration::from_secs(15), |lines| {
+        !listening(lines).is_empty()
+    });
+    let text = lines.join("\n");
+    assert!(
+        !listening(&lines).is_empty(),
+        "the server announces where it listens: {text}"
+    );
+    assert!(
+        !text.contains("every interface is bound"),
+        "a loopback bind is not announced as widened: {text}"
+    );
+}
+
+/// A credential in a WebDAV URL never reaches stdout or stderr, plain or
+/// base64, and the process refuses to start.
+#[test]
+fn a_credential_in_a_webdav_url_is_refused_and_never_printed() {
+    let (status, stdout, stderr) = run_to_exit(
+        &text_envs(&[
+            (
+                "BASES_MCP_WEBDAV_URL",
+                "http://user:s3cret-in-url@127.0.0.1:1/dav/",
+            ),
+            ("BASES_MCP_WEBDAV_USER", "user"),
+            ("BASES_MCP_WEBDAV_PASSWORD", "s3cret-in-url"),
+        ]),
+        Duration::from_secs(15),
+    );
+    assert!(
+        !status.success(),
+        "a URL with credentials is refused: {status}"
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        !combined.contains("s3cret-in-url"),
+        "the password is nowhere in the output: {combined}"
+    );
+    let encoded = BASE64.encode("user:s3cret-in-url");
+    assert!(
+        !combined.contains(&encoded),
+        "the base64 credential is nowhere in the output: {combined}"
+    );
+}
+
+/// A valid WebDAV config against a closed port exits non-zero, and its
+/// password appears in neither pipe, plain or base64.
+#[test]
+fn a_webdav_password_never_reaches_the_output_when_the_vault_is_unreachable() {
+    let password = "distinctive-closed-port-password";
+    let (status, stdout, stderr) = run_to_exit(
+        &text_envs(&[
+            ("BASES_MCP_WEBDAV_URL", "http://127.0.0.1:1/dav/"),
+            ("BASES_MCP_WEBDAV_USER", "davuser"),
+            ("BASES_MCP_WEBDAV_PASSWORD", password),
+        ]),
+        Duration::from_secs(20),
+    );
+    assert!(
+        !status.success(),
+        "an unreachable vault is a refusal: {status}"
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        !combined.contains(password),
+        "the password is nowhere in the output: {combined}"
+    );
+    let encoded = BASE64.encode(format!("davuser:{password}"));
+    assert!(
+        !combined.contains(&encoded),
+        "the base64 credential is nowhere in the output: {combined}"
+    );
+}
+
+/// Port 0 with a named host: every announced line carries the one port the
+/// kernel chose, once per address the name resolves to.
+#[test]
+fn port_zero_with_a_named_host_announces_one_port_per_address() {
+    let mut expected: Vec<std::net::SocketAddr> = Vec::new();
+    for address in ("localhost", 0)
+        .to_socket_addrs()
+        .expect("localhost resolves")
+    {
+        if !expected.contains(&address) {
+            expected.push(address);
+        }
+    }
+    let vault = tempfile::tempdir().expect("a temp vault is created");
+    let envs = http_envs("localhost", vault.path());
+
+    // The second address may have the shared port taken; retry the spawn.
+    for _attempt in 0..5 {
+        let mut spawned = spawn(&envs);
+        let lines = spawned.read_stderr_until(Duration::from_secs(15), |lines| {
+            listening(lines).len() == expected.len()
+        });
+        let announced = listening(&lines);
+        if announced.len() == expected.len() {
+            let ports: Vec<u16> = announced
+                .iter()
+                .map(|line| {
+                    let start =
+                        line.find("http://").expect("a listening line has a URL") + "http://".len();
+                    let end = line[start..].find('/').expect("the URL has a path") + start;
+                    line[start..end]
+                        .parse::<std::net::SocketAddr>()
+                        .expect("the announced address parses")
+                        .port()
+                })
+                .collect();
+            assert!(
+                ports.iter().all(|port| *port != 0),
+                "0 is replaced by the kernel's port: {ports:?}"
+            );
+            assert!(
+                ports.windows(2).all(|pair| pair[0] == pair[1]),
+                "every address shares the one chosen port: {ports:?}"
+            );
+            return;
+        }
+        let text = lines.join("\n");
+        let exited = spawned.wait_exit(Duration::from_secs(2));
+        assert!(
+            exited.is_some() && text.contains("cannot bind"),
+            "either every address announces or the bind failed: {text}"
+        );
+    }
+    panic!(
+        "the named host never announced all {} addresses",
+        expected.len()
+    );
+}
+
+/// An unrelated non-UTF-8 variable does not stop startup.
+#[cfg(unix)]
+#[test]
+fn an_unrelated_non_utf8_variable_does_not_stop_startup() {
+    use std::os::unix::ffi::OsStrExt;
+    let vault = tempfile::tempdir().expect("a temp vault is created");
+    let mut envs = http_envs("127.0.0.1", vault.path());
+    envs.push((
+        "UNRELATED_BAD".to_string(),
+        std::ffi::OsStr::from_bytes(&[0xff, 0xfe]).to_os_string(),
+    ));
+    let mut spawned = spawn(&envs);
+    let lines = spawned.read_stderr_until(Duration::from_secs(15), |lines| {
+        !listening(lines).is_empty()
+    });
+    assert!(
+        !listening(&lines).is_empty(),
+        "startup reaches listening: {}",
+        lines.join("\n")
+    );
+}
+
+/// A non-UTF-8 value of one of this server's own variables is a refusal
+/// naming the variable, never a silent default.
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_value_of_our_own_variables_is_refused_by_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let vault = tempfile::tempdir().expect("a temp vault is created");
+    let bad = || std::ffi::OsStr::from_bytes(&[0xff]).to_os_string();
+    let vault_pair = (
+        "BASES_MCP_VAULT".to_string(),
+        OsString::from(vault.path().as_os_str()),
+    );
+    let cases: Vec<(Vec<(String, OsString)>, &str)> = vec![
+        (
+            vec![vault_pair.clone(), ("MCP_TRANSPORT".to_string(), bad())],
+            "MCP_TRANSPORT",
+        ),
+        (
+            vec![
+                ("MCP_TRANSPORT".to_string(), OsString::from("http")),
+                ("MCP_HTTP_HOST".to_string(), bad()),
+                vault_pair.clone(),
+            ],
+            "MCP_HTTP_HOST",
+        ),
+        (
+            vec![
+                ("MCP_TRANSPORT".to_string(), OsString::from("http")),
+                ("MCP_HTTP_HOST".to_string(), OsString::from("127.0.0.1")),
+                ("MCP_HTTP_PORT".to_string(), bad()),
+                vault_pair.clone(),
+            ],
+            "MCP_HTTP_PORT",
+        ),
+        (
+            vec![vault_pair, ("MCP_AUDIT_LOG".to_string(), bad())],
+            "MCP_AUDIT_LOG",
+        ),
+    ];
+
+    for (envs, name) in cases {
+        let (status, stdout, stderr) = run_to_exit(&envs, Duration::from_secs(15));
+        assert!(!status.success(), "a non-UTF-8 {name} is refused: {status}");
+        let combined = format!("{stdout}{stderr}");
+        assert!(
+            combined.contains(name),
+            "the refusal names {name}: {combined}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -329,10 +711,12 @@ fn the_two_trust_models_are_separate_and_documented_as_such() {
     // may NAME them in its usage text — it has to, or the operator is not told
     // where the vault comes from — but it never READS one.
     let transport = read("src/transport.rs");
-    assert!(
-        !transport.contains("env::var(\"BASES_MCP_WEBDAV"),
-        "the transport never reads a storage credential: it has no business with one"
-    );
+    for reader in ["env::var(\"", "env::var_os(\"", "env_lossy(\""] {
+        assert!(
+            !transport.contains(&format!("{reader}BASES_MCP_WEBDAV")),
+            "the transport never reads a storage credential: it has no business with one"
+        );
+    }
     assert!(
         !transport.contains("BASES_MCP_WEBDAV_USER"),
         "the transport never reads a storage username"

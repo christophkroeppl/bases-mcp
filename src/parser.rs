@@ -8,19 +8,32 @@
 //! #1095):
 //!   - member access on a bare numeric literal: `(1).isTruthy()` works, and we
 //!     also accept the documented `1.isTruthy()` spelling;
-//!   - `and` / `or` / `not` are accepted as aliases for `&&` / `||` / `!`, since
-//!     real vaults use both spellings.
+//!   - `and` / `or` are accepted as aliases for `&&` / `||`, since real vaults
+//!     use both spellings. `not` is NOT: it is a reserved word with no working
+//!     position, here and in Obsidian, and `!` is the only negation.
 
 use crate::ast::{BinOp, Literal, Node, NodeKind, Precedence, Span, UnaryOp};
-use crate::depth::{Depth, EXPRESSION};
+use crate::depth::{Depth, EXPRESSION, MAX_DEPTH, too_deep};
 use crate::error::{BasesError, Result};
 use crate::lexer::{Tok, Token, lex};
 
 pub fn parse(input: &str) -> Result<Node> {
+    // An empty expression is null in Obsidian, not a syntax error: an empty
+    // formula is a blank column and an empty filter matches nothing.
+    if input.trim().is_empty() {
+        return Ok(Node::new(
+            NodeKind::Literal(Literal::Null),
+            Span {
+                start: 0,
+                end: input.len(),
+            },
+        ));
+    }
     let mut parser = Parser {
         tokens: lex(input)?,
         pos: 0,
         source_len: input.len(),
+        height: 0,
     };
     let node = parser.parse_expression(Precedence::Lowest, &Depth::new())?;
     parser.finish()?;
@@ -37,6 +50,13 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     source_len: usize,
+    /// The height of the tree most recently returned by a `parse_*` method.
+    ///
+    /// `Depth` counts frames, and a chain (`a.b.c`, `a + b + c`) is built by a
+    /// loop: it nests the tree one level per link without nesting a frame. The
+    /// tree is what the evaluator walks and what `Drop` recurses through, so
+    /// its height is held to the same limit.
+    height: usize,
 }
 
 impl Parser {
@@ -85,14 +105,34 @@ impl Parser {
     fn parse_expression(&mut self, precedence: Precedence, depth: &Depth) -> Result<Node> {
         let _level = depth.enter(EXPRESSION)?;
         let mut left = self.parse_prefix(depth)?;
-        while let Some((op, start)) = self.peek_infix() {
+        while let Some(op) = self.peek_infix() {
             let prec = precedence_of(op);
             if prec < precedence {
                 break;
             }
-            left = self.parse_infix_rest(op, start, left, prec, depth)?;
+            let left_height = self.height;
+            self.height = 0;
+            left = self.parse_infix_rest(op, left, prec, depth)?;
+            self.height = self.height.max(left_height) + 1;
+            if self.height > MAX_DEPTH {
+                return Err(too_deep(EXPRESSION));
+            }
         }
         Ok(left)
+    }
+
+    /// Parse the operand of a prefix operator that has already been consumed.
+    fn parse_unary(&mut self, op: UnaryOp, start: usize, depth: &Depth) -> Result<Node> {
+        let operand = self.parse_expression(Precedence::Unary, depth)?;
+        self.height += 1;
+        let end = operand.span.end;
+        Ok(Node::new(
+            NodeKind::Unary {
+                op,
+                operand: Box::new(operand),
+            },
+            Span { start, end },
+        ))
     }
 
     fn parse_prefix(&mut self, depth: &Depth) -> Result<Node> {
@@ -101,6 +141,7 @@ impl Parser {
             start: tok.start,
             end: tok.end,
         };
+        self.height = 1;
         match tok.kind {
             Tok::Number => {
                 self.advance();
@@ -167,33 +208,11 @@ impl Parser {
             }
             Tok::Bang => {
                 self.advance();
-                let operand = self.parse_expression(Precedence::Unary, depth)?;
-                let end = operand.span.end;
-                Ok(Node::new(
-                    NodeKind::Unary {
-                        op: UnaryOp::Not,
-                        operand: Box::new(operand),
-                    },
-                    Span {
-                        start: span.start,
-                        end,
-                    },
-                ))
+                self.parse_unary(UnaryOp::Not, span.start, depth)
             }
             Tok::Minus => {
                 self.advance();
-                let operand = self.parse_expression(Precedence::Unary, depth)?;
-                let end = operand.span.end;
-                Ok(Node::new(
-                    NodeKind::Unary {
-                        op: UnaryOp::Negate,
-                        operand: Box::new(operand),
-                    },
-                    Span {
-                        start: span.start,
-                        end,
-                    },
-                ))
+                self.parse_unary(UnaryOp::Negate, span.start, depth)
             }
             _ => Err(BasesError::new(format!(
                 "Unexpected token \"{}\"",
@@ -214,8 +233,10 @@ impl Parser {
             self.advance();
             return Ok(Node::new(NodeKind::List(elements), Span { start, end }));
         }
+        let mut tallest = 0;
         loop {
             elements.push(self.parse_expression(Precedence::Lowest, depth)?);
+            tallest = tallest.max(self.height);
             if self.at(Tok::Comma) {
                 self.advance();
                 if self.at(Tok::RBracket) {
@@ -229,6 +250,7 @@ impl Parser {
         if close.kind != Tok::RBracket {
             return Err(BasesError::new("Expected closing bracket").with_position(close.start));
         }
+        self.height = tallest + 1;
         Ok(Node::new(
             NodeKind::List(elements),
             Span {
@@ -239,7 +261,10 @@ impl Parser {
     }
 
     /// The operator that would continue the expression here, if any.
-    fn peek_infix(&self) -> Option<(Infix, usize)> {
+    ///
+    /// `not` is absent on purpose: `a not b` is a syntax error rather than an
+    /// expression that silently forgets `a`.
+    fn peek_infix(&self) -> Option<Infix> {
         let tok = self.peek();
         let op = match tok.kind {
             Tok::Plus => Infix::Binary(BinOp::Add),
@@ -258,7 +283,6 @@ impl Parser {
             Tok::Keyword => match tok.raw.as_str() {
                 "and" => Infix::Binary(BinOp::And),
                 "or" => Infix::Binary(BinOp::Or),
-                "not" => Infix::Not,
                 _ => return None,
             },
             Tok::LParen => Infix::Call,
@@ -266,13 +290,12 @@ impl Parser {
             Tok::LBracket => Infix::Index,
             _ => return None,
         };
-        Some((op, tok.start))
+        Some(op)
     }
 
     fn parse_infix_rest(
         &mut self,
         op: Infix,
-        start: usize,
         left: Node,
         prec: Precedence,
         depth: &Depth,
@@ -286,9 +309,11 @@ impl Parser {
         match op {
             Infix::Call => {
                 let mut args = Vec::new();
+                let mut tallest = 0;
                 if !self.at(Tok::RParen) {
                     loop {
                         args.push(self.parse_expression(Precedence::Lowest, depth)?);
+                        tallest = tallest.max(self.height);
                         if self.at(Tok::Comma) {
                             self.advance();
                             if self.at(Tok::RParen) {
@@ -305,6 +330,7 @@ impl Parser {
                         BasesError::new("Expected closing parenthesis").with_position(close.start)
                     );
                 }
+                self.height = tallest;
                 Ok(Node::new(
                     NodeKind::Call {
                         callee: Box::new(left),
@@ -357,19 +383,11 @@ impl Parser {
                     },
                 ))
             }
-            Infix::Not => {
-                let operand = self.parse_expression(Precedence::Unary, depth)?;
-                let end = operand.span.end;
-                Ok(Node::new(
-                    NodeKind::Unary {
-                        op: UnaryOp::Not,
-                        operand: Box::new(operand),
-                    },
-                    Span { start, end },
-                ))
-            }
             Infix::Binary(bin) => {
-                let right = self.parse_expression(prec, depth)?;
+                // One level tighter than the operator itself, so the caller's
+                // loop picks up the next operator of the same precedence and
+                // `10 - 3 - 2` is `(10 - 3) - 2`.
+                let right = self.parse_expression(prec.tighter(), depth)?;
                 let end = right.span.end;
                 Ok(Node::new(
                     NodeKind::Binary {
@@ -393,7 +411,6 @@ enum Infix {
     Call,
     Member,
     Index,
-    Not,
 }
 
 fn precedence_of(op: Infix) -> Precedence {
@@ -409,7 +426,6 @@ fn precedence_of(op: Infix) -> Precedence {
         Infix::Binary(BinOp::Mul) | Infix::Binary(BinOp::Div) | Infix::Binary(BinOp::Rem) => {
             Precedence::Factor
         }
-        Infix::Not => Precedence::Unary,
         Infix::Call | Infix::Member | Infix::Index => Precedence::Call,
     }
 }

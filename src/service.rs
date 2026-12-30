@@ -6,9 +6,10 @@
 //!
 //! The vault is held as an `Arc<Vault>` rather than owned, for the same reason
 //! every `file.*` accessor in [`crate::vault::Vault`] is: those accessors are
-//! closures that have to reach back into the index from inside the evaluator.
-//! That makes the Resolver `!Send`, which is why the MCP handler is built in
-//! rmcp's `local` mode — see `src/tools.rs`.
+//! closures that have to reach back into the index from inside the evaluator,
+//! so the vault they capture has to be shared. The sharing is `Arc` over
+//! `RwLock` all the way down and the accessors are `Send + Sync`, so the
+//! Resolver is `Send` too — no `local` mode anywhere is needed for it.
 //!
 //! Two rendering surfaces live here and they are NOT interchangeable:
 //! [`Resolver::render`] is the flat, CLI-parity `resolve_base --format markdown`
@@ -28,20 +29,23 @@ use crate::drafts::{AddNoteOptions, AddNoteToBaseResult};
 use crate::error::{BasesError, Result};
 use crate::labels::display_name_for;
 use crate::note::{parse_note_with_embeds, serialise};
-use crate::render::markdown::{RenderStyle, render_markdown};
+use crate::render::markdown::{RenderStyle, render_markdown, render_markdown_in};
 use crate::render::project::{
     BaseRegionRef, FenceProvenance, ReconcileResult, RefusedRegion, RenderedRegion, base_regions,
-    project, reconcile_note, wrap_in_fence,
+    project, reconcile_note, refuse_reconciled, report_lost_text, wrap_in_fence,
 };
 use crate::value::{BasesValue, strip_extension};
 use crate::vault::fs::content_hash;
-use crate::vault::{FsVaultSource, Vault, VaultSource};
+use crate::vault::{FsVaultSource, Vault, VaultSource, normalise_line_endings};
 
 /// One `.base` file, with the views it declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseSummary {
     pub path: String,
+    /// Empty only for a Base that cannot be read: a readable one has a view.
     pub views: Vec<ViewSummary>,
+    /// Why the file cannot be read as a Base, when it cannot.
+    pub error: Option<String>,
 }
 
 /// One view, by name and layout type.
@@ -143,7 +147,18 @@ impl From<(String, ReconcileResult)> for WriteNoteResult {
 pub struct Resolver {
     vault: Arc<Vault>,
     drafts: crate::drafts::DraftStore,
+    /// Held from the read a write is based on until the write has landed. Two
+    /// sessions editing one note would otherwise both pass their `base_hash`
+    /// check and the second would overwrite the first.
+    writes: tokio::sync::Mutex<()>,
 }
+
+/// How old the index may get before a tool call reloads it.
+///
+/// Obsidian and sync clients edit the vault without telling this process, so
+/// this is how long an answer may lag behind them. A reload re-reads only the
+/// files the listing says have changed.
+const INDEX_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Resolver {
     /// Index a vault from any backend.
@@ -153,6 +168,7 @@ impl Resolver {
         Ok(Self {
             vault,
             drafts: crate::drafts::DraftStore::default(),
+            writes: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -172,17 +188,6 @@ impl Resolver {
         self.vault.backend()
     }
 
-    /// The backend, shared, so a verification vault can splice a note into it.
-    ///
-    /// The overlay the verify step builds wraps the REAL backend rather than a
-    /// copy of the listing: link resolution, tag collection and frontmatter
-    /// coercion are exactly the machinery a filter like
-    /// `project.contains(link(this.file.name))` depends on, and a hand-built
-    /// stand-in would be a second, drifting implementation of all three.
-    pub fn shared_backend(&self) -> Arc<dyn VaultSource> {
-        self.vault.shared_source()
-    }
-
     pub fn drafts(&self) -> &crate::drafts::DraftStore {
         &self.drafts
     }
@@ -191,27 +196,55 @@ impl Resolver {
     pub async fn reload(&self) -> Result<()> {
         self.vault.reload().await
     }
+
+    /// Catch up with edits made outside this server, if the index is old enough
+    /// to have missed any.
+    pub async fn freshen(&self) -> Result<()> {
+        self.vault.freshen(INDEX_MAX_AGE).await
+    }
+
+    /// Take the write lock. See [`Self::writes`].
+    pub(crate) async fn lock_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.writes.lock().await
+    }
+
+    /// Reindex after a write that has ALREADY LANDED.
+    ///
+    /// A failure here is not the write's: reporting one would tell the agent to
+    /// repeat an edit that is on disk. The index is left stale instead, so the
+    /// next call reloads or reports the problem as its own.
+    async fn reindex_after_write(&self, path: &str) {
+        if let Err(error) = self.vault.refresh_note(path).await {
+            eprintln!(
+                "bases-mcp: the write landed but reindexing failed: {}",
+                error.display_message()
+            );
+        }
+    }
+
     /// Every base in the vault, with the views each declares.
     ///
-    /// A base that fails to parse fails the whole listing rather than being
-    /// skipped: an agent asking what exists cannot act on a list with a silent
-    /// hole in it, and the error names the file.
+    /// A base that cannot be read or parsed is listed with its error. Leaving it out would
+    /// be a silent hole, and failing the listing would let one bad file hide every
+    /// good one.
     pub async fn list_bases(&self) -> Result<Vec<BaseSummary>> {
         let mut out = Vec::new();
         for path in self.vault.base_paths() {
-            let text = self.vault.read_note(&path).await?;
-            let base = parse_base(&path, &text)?;
-            out.push(BaseSummary {
-                path,
-                views: base
-                    .views
-                    .iter()
-                    .map(|view| ViewSummary {
-                        name: view.name.clone(),
-                        view_type: view.view_type.clone(),
-                    })
-                    .collect(),
-            });
+            let base = match self.vault.read_note(&path).await {
+                Ok(text) => parse_base(&path, &text),
+                Err(error) => Err(error),
+            };
+            let (views, error) = match base {
+                Ok(base) => {
+                    let views = base.views.into_iter().map(|view| ViewSummary {
+                        name: view.name,
+                        view_type: view.view_type,
+                    });
+                    (views.collect(), None)
+                }
+                Err(error) => (Vec::new(), Some(error.display_message())),
+            };
+            out.push(BaseSummary { path, views, error });
         }
         Ok(out)
     }
@@ -227,17 +260,12 @@ impl Resolver {
     /// An exact indexed path wins, then link resolution, and then a refusal
     /// naming what was asked for.
     pub fn resolve_base_path(&self, path: &str) -> Result<String> {
-        if let Some(exact) = self
-            .vault
-            .base_paths()
-            .into_iter()
-            .find(|candidate| candidate == path)
-        {
-            return Ok(exact);
+        if self.vault.has_base(path) {
+            return Ok(path.to_string());
         }
-        match self.vault.resolve(path) {
-            Some(resolved) if resolved.ends_with(".base") => Ok(resolved),
-            _ => Err(BasesError::new(format!("Base file not found: {path}")).with_note(path)),
+        match self.vault.resolve_base(path) {
+            Some(resolved) => Ok(resolved),
+            None => Err(BasesError::new(format!("Base file not found: {path}")).with_note(path)),
         }
     }
 
@@ -283,20 +311,17 @@ impl Resolver {
         // because the re-read the error message tells the agent to perform comes
         // back with the same stale bytes and the same stale hash. That trades
         // silent data loss for a hard block, which is not a trade worth making.
-        let fresh = self.backend().read_fresh(&resolved).await?;
-        let Some(record) = self.vault.note(&resolved) else {
+        let raw = self.backend().read_fresh(&resolved).await?;
+        if self.vault.note(&resolved).is_none() {
             return Err(BasesError::new(format!("Note not found: {path}")).with_note(path));
-        };
+        }
 
-        // The index parsed an older copy, so its segments are rebuilt from the
-        // fresh text. Rendering Base regions still goes through the index, which
-        // is correct: a region only exists in the note, and the note is what we
-        // just read.
-        let raw = if serialise(&record.parsed.segments) == fresh {
-            serialise(&record.parsed.segments)
-        } else {
-            fresh
-        };
+        // Parsed from the text just read, not taken from the index. The
+        // Projection is what the agent edits and `base_hash` is what lets the
+        // edit through, so the two have to describe the same bytes: an older
+        // Projection under a current hash would write the user's newer prose
+        // away with the check's blessing.
+        let parsed = parse_note_with_embeds(&resolved, &raw);
 
         if options.raw {
             return Ok(NoteView {
@@ -313,11 +338,22 @@ impl Resolver {
         // reads the target `.base` file. `base_regions` yields the regions in
         // document order, which is the order `project` asks for them in, so the
         // rendered queue lines up with the call sites by position.
-        let refs = base_regions(&record.parsed);
+        let refs = base_regions(&parsed);
         let mut rendered: Vec<RenderedRegion> = Vec::with_capacity(refs.len());
         for region in &refs {
-            let body = self.render_region(&record.path, region, &options).await?;
-            rendered.push(wrap_in_fence(&body, &provenance_for(region, &options)));
+            // A region that fails is reported in its own fence. Failing the note
+            // instead would hide the prose, and every other region, behind one
+            // broken formula -- in a file that is often not even this note's.
+            let provenance = provenance_for(region, &options);
+            rendered.push(
+                match self.render_region(&resolved, region, &options).await {
+                    Ok(body) => wrap_in_fence(&body, &provenance),
+                    Err(error) => wrap_in_fence(
+                        &format!("This base could not be rendered: {}", error.message()),
+                        &provenance.with_error(error.message()),
+                    ),
+                },
+            );
         }
         let regions = rendered
             .iter()
@@ -325,7 +361,7 @@ impl Resolver {
             .collect();
 
         let mut queue = rendered.into_iter();
-        let content = project(&record.parsed, |_| {
+        let content = project(&parsed, |_| {
             queue
                 .next()
                 .expect("one rendered region per Base region")
@@ -359,6 +395,7 @@ impl Resolver {
             .unwrap_or_else(|| note_path.to_string());
         let mut query_options = options.query();
         query_options.context = Some(host);
+        let vault = self.vault.snapshot();
 
         // A live fence carries its own YAML, so there is no file to resolve.
         let Some(base_path) = &region.base_path else {
@@ -372,28 +409,32 @@ impl Resolver {
             };
             let inline_path = format!("{note_path}#inline");
             let base = parse_base(&inline_path, yaml)?;
-            let result = query_base(&self.vault, &inline_path, &base, &query_options)?;
-            return render_markdown(&base, &result, RenderStyle::Structured);
+            let result = query_base(&vault, &inline_path, &base, &query_options)?;
+            // The vault file carries link resolution into summaries: a summary
+            // comparing links must resolve them through this vault, exactly as
+            // the query that produced the rows did.
+            let file = vault.file_value(&inline_path);
+            return render_markdown_in(&base, &result, RenderStyle::Structured, &file);
         };
 
-        let target = self.resolve_base_path(base_path)?;
+        let target = match self.vault.resolve_base_from(base_path, note_path) {
+            Some(target) => target,
+            None => self.resolve_base_path(base_path)?,
+        };
         let base = self.load_base(&target).await?;
         // An embedded Base always binds `this` to the note containing it, unless
         // the caller overrode it; a region that pinned a view wins over both.
         query_options.view = region.view_name.clone().or(query_options.view);
-        let result = query_base(&self.vault, &target, &base, &query_options)?;
-        render_markdown(&base, &result, RenderStyle::Structured)
+        let result = query_base(&vault, &target, &base, &query_options)?;
+        // As above: summaries resolve links through the vault file for this Base.
+        let file = vault.file_value(&target);
+        render_markdown_in(&base, &result, RenderStyle::Structured, &file)
     }
 
     /// The vault path of a note, from whatever the caller called it.
     pub fn resolve_note_path(&self, path: &str) -> Result<String> {
-        if let Some(exact) = self
-            .vault
-            .note_paths()
-            .into_iter()
-            .find(|candidate| candidate == path)
-        {
-            return Ok(exact);
+        if self.vault.has_note(path) {
+            return Ok(path.to_string());
         }
         match self.vault.resolve(path) {
             Some(resolved) if resolved.ends_with(".md") => Ok(resolved),
@@ -412,9 +453,11 @@ impl Resolver {
             .backlinks_for(&resolved)
             .iter()
             .filter_map(|value| match value {
-                BasesValue::String(path) => Some(Backlink {
-                    path: path.clone(),
-                    title: title_of(path),
+                BasesValue::Link {
+                    target, display, ..
+                } => Some(Backlink {
+                    path: target.clone(),
+                    title: display.clone().unwrap_or_else(|| title_of(target)),
                 }),
                 _ => None,
             })
@@ -442,6 +485,7 @@ impl Resolver {
         base_hash: Option<&str>,
     ) -> Result<WriteNoteResult> {
         let resolved = self.resolve_note_path(path)?;
+        let _writing = self.lock_writes().await;
         // Read the note as it is on disk RIGHT NOW, not as it was when this
         // process last looked. `self.vault` caches, and the cache is populated by
         // queries, so a note the agent read a minute ago comes back stale --
@@ -463,27 +507,46 @@ impl Resolver {
             }
         }
 
-        let result = reconcile_note(&resolved, &original, content);
+        // An agent whose editor writes CRLF would otherwise turn every line of the
+        // note into a change. See D8.
+        let content = normalise_line_endings(content);
+        let mut result = reconcile_note(&resolved, &original, &content);
+        if let Some(why) = refuse_reconciled(&original, &content, &result) {
+            return Err(
+                BasesError::new(format!("Nothing was written to {resolved}. {why}"))
+                    .with_note(&resolved)
+                    .with_construct("base-rendered"),
+            );
+        }
+
+        if !result.among_rows.is_empty() {
+            let read = self.read_note(&resolved, NoteOptions::projection()).await?;
+            report_lost_text(&mut result, &original, &read.content);
+        }
 
         // Verify the result still parses, so we never write a broken note. The
         // Rust note parser is total — a malformed frontmatter degrades to "no
         // properties" rather than failing — so the invariant worth asserting is
         // the stronger one: the reconciled text segments back to itself.
         let reparsed = parse_note_with_embeds(&resolved, &result.text);
-        debug_assert_eq!(
-            serialise(&reparsed.segments),
-            result.text,
-            "a reconciled note must re-segment to the bytes that will be written"
-        );
+        if serialise(&reparsed.segments) != result.text {
+            return Err(BasesError::new(format!(
+                "The reconciled text of {resolved} does not parse back to itself, so nothing was \
+                 written. This is a defect in this server; edit the note in Obsidian instead."
+            ))
+            .with_note(&resolved)
+            .with_construct("reconcile"));
+        }
 
         if result.text != original {
             self.backend().write_text(&resolved, &result.text).await?;
-            self.vault.reload().await?;
+            self.reindex_after_write(&resolved).await;
         }
         Ok((resolved, result).into())
     }
 
-    /// Create or replace a note verbatim. Used only by `add_note_to_base`.
+    /// Create a note verbatim, refusing if the path is taken. Used only by
+    /// `add_note_to_base`.
     ///
     /// Only a path WITH a separator has a parent to create. Slicing at the last
     /// `/` unconditionally gives a root-level `Note.md` the "parent" `Note.m`,
@@ -493,8 +556,10 @@ impl Resolver {
         if let Some(slash) = path.rfind('/').filter(|slash| *slash > 0) {
             self.backend().ensure_dir(&path[..slash]).await?;
         }
-        self.backend().write_text(path, content).await?;
-        self.vault.reload().await?;
+        // As `write_note` does: every note this server writes ends its lines alike.
+        let content = normalise_line_endings(content);
+        self.backend().write_new(path, &content).await?;
+        self.reindex_after_write(path).await;
         Ok(path.to_string())
     }
 
@@ -601,38 +666,11 @@ fn cell<'a>(
 /// every value the same way. Two copies would be free to drift, and the drift
 /// would only show up as an `includeAllFormulas` response disagreeing with the
 /// columns beside it in the same row.
-pub fn stringified(value: Option<&BasesValue>) -> Option<String> {
-    match value? {
-        BasesValue::Null => None,
-        BasesValue::List(items) => Some(
-            items
-                .iter()
-                .map(|item| stringified(Some(item)).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
-        // A namespace is a record, and a record has no display form of its own.
-        // It is JSON, which is what the TypeScript original emitted — see the
-        // note on `to_json_value`.
-        other => Some(json_text(other)),
-    }
-}
-
-/// The JSON text for one value, as `format=json` emits a cell.
 ///
-/// Every Bases value except a namespace and a list is a scalar to JSON, and the
-/// TypeScript original reached `JSON.stringify` for exactly those two shapes —
-/// a `LinkValue`, `DateValue`, `DurationValue` and `FileValue` are all class
-/// instances, so `typeof value === "object"` caught them too. The field names
-/// below are the ones those classes had, which is what makes the output
-/// comparable with the original rather than merely plausible.
-fn json_text(value: &BasesValue) -> String {
-    match value {
-        BasesValue::Namespace(_) => {
-            serde_json::to_string(&to_json_value(value)).unwrap_or_else(|_| String::from("{}"))
-        }
-        other => other.to_display_string(),
-    }
+/// `None` is JSON null, and Obsidian writes that for every cell with no text: an
+/// empty string and an empty list as well as a missing value. Measured on 1.16.2.
+pub fn stringified(value: Option<&BasesValue>) -> Option<String> {
+    Some(value?.to_display_string()).filter(|text| !text.is_empty())
 }
 
 /// One value as JSON.
@@ -670,6 +708,7 @@ pub fn to_json_value(value: &BasesValue) -> Json {
         // A URL is a string-shaped value: its identity IS its text, so it
         // serialises as the URL itself rather than as an object.
         BasesValue::Url { text } => Json::String(text.clone()),
+        BasesValue::Regex(_) => Json::String(value.to_display_string()),
         BasesValue::Duration(duration) => {
             json!({ "ms": duration.millis, "months": duration.months, "years": duration.years })
         }

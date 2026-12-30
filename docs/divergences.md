@@ -5,7 +5,9 @@ Every row is a deliberate, documented difference from Obsidian. None is a bug.
 Each entry records the construct, our behaviour, Obsidian's behaviour, the
 evidence, and whether a human must re-verify it by hand in the Obsidian UI.
 
-**Obsidian version:** 1.13.7 (installer 1.12.4). Recorded in Phase 0.
+**Obsidian version:** 1.13.7 (installer 1.12.4), recorded in Phase 0. Later
+entries name the version they were measured on; the newest is 1.16.2 (installer
+1.12.4), against which the parity suite was last run.
 
 ⚠️ **The version gate described here does not exist yet.** Every parity result
 below was measured against 1.13.7, and nothing in `tests/parity.rs` asserts the
@@ -54,7 +56,9 @@ returns" and byte parity cannot both hold for one output. On `flat` the
 centring is load-bearing, not incidental: the surface is byte-compared against
 `obsidian base:query format=md`, so left-aligning it would be a parity failure.
 `structured` left-aligns deliberately — centred text is harder to scan, and
-nothing diffs that surface against the CLI. The Projection is never written
+nothing diffs that surface against the CLI. Its summaries footer says what the
+app's own footer says (see "Built-in summaries" below), with one addition: `Count`,
+the number of rows, which Obsidian does not have. The Projection is never written
 back to disk — Obsidian would reject it, since a `base` fence must contain live
 YAML — so it carries no parity obligation.
 
@@ -123,6 +127,21 @@ do not notice a formula quietly returning `null` on every row.
 | **Evidence** | Verified end-to-end over a real MCP stdio session against `test/vault`: `get_note` then `write_note` with the content unchanged leaves the host note byte-identical, and the file on disk contains no `base-rendered` fence. Regression-pinned in `test/unit/project.test.ts`. |
 | **verify-in-obsidian** | no |
 
+The regions go back before the text is parsed, so what a fence would do to the
+lines around it does not matter. A write is refused, and nothing is written, when
+a `base-rendered` fence is left that stands for no region of the note, or when one
+is no longer whole and could take the text after it along. To tell, the last line
+inside each rendered fence is `<!-- end of rows -->`, numbered when the note holds
+that text itself. Rendered fences are also longer than any fence in the note's own
+text, so one the note quotes in its own code is told apart and left alone.
+
+Text of the note that an edit moves in between the rows cannot be told from an edited
+row and goes with them. The lines are listed in the response. An inline `base` fence
+that was changed or added refuses the whole write, because its end says what is prose:
+without its closing line it takes in the rest of the note. So does an edit after which
+a region would be inside a code block, where neither Obsidian nor this server would
+find it again.
+
 The fence is replaced silently rather than refused, because round-tripping is
 the DESIGNED flow: read the note, edit the prose, write it back. Reporting a
 refusal on every round-trip would mark the happy path `partial-with-errors` and
@@ -134,8 +153,9 @@ row edits simply do not apply: the same outcome as any other unsupported
 Base-region edit.
 
 DELETING a region is still refused loudly — `health: partial-with-errors`, an
-explicit "The base region was removed" refusal, and the region restored in
-place. The difference is deliberate. A deletion is an unambiguous destructive
+explicit "The base region was removed" refusal, and the region restored in its
+order among the note's other regions: directly before the next one that
+survived, or at the end of the note when none follows. The difference is deliberate. A deletion is an unambiguous destructive
 request, and an agent that removed a region has to learn that the write put it
 back; a rendered fence is an artifact this server produced itself, so refusing
 it would be refusing our own output.
@@ -281,7 +301,7 @@ trusted on.
 The trail landed with this entry: **every tool call is now recorded** — who
 claimed to call it, from where, what it acted on, and what came of it — and so
 is the session's opening, so a caller that connects and calls nothing still
-leaves a record. See `docs/tooling.md` for the record's shape and
+leaves a record, except over MCP `2026-07-28`, which has no opening to record. See `docs/tooling.md` for the record's shape and
 `src/audit.rs` for the rules.
 
 It closes the "and no record of who called what" half of this entry. It does
@@ -314,8 +334,8 @@ reverse proxy terminates TLS in front of it — see `docs/reverse-proxy.md`.
 
 ### What is enforced anyway
 
-Three things are not left to the operator, and are pinned by tests in
-`tests/http_transport.rs`:
+Four things are not left to the operator, and are pinned by tests in
+`tests/http_transport.rs`, `tests/stdio_transport.rs` and `src/transport.rs`:
 
 - **A `Host` that names the bound address is served; a neighbour is refused.**
   rmcp validates `Host` against `allowed_hosts` and answers a request it does
@@ -337,6 +357,10 @@ Three things are not left to the operator, and are pinned by tests in
   the real binary and drives `initialize` → `tools/list` → `tools/call` over
   stdin/stdout, so a change that broke the default transport while every HTTP
   test stayed green would fail there rather than ship.
+- **Sessions and request bodies are bounded.** A body is capped at 4 MiB and 60 seconds,
+  open sessions at 256, and a session idle for 5 minutes is closed unless its stream is
+  open. That is not rate limiting, and connections are not capped: 256 sessions still lock
+  out every new client until they expire, or for as long as their streams are held.
 
 The remaining gap is the network, not the transport: the endpoints above are
 about *which* client reaches the server, and nothing here decides *whether* the
@@ -423,7 +447,7 @@ value `isType("…")`:
 | `"2026-13-45"` | **Date**, invalid | `.year` → NaN; it is not null |
 | `" 2026-01-05 "` | **String** | **nothing is trimmed** |
 | `"[[Some Note]]"` | **Link** | |
-| `"[[Some Note\|Alias]]"` | **Link** | split at the FIRST `\|` — the same split `extract_links` makes for a body link |
+| `"[[Some Note\|Alias]]"` | **Link** | split at the LAST `\|`: `[[a\|b\|c]]` as a value has the target `a\|b`. The entry it makes in `file.links` splits at the first and leads to `a`, like a body link |
 | `"[[Some Note#Section]]"` | **Link** | the `#heading` stays IN the target |
 | `" [[Some Note]] "` | **String** | a leading space defeats the match |
 | `"https://example.com"` | **URL** | also `ftp:`, `mailto:`, `foo:bar`, `a:b` |
@@ -447,8 +471,9 @@ and it agrees with the CLI on every row in the table above.
 `tags` never reaches the chain: the YAML reader types it first. A `tags`
 property that is a string, or a list of strings, becomes a **tag list** — a
 `Tag`, which is string-like and carries a forced `#` — at any depth and
-case-insensitively (the rule is on the key name). A mixed list is left exactly
-as written, so its strings stay Strings. `aliases: ["[[Some Note]]"]` is not
+case-insensitively (the rule is on the key name). A mixed list is an
+ordinary list, so its strings are coerced like any others: `tags: [42, "2024-01-01"]`
+holds a Date. `aliases: ["[[Some Note]]"]` is not
 `tags`, so it IS coerced, to a Link.
 
 **One deliberate difference.** Obsidian recognises an out-of-range date field
@@ -509,13 +534,118 @@ Obsidian on all of these; each is pinned by a test so it cannot regress.
 | `file.basename` | Supported but **undocumented** | Absent from the official `file.*` table, yet live: labels as `file base name`. |
 | JSON keys are labels | Keys are display labels, not Property IDs | `file.path` is emitted as `file path`; a formula can appear as `Priority` via `displayName`. |
 | Exit codes | Obsidian prints `Error:` and still exits 0 | The exit code is meaningless; only output shape is trustworthy. |
-| Ambiguous link resolution | Resolves to the **shortest path**, not a same-folder sibling | `[[Root Project]]` resolves to `Root Project.md`, not anything under `Projects/`. |
+| Ambiguous link resolution | A note **below the linking note's folder** first, then the **shortest path**. `link()`, `file()` and a string ask from the vault root | This row used to say that the folder does not count. It was measured with `[[Root Project]]`, a name only one note has. With `a/Dup.md` and `b/sub/Dup.md`, `[[Dup]]` in `b/Near.md` leads to the second, so there `note.p == link("Dup")` is false. |
+| Accents in a link | They count: `[[Pagina]]` does not reach `Página.md` | Case does not count. Ours is as strict for links, and ignores accents only in a note name an agent passes to a tool. |
 | `format=md` cell alignment | Every cell is **centred**, short values padded with spaces on both sides | Centred text is harder to scan than left-aligned, so it is tempting to "fix" — but `flat` is byte-compared against the CLI, so the centring is load-bearing. Only `structured` left-aligns. See D2. |
 | **Notes are always LF** | Obsidian writes `\n` on every platform, and converts a note's CRLF back to LF when it opens it | It looks like a bug when a Windows vault is full of CRLF and Obsidian "changed" every file on open. It is Obsidian doing the normalising, not the server. |
 | **The string methods do NOT share one case rule** | `contains` is **case-insensitive**; `==`, `startsWith` and `endsWith` are **case-sensitive** | The obvious expectation is that a family of search methods behaves uniformly. It does not, and it is Obsidian's asymmetry. See the table below. |
 | **`contains("")` is false, but `containsAll("")` and `containsAny("")` are true** | The empty-needle guard is on `contains` alone | Every other string contains the empty string, and the variadic forms do behave that way. See the table below. |
 | **A link's `contains` compares the RAW TARGET, not the `[[...]]` rendering** | `linkish.contains("[")` is **false** | The brackets look like part of the value. They are not — they are the rendering. See the table below. |
 | **A pipe in a table cell is escaped** | Written as a backslash followed by the pipe, in a header AND in a body cell. A backslash is left alone, and a newline is emitted **verbatim** | It reads like a cosmetic detail. It is the column boundary of a byte-compared surface, so the escape is what stops a value from closing its cell and forging a column. See below. |
+
+### Expression semantics measured on 1.16.2
+
+Each of these was wrong here until it was measured. All were read off
+`obsidian base:query format=json` with a temporary Base, and the ones that carry a
+rule are pinned by `expressions_answer_what_obsidian_answers` in
+`tests/regressions.rs`.
+
+| Construct | Obsidian's behaviour |
+|---|---|
+| `10 - 3 - 2` | `5`. Binary operators associate to the left. |
+| `!null`, `-null`, `null + 1`, `date + null` | null. So a filter of `!missing` matches **no** rows. |
+| `"x" + null` | `"x"`: text absorbs a null. |
+| `null \|\| "b"` | `true`: `\|\|` answers a boolean, not an operand. |
+| `not true` | null; `not` is not an operator. Ours refuses it, per D4. |
+| `"abc"[-1]`, `"abc"[1.5]` | null, and `"b"`. |
+| `"abc".replace("", "-")` | Unchanged. |
+| `"aXbX".replace(…)` | A string needle replaces every match; a regex the first, unless it carries `g`. |
+| `/a\|b/` | A literal pipe. A backslash before a pipe is not removed from the file first. |
+| A month or year that overflows | Runs on, as JavaScript's `setMonth` does: Mar 31 − 1M is Mar 3, Feb 29 + 1y is Mar 1. |
+| `(1).toFixed(101)` | A range error. |
+| A duration as text | Humanised: `a month`, `2 days` for 36 hours, `a few seconds` for zero. |
+| Null inside a list or a map | Spelt out: `[1, null]` reads `1, null`, and joins as `1-null`. |
+| A map as text | JSON of each value's text: `{b: 2}` is `{"b":"2"}`. |
+| A cell with no text | null in `format=json`, for an empty string and an empty list too. |
+| Sorting a mixed list or column | Numbers, then text, then null. Text compares numerically where it holds numbers, and ignores case and accents. |
+| Null in a sorted view | Last, whether the sort is ascending or descending. In a column that is all checkboxes it ties with false. |
+
+### What a `.base` file may hold
+
+Measured on 1.16.2 with one Base per row. Pinned in `tests/measured_parity.rs`; the
+live comparison is `temporary_bases_answer_as_the_cli_answers` in `tests/parity.rs`.
+A refusal fails the whole Base, in both.
+
+| Construct | Obsidian's behaviour |
+|---|---|
+| A null, number or boolean inside `and`, `or` or `not` | Refused. |
+| `and`, `or` or `not` holding text or null | Refused. |
+| `filters` as `{}`, a list or a number | Refused. A view's own `filters` may not be null or `0` either. |
+| The Base's `filters` as null, `""` or `0` | No filter. |
+| A view's `filters: ""`, and `""` inside a group | Passes no row: an empty expression is null. |
+| `and: []`, `not: []`, `or: []` | Every row, every row, no row. See D20. |
+| `order` as null or text, or holding anything but text | Refused. |
+| `views: null`, or a view without a name | Refused. |
+| No `views`, `views: []`, or an empty file | One table named `View`. |
+| A formula or summary that is not text; `groupBy` without a direction; a null in `sort` | Refused. |
+| An empty formula | null. |
+| `limit` of 0, below 0, null or text | No limit. |
+| `limit: 2.5` over eight rows | The first two rows AND the last: JavaScript's `splice(2.5, 5.5)`. |
+| `limit` with `groupBy` | The limit is applied first, then the rows are grouped. |
+| A sort `direction` missing or in lower case | That entry is ignored. |
+| `groupBy.groupOrder` | Rows whose group is not listed are dropped, before the limit. A null entry stands for no value, not for `""`, and `""` not for a missing value. A text entry is compared with the value's text. |
+| Order of groups | By value, not by its text; the group without a value is last in both directions. |
+
+### Built-in summaries
+
+A built-in summary is an expression over `values`, the column's cells including the
+empty ones, and a custom one under `summaries:` is the same thing written by the
+author. Read from the shipped bundle; the list functions behind them were measured
+with formulas. Pinned in `tests/measured_parity.rs`.
+
+| Construct | Obsidian's behaviour |
+|---|---|
+| Which set of names applies | The type of the first value that is not null. `Sum` on a column of text is blank. |
+| A column with no values | Blank, `Empty` included: there is no type to choose by. A custom summary still runs. |
+| `[1, 2, 4, null].mean()` | `1.75`: a null counts as a zero. |
+| `[1, "2", true, null].sum()` | `1`: only numbers are added. `[].sum()` is null. |
+| `[3, "9", null, 2].max()` | `3`: text that looks like a number is not one. |
+| `[4, 1, 2, null, "9"].median()` | `2`; for an even count, the mean of the middle two. |
+| `[1, 2, 4].stddev()` | `1.247…`: the population deviation. One value gives 0. |
+| `earliest()`, `latest()` | A date AND time, at local midnight for a date-only value. |
+| `(1.005).round(2)`, `(2.345).round(2)`, `(-1.5).round()` | `1`, `2.35`, `-1`: `Math.round` on the scaled number. |
+
+### What counts as a tag or a link
+
+Measured on 1.16.2 with one note holding each shape, read back through
+`file.tags`, `file.links` and `file.embeds`. Pinned in `tests/note.rs`.
+
+| Construct | Obsidian's behaviour |
+|---|---|
+| Characters in a tag | Any script, emoji, `-`, `_` and `/`. ASCII punctuation and the General Punctuation block end it: `#a.b` is `#a`. |
+| A tag of digits | `#2024` is not a tag; `#1a` and `#00ff00` are. |
+| A `#` inside `[[...]]` | Never a tag: not in `[[#Own]]`, not in an alias. The text of a markdown link can hold one. |
+| Before the `#` | Start of line, whitespace, or inline markup (`*`, `_`, `~`, `=`, `[`, `]`, the `>` of a quote or an HTML tag, the `\|` of a table). **Not** a letter or other punctuation: `(#x)` and `,#x` are not tags. |
+| Code | Nothing in a fence (backtick, tilde or quoted), an indented block or an inline span is a tag or a link. A `%% comment %%` does count; an HTML comment does not. An embed or a `base` fence quoted in code is not a Base region either. |
+| Where a fence opens | After at most three spaces, a quote mark or a list marker: ```` - ``` ```` opens one. A backtick after the opening run makes the line inline code. |
+| Where a fence closes | At a run of the same character, at least as long, in the same quote or list item, indented by at most three spaces more. ```` > ``` ```` does not close a fence outside a quote. |
+| A fence whose quote or list item ends | Runs on through lines that follow directly. It ends at a blank line and a line outside, or at a line that starts an item, a heading, a quote or a fence. |
+| Indented code | Four columns past the content of the list item the line is in, after a blank line, a heading indented less than that, or a fence. An item numbered `1.` to `9.` needs one column more. |
+| Markdown links | A percent-encoded href is decoded, except for `%23`, `%2F` and the other characters with a meaning in a URL, and `![alt](x.png)` is an embed. |
+| `tags: [x, 42, "a,b", "sp ace", null]` | `#x` and `#a,b`. An entry that is not text, or holds a space, is not a tag; a comma does not split a list entry. |
+| `tags: [[nest]]`, or a map | No tags. |
+| Order and repeats in `file.tags` | The body's tags first, then the frontmatter's. Repeats go only when spelt the same: `#body` and `#Body` both stay. |
+| `file.hasTag("deep")` | Matches `#deep` and `#deep/er`, in any case; not `"dee"`, `"deep/"` or `""`. |
+| Order and repeats in `file.links` | Frontmatter, then links, then embeds. Repeats are kept. Frontmatter links come as written, nested ones too, except that whole-number keys go first. |
+| Links in frontmatter strings | Only when the whole string is one link, `[[wiki]]` or `[text](href)`, under `tags` too. `see [[x]]` is none. The markdown form counts for `file.links` and backlinks although the property stays text. |
+| An href with a colon | A URL, not a link, unless it starts with `./` or `../`. `[x](#Own)` links to its own note. |
+| `./`, `../` and `/` in a link | Relative to the note's folder, and to the root. A relative path that names no file is then looked for by what it came to, so `[[./Note]]` at the root reaches `a/Note.md`. |
+| `[[Note\|Alias]]`, as written in a table | A link to `Note`: a backslash before the pipe is not part of the target. |
+| The extension in a link | Only `.md` may be left out. `[[Foo.base]]` and `[[Foo.pdf]]` do not reach `Foo.md`; `[[v1.2]]` reaches `v1.2.md`. |
+| A link with a subpath | `[[ZzB#Sec]]` shows as `[[ZzB#Sec\|ZzB > Sec]]`, `[[#Own]]` as `[[#Own\|Own]]`. |
+| A note that links to itself | Is in its own `file.links` AND its own `file.backlinks`. |
+| When two links are equal | Same note and same subpath, ignoring the case of the subpath. `link("Nope/X") == link("X")` is false when neither resolves. |
+| A link and a file | `link("ZzB#Sec") == file` is true on ZzB: the subpath does not count here. |
 
 ### The case rules of the string methods
 
@@ -886,7 +1016,7 @@ of work.
 | | |
 |---|---|
 | **Construct** | Any expression that reads the clock: `today()`, `now()`, and a method built on it (`relative()`) |
-| **Ours** | The query pipeline samples the wall clock ONCE, at the start of resolving a view, and hands that one instant to every row. `today()` is local midnight of that instant; `now()` is the instant itself. A draft's formula pass samples its own clock once. |
+| **Ours** | The query pipeline samples the wall clock ONCE, at the start of resolving a view, and hands that one instant to every row and to the summaries under them. `today()` is local midnight of that instant; `now()` is the instant itself. A draft's formula pass samples its own clock once. |
 | **Obsidian** | `today()` and `now()` read the wall clock when the expression is evaluated, so a view that took long enough could in principle see the clock advance between rows. |
 | **Evidence** | Not a rendering difference and not measured against the CLI: it is a property of the harness, observable only for a query that straddles local midnight. Pinned by `tests/expr.rs` (`the_clock_is_the_query_not_the_note_mtime`, `now_is_the_query_clock_with_its_own_offset`) and `tests/base.rs` (`one_query_clock_even_when_notes_were_edited_on_different_days`). |
 | **verify-in-obsidian** | no — the difference is when the clock is read, not what a construct renders |
@@ -943,6 +1073,125 @@ recorded rather than repaired: the JSON surface is the contract this server
 publishes, and a member that vanishes would be a worse answer than one that
 was never in Obsidian.
 
+## D15 — Division by zero answers 0
+
+| | |
+|---|---|
+| **Construct** | `1 / 0`, `0 / 0`, `5 % 0` |
+| **Ours** | `0`. |
+| **Obsidian** | `Infinity` for `1 / 0`; `NaN` for the other two. |
+| **Evidence** | probe on 1.16.2. |
+| **verify-in-obsidian** | no |
+
+This was pinned by `tests/expr.rs` long before it was written down here. The JSON
+surface cannot carry either value, and `NaN` compares false with everything
+including itself, so one empty denominator would reorder a sorted view.
+
+---
+
+## D16 — Duration and date arithmetic is more permissive than Obsidian's
+
+| | |
+|---|---|
+| **Construct** | Duration strings with several or fractional parts, and a Date plus a bare number |
+| **Ours** | `"1M 2d"`, `"1.5M"` and `"1500ms"` are durations. `date + number` adds milliseconds. |
+| **Obsidian** | The three strings are null. `date + number` is an error. |
+| **Evidence** | probe on 1.16.2. |
+| **verify-in-obsidian** | no |
+
+Adding a duration to a date agrees with Obsidian, and so does reading a calendar
+duration back in another unit, which this entry used to list as a difference.
+Obsidian measures a month from NOW: `duration("1M").days` is 31 in December and 28
+in February. Ours does the same from the query's one clock (D13).
+
+---
+
+## D17 — One broken Base does not fail the note it is embedded in
+
+| | |
+|---|---|
+| **Construct** | `get_note` on a Host note where a Base region cannot be rendered: a missing `.base` file, a formula we do not implement |
+| **Ours** | The fence for that region holds the error, its entry in `regions` carries it as `error`, and `health` is `partial-with-errors`. The prose and every other region are unaffected. |
+| **Obsidian** | No analogue for the Projection; in its UI an embed shows its error in place, which is the same shape. |
+| **Evidence** | Pinned by `one_broken_region_does_not_hide_the_note_around_it` in `tests/regressions.rs`. |
+| **verify-in-obsidian** | no |
+
+This does not soften D4. The expression is still a hard error that names its
+construct, and `resolve_base` on the same Base still fails. What changed is how
+far the failure reaches: refusing the whole note hid prose the agent had asked for
+behind a formula in a file it had not.
+
+---
+
+## D18 — The index may lag an outside edit by up to ten seconds
+
+| | |
+|---|---|
+| **Construct** | A note changed by something other than this server, then queried |
+| **Ours** | Every tool call re-lists the vault when the index is older than ten seconds, and only changed notes are read again. `get_note` and `write_note` always read the note itself fresh, whatever the index's age. |
+| **Obsidian** | Watches the vault. |
+| **Evidence** | Pinned by `a_note_edited_or_added_behind_the_server_is_seen` in `tests/regressions.rs`. |
+| **verify-in-obsidian** | no |
+
+Before this the index was built once at startup and rebuilt only by our own
+writes, so an edit made in Obsidian was invisible until then. The interval exists
+for WebDAV, where a listing is one request per folder. One query always sees one
+index: a refresh swaps in a new one and never edits the old one under a reader.
+Over WebDAV a note modified within two seconds of being read is read again at
+the next listing, because `getlastmodified` counts whole seconds.
+After one of our own writes the next tool call re-lists at once.
+`add_note_to_base` judges a draft against that same index, so a draft may be
+accepted or refused on an outside edit that is up to ten seconds old.
+
+---
+
+## D19 — A sort on a property the view does not order is honoured
+
+| | |
+|---|---|
+| **Construct** | `sort: [{property: note.rank, direction: DESC}]` in a view whose `order` does not list `note.rank` |
+| **Ours** | The rows are sorted by it, on both surfaces. |
+| **Obsidian** | The app sorts by it. The CLI ignores the entry: it hands the query only the ordered properties. |
+| **Evidence** | probes on 1.16.2: the open Base shows the rows in the order of the unlisted property, `base:query` on the same file does not. In the bundle the CLI passes `order` as the list of known properties, the app's view passes all of them. |
+| **verify-in-obsidian** | no |
+
+The app is what an author looked at when writing the sort. This is the one place
+where `flat` can differ from the CLI in row ORDER; add the property to `order` and
+the two agree.
+
+---
+
+## D20 — Filters mean the same whether or not the Base has filters too
+
+| | |
+|---|---|
+| **Construct** | An empty `or: []`, or a doubled `not`, when the Base AND the view both have filters |
+| **Ours** | `or: []` passes no row, and `not: [{not: [a, b]}]` is `a OR b`, everywhere. |
+| **Obsidian** | The same while only one of the two levels has filters. With both, it merges and simplifies them first: an empty group is dropped, so `or: []` passes every row, and the doubled `not` flattens to `a AND b`. |
+| **Evidence** | probe on 1.16.2, each filter alone and beside a filter of the other level. |
+| **verify-in-obsidian** | no |
+
+The simplification changes what the filter means, depending on a filter somewhere
+else in the file. Copying it would return rows the text of the filter excludes.
+
+---
+
+## D21 — Small differences left in place
+
+Each was measured on 1.16.2. None is reachable from a Base the app writes itself.
+
+| Construct | Ours | Obsidian |
+|---|---|---|
+| A `.base` file whose root is a list | Refused, naming what was expected | Read as an empty Base: one default view of every note |
+| `groupBy` with both empty-string and missing values | One `(empty)` group | Two groups, both without a heading |
+| `note.tags` where the list holds a null | The list, with a null in it | The cell shows an error. `file.tags` is fine in both |
+| `[a, b].unique()` for maps that differ only in the order of their keys | One | Two |
+| `n[0]` where `n` is a number | null | The cell shows an error |
+| A map as text | Keys in sorted order. Once 64 KiB have been built, counting the text of every level, maps nest as plain JSON objects | Keys as written. A map in a map is always a string of JSON, so its text doubles with every level |
+| `[2, "a", 1].unique()` | First appearance decides the order | Whole numbers come first, in ascending order. Which values count as equal is the same in both: `1` and `"1"` stay apart |
+
+---
+
 ## Bugs found in this implementation
 
 Recorded separately from the divergences above, because these are defects we
@@ -960,8 +1209,9 @@ The cost was not confined to `file.links`: `backlinksFor` is built on
 `linksFor`, so a note whose first link pointed elsewhere could lose a backlink
 entirely.
 
-Fixed in both implementations by keying on the value's own string form. A
-repeated link is still deduplicated, which is what the original reached for.
+Fixed in both implementations by keying on the value's own string form. That still
+dropped a repeated link, and the comparison with 1.16.2 later showed that Obsidian
+keeps repeats, so the Rust tree no longer deduplicates links or embeds at all.
 Pinned by `file_links_keeps_every_distinct_link` on the Rust side and
 `file.links keeps every distinct link` on the TypeScript side.
 
@@ -1397,6 +1647,46 @@ and by `an_empty_order_renders_no_columns_at_all` and
 `a_missing_order_falls_back_to_file_name` in `tests/render.rs`. The last pair
 matters as much as the first: an ABSENT `order` and an EMPTY one are different
 constructs, and a guard that pins only one of them lets the other drift.
+
+### The review of December 2026
+
+A review of `develop` found the following. Each is pinned in
+`tests/regressions.rs` unless another file is named.
+
+**The process could be ended by a Base.** A long chain of operators, member reads
+or calls, or a long chain of formulas, overflowed the stack: the depth budget (D7)
+counted nested calls of the parser and not the height of the tree it built in a
+loop. An escape before a multibyte character, a date with one in it, a huge
+duration and a negative `toFixed` each panicked. The sort comparator contradicted
+itself across kinds, and the standard library panics on that once there are enough
+rows. `acc + acc` in a `reduce` grew without limit, and is now refused at 16 MiB.
+
+**A write could lose data.** The Projection came from the index and `base_hash`
+from the disk, so an edit of stale text passed the check meant to stop it. Files
+were truncated and then written, and are now replaced by rename. Two writes could
+interleave. Creating a note asked whether the name was free and then wrote; it now
+asks for both at once (a hard link, or `If-None-Match: *`). Directories were made
+before the containment check that refused the path, so a symlink could plant them
+outside the vault. A cell holding a line of backticks closed the rendered fence
+early and left the rest of the rows to be written to disk as prose.
+
+**Rows were wrong.** Binary operators associated to the right. A Property ID was
+parsed as an expression, so `due-date` was a subtraction. A formula's name inside a
+string or after `note.` counted as a dependency and made false cycles. Grouping
+re-sorted what the view had sorted. `this` without a Host note was refused only if
+a row reached it. A bare embed of a Base in a folder did not find it. A regex
+literal behaved as plain text, and a backslash before a pipe was stripped from the
+whole file. `this.file` could be overridden by a `file` property.
+
+**WebDAV.** An `&` in a file name was dropped with its XML entity, so the note was
+indexed under a name that did not exist. An encoded slash was decoded into a
+separator. Responses are now capped at 64 MiB.
+
+**Rendering** (`tests/render.rs`). A grouped table lost its summaries footer, which
+D2 says it keeps; it now has one per group. `Earliest` and `Latest` printed the
+UTC day, a day early east of Greenwich. Regions of one Base with two views could
+swap identities, and deleting the first of two regions reported the second as an
+insertion.
 
 ## Branches
 

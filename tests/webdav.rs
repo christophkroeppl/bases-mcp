@@ -2007,3 +2007,104 @@ fn base64_of(plain: String) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(plain)
 }
+
+// ---------------------------------------------------------------------------
+// Names a server spells its own way, and names it already has
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_ampersand_in_a_name_survives_the_xml_it_travels_in() {
+    // An entity is its own event in the XML stream. Dropped, `Q&A.md` was indexed
+    // as `QA.md` and every read of it was a 404.
+    let listing = CANNED.replace("Deleted%20While%20Listing.md", "Gone.md");
+    for (spelled, named) in [
+        ("Q&amp;A.md", "Q&A.md"),
+        ("Q&#38;A.md", "Q&A.md"),
+        ("Q&#x26;A.md", "Q&A.md"),
+    ] {
+        let body = listing.replace("Caf%C3%A9/50%25.md", spelled);
+        let resources = parse_multistatus(&body, BASE_PATH).expect("a multistatus");
+        assert!(
+            resources.iter().any(|resource| resource.path == named),
+            "{spelled}: {resources:?}"
+        );
+    }
+}
+
+#[test]
+fn an_encoded_slash_is_not_a_folder() {
+    // `a%2Fb.md` is ONE segment. Decoded into a separator it named a different
+    // note, and `..%2F` walked.
+    let body = CANNED.replace("Caf%C3%A9/50%25.md", "a%2Fb.md");
+    match parse_multistatus(&body, BASE_PATH) {
+        Err(_) => {}
+        Ok(resources) => assert!(
+            resources.iter().all(|resource| resource.path != "a/b.md"),
+            "{resources:?}"
+        ),
+    }
+}
+
+#[test]
+fn creating_a_note_asks_the_server_to_refuse_a_taken_name() {
+    // Asked first and written second, a note saved in between was overwritten.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let transport = move |request: DavRequest| {
+        log.lock().expect("a lock").push((
+            request.method.as_str().to_string(),
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| name == "If-None-Match" && value == "*"),
+        ));
+        // The name is free when asked about, and taken by the time of the PUT.
+        let taken = request.method.as_str() == "PUT";
+        async move {
+            Ok(match taken {
+                true => DavResponse::new(412, "Precondition Failed", Vec::new()),
+                false => DavResponse::new(404, "Not Found", Vec::new()),
+            })
+        }
+    };
+    let source = WebdavVaultSource::new(
+        WebdavVaultOptions::new(BASE_URL).with_transport(Box::new(ClosureTransport(transport))),
+    )
+    .expect("the base URL is valid");
+    let error = failure_of(source.write_new("Taken.md", "x"));
+    assert!(
+        error.message().contains("already exists"),
+        "{}",
+        error.message()
+    );
+    let puts: Vec<bool> = seen
+        .lock()
+        .expect("a lock")
+        .iter()
+        .filter(|(method, _)| method == "PUT")
+        .map(|(_, conditional)| *conditional)
+        .collect();
+    assert_eq!(puts, [true]);
+}
+
+#[test]
+fn a_note_changed_twice_within_one_second_is_read_again() {
+    // `getlastmodified` counts whole seconds, so the second change reports the time
+    // of the first.
+    let server = fake([VaultFile {
+        path: "N.md".into(),
+        content: "status: open\n".into(),
+    }]);
+    server.with_mtime(&chrono::Utc::now().to_rfc2822());
+    let source = source_over(&server);
+    run(source.list()).expect("lists");
+    run(source.read_note("N.md")).expect("reads");
+
+    server.put_outside("N.md", "status: done\n");
+    source.invalidate();
+    run(source.list()).expect("lists again");
+    assert_eq!(
+        run(source.read_note("N.md")).expect("reads"),
+        "status: done\n"
+    );
+}

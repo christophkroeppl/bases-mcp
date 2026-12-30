@@ -331,6 +331,9 @@ pub async fn record(request: &RecordRequest) -> Result<RecordOutcome> {
         ));
     }
     for base in &selected {
+        if let Some(error) = &base.error {
+            return Err(BasesError::new(error.clone()));
+        }
         if base.views.is_empty() {
             return Err(BasesError::new(format!(
                 "{} declares no views, so there is nothing for the CLI to answer. A corpus \
@@ -1236,6 +1239,9 @@ comparison both need updating.",
         .collect();
 
     for summary in resolver.list_bases().await? {
+        if let Some(error) = &summary.error {
+            report.failures.push(error.clone());
+        }
         for view in &summary.views {
             if recorded.contains(&(summary.path.as_str(), view.name.as_str())) {
                 continue;

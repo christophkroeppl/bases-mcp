@@ -27,6 +27,24 @@ pub struct Span {
     pub end: usize,
 }
 
+impl Precedence {
+    /// The next level up: what the right operand of a left-associative binary
+    /// operator is parsed at.
+    pub fn tighter(self) -> Self {
+        match self {
+            Precedence::Lowest => Precedence::Or,
+            Precedence::Or => Precedence::And,
+            Precedence::And => Precedence::Equality,
+            Precedence::Equality => Precedence::Comparison,
+            Precedence::Comparison => Precedence::Term,
+            Precedence::Term => Precedence::Factor,
+            Precedence::Factor => Precedence::Unary,
+            Precedence::Unary => Precedence::Call,
+            Precedence::Call | Precedence::Member => Precedence::Member,
+        }
+    }
+}
+
 /// A literal, with the value already resolved.
 ///
 /// Literals are values rather than tokens because the evaluator must not have
@@ -48,7 +66,7 @@ impl From<Literal> for BasesValue {
             Literal::Bool(b) => BasesValue::Bool(b),
             Literal::Number(n) => BasesValue::Number(n),
             Literal::String(s) => BasesValue::String(s),
-            Literal::Regex(r) => BasesValue::String(r.body),
+            Literal::Regex(r) => BasesValue::Regex(r),
         }
     }
 }
@@ -92,24 +110,36 @@ impl Node {
         Self { kind, span }
     }
 
-    /// Whether this subtree mentions the formula `name`.
+    /// Collect the formulas this subtree reads, in source order.
     ///
-    /// Used twice: to order formula evaluation, and to decide whether a filter
-    /// binds `this` (which is the divergence the whole project exists for).
-    pub fn mentions_formula(&self, name: &str) -> bool {
+    /// Only `formula.x` and `formula["x"]` count. A bare `x` is the NOTE
+    /// property of that name — it normalises to `note.x` — so counting it would
+    /// report a cycle for a formula that shares a name with a property it reads.
+    pub fn formula_references<'a>(&'a self, out: &mut Vec<&'a str>) {
+        let is_formula =
+            |node: &Node| matches!(&node.kind, NodeKind::Identifier(n) if n == "formula");
         match &self.kind {
-            NodeKind::Identifier(n) => n == name,
-            NodeKind::Member { object, .. } => object.mentions_formula(name),
+            NodeKind::Member { object, property } if is_formula(object) => out.push(property),
+            NodeKind::Member { object, .. } => object.formula_references(out),
             NodeKind::Index { object, index } => {
-                object.mentions_formula(name) || index.mentions_formula(name)
+                match &index.kind {
+                    NodeKind::Literal(Literal::String(key)) if is_formula(object) => out.push(key),
+                    _ => object.formula_references(out),
+                }
+                index.formula_references(out);
             }
-            NodeKind::Unary { operand, .. } => operand.mentions_formula(name),
+            NodeKind::Unary { operand, .. } => operand.formula_references(out),
             NodeKind::Binary { left, right, .. } => {
-                left.mentions_formula(name) || right.mentions_formula(name)
+                left.formula_references(out);
+                right.formula_references(out);
             }
-            // A call's callee is a function name, not a formula reference.
-            NodeKind::Call { args, .. } => args.iter().any(|a| a.mentions_formula(name)),
-            NodeKind::Literal(_) | NodeKind::List(_) => false,
+            // The callee too: `formula.x.contains("a")` reads `x` there.
+            NodeKind::Call { callee, args } => {
+                callee.formula_references(out);
+                args.iter().for_each(|arg| arg.formula_references(out));
+            }
+            NodeKind::List(items) => items.iter().for_each(|item| item.formula_references(out)),
+            NodeKind::Literal(_) | NodeKind::Identifier(_) => {}
         }
     }
 }

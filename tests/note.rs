@@ -329,20 +329,18 @@ fn a_fence_that_is_not_at_a_line_start_is_prose() {
 }
 
 #[test]
-fn a_closing_fence_must_repeat_the_opener_exactly() {
+fn a_closing_fence_is_at_least_as_long_as_its_opener() {
     let closing = |text: &str| parse_note("A.md", text).segments[0].end();
-    // A blockquoted line closes the fence: Obsidian allows `> ` before the run.
-    assert_eq!(closing("```ts\n> ```\nafter\n"), "```ts\n> ```".len());
-    // Trailing spacing is part of the closing fence, a different number of
-    // backticks is not a closing fence at all, so that fence runs to the end.
+    // A quoted line does not close a fence that is not in a quote.
+    assert_eq!(
+        closing("```ts\n> ```\nafter\n"),
+        "```ts\n> ```\nafter\n".len()
+    );
     assert_eq!(
         closing("```ts\nx\n```   \nafter\n"),
         "```ts\nx\n```   ".len()
     );
-    assert_eq!(
-        closing("```ts\nx\n````\nafter\n"),
-        "```ts\nx\n````\nafter\n".len()
-    );
+    assert_eq!(closing("```ts\nx\n````\nafter\n"), "```ts\nx\n````".len());
     assert_eq!(
         closing("````ts\nx\n```\nafter\n"),
         "````ts\nx\n```\nafter\n".len()
@@ -385,7 +383,8 @@ fn links_are_extracted_in_document_order_with_byte_offsets() {
             ("A", None, None, false),
             ("B", Some("sub"), Some("C"), false),
             ("Tickets.base", None, None, true),
-            ("Target", None, Some("D"), false),
+            ("Target.md", None, Some("D"), false),
+            ("", Some("anchor"), Some("F"), false),
         ]
     );
     // A span covers the link syntax, not just the target, and offsets are bytes.
@@ -602,4 +601,193 @@ fn a_note_round_trips_exactly_whatever_its_line_ending() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tags and links, as measured on Obsidian 1.16.2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_tag_is_any_script_and_ends_at_punctuation() {
+    assert_eq!(
+        extract_inline_tags("#Überblick #日本 #emo🎉 #a.b #c-d #1a #tail/ #x&y #2024 #a’b\n"),
+        ["Überblick", "日本", "emo🎉", "a", "c-d", "1a", "tail/", "x"]
+    );
+}
+
+#[test]
+fn what_precedes_a_hash_decides_whether_it_opens_a_tag() {
+    assert_eq!(
+        extract_inline_tags("(#no) ,#no :#no /#no -#no ü#no text#no a|#no $#no$ x >#no\n"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        extract_inline_tags(
+            "**#bold** _#under_ ~~#strike~~ ==#mark== [#bracket] <b>#html</b> (see #inside)\n\
+             >#quoted\n|#cell|\n"
+        ),
+        [
+            "bold", "under", "strike", "mark", "bracket", "html", "inside", "quoted", "cell"
+        ]
+    );
+}
+
+#[test]
+fn nothing_in_code_is_a_tag_a_link_or_a_task() {
+    let text = concat!(
+        "```js\n#a\n#b [[A]]\n- [ ] task\n```\n",
+        "~~~\n#c\n~~~\n",
+        "> ```\n> #d\n> ```\n",
+        "\n    #e [[B]]\n\n",
+        "`#f [[C]]` ``#g ` [[D]]`` `h [[E]]\n#i` #kept [[Kept]]\n",
+        "<!-- #j -->\n",
+    );
+    assert_eq!(extract_inline_tags(text), ["kept"]);
+    let links: Vec<String> = extract_links(text).into_iter().map(|l| l.target).collect();
+    assert_eq!(links, ["Kept"]);
+    assert!(extract_tasks(text).is_empty());
+}
+
+#[test]
+fn an_indented_line_in_a_list_is_not_code() {
+    assert_eq!(
+        extract_inline_tags("- item\n\n    #kept\n"),
+        ["kept"],
+        "a continuation paragraph of the item"
+    );
+    assert_eq!(extract_inline_tags("para\n    #kept\n"), ["kept"]);
+}
+
+#[test]
+fn a_comment_in_the_frontmatter_is_not_a_tag() {
+    assert_eq!(extract_inline_tags("---\na: 1 #no\n---\n#yes\n"), ["yes"]);
+}
+
+#[test]
+fn an_unpaired_backtick_hides_nothing() {
+    assert_eq!(
+        extract_inline_tags("a ` b #kept\n\nc ` #too\n"),
+        ["kept", "too"]
+    );
+}
+
+#[test]
+fn a_markdown_link_is_a_url_and_an_image_is_an_embed() {
+    let text = "[a](My%20Note.md#Some%20Part) [b](<R S.md>) ![c](P.png) [d](50%.md)\n";
+    let links: Vec<(String, Option<String>, bool)> = extract_links(text)
+        .into_iter()
+        .map(|l| {
+            assert!(text[l.start..l.end].starts_with(if l.embedded { "![" } else { "[" }));
+            (l.target, l.subpath, l.embedded)
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (
+                "My Note.md".to_string(),
+                Some("Some Part".to_string()),
+                false
+            ),
+            ("R S.md".to_string(), None, false),
+            ("P.png".to_string(), None, true),
+        ],
+        "`50%.md` is not a URL, and Obsidian makes no link of it"
+    );
+}
+
+#[test]
+fn code_begins_and_ends_where_obsidian_says_it_does() {
+    // Measured: which links `file.links` holds for each note.
+    for (text, links) in [
+        ("```\n[[in]]\n````\n[[out]]\n", "out"),
+        ("````\n[[in]]\n```\n[[still]]\n````\n[[out]]\n", "out"),
+        ("```\n[[in]]\n> ```\n[[q]]\n```\n[[out]]\n", "out"),
+        ("> ```\n> [[in]]\n[[out]]\n", ""),
+        ("> ```\n> [[in]]\n> ```\n[[out]]\n", "out"),
+        ("   ```\n[[in]]\n```\n[[out]]\n", "out"),
+        ("a\n\n    ```\n[[x]]\n\n```\n[[y]]\n", "x"),
+        ("a\n    ```\n[[x]]\n\n```\n[[y]]\n", "x"),
+        ("```\n[[in]]\n    ```\n[[x]]\n```\n[[out]]\n", "out"),
+        ("- ```js\n  [[in]]\n  ```\n[[out]]\n", "out"),
+        ("- ```js\n  [[in]]\n[[out]]\n", ""),
+        ("- a\n  ```js\n  [[in]]\n  ```\n[[out]]\n", "out"),
+        ("- a\n  ```js\n  [[in]]\n[[out]]\n", ""),
+        ("- a\n\n    ```js\n    [[in]]\n    ```\n\n[[out]]\n", "out"),
+        ("- a\n\n    ```js\n    [[in]]\n```\n[[out]]\n", ""),
+        ("- a\n\n```\n[[in]]\n```\n\n    [[code]]\n", ""),
+        ("- a\n```\n[[in]]\n```\n\n    [[code]]\n", ""),
+        ("```\n[[in]]\n```\n    [[x]]\n", ""),
+        ("``` a`b\n[[out]]\n", "out"),
+        ("~~~\n[[in]]\n```\n[[in2]]\n~~~\n[[out]]\n", "out"),
+        ("1. ```\n   [[in]]\n   ```\n[[out]]\n", "out"),
+        ("- a\n\n      [[code]]\n\n[[out]]\n", "out"),
+        ("\t```\n[[x]]\n\n```\n[[y]]\n", "x"),
+        ("```\n[[in]]\n\n[[in2]]\n", ""),
+        ("> ```\n> [[in]]\n```\n[[p]]\n> ```\n[[q]]\n", ""),
+        (
+            "> ```\n> [[in]]\n\n[[p]]\n\n```\n[[q]]\n```\n[[r]]\n",
+            "p r",
+        ),
+        ("> ```\n> [[in]]\n\n[[p]]\n", "p"),
+        ("> ```\n[[p]]\n[[q]]\n> ```\n[[r]]\n", "r"),
+        ("- a\n  ```\n  [[in]]\n```\n[[p]]\n  ```\n[[q]]\n", "q"),
+        ("- ```\n  [[in]]\n```\n[[p]]\n  ```\n[[q]]\n", "q"),
+        (
+            "- a\n\n    ```\n    [[in]]\n```\n[[p]]\n    ```\n[[q]]\n",
+            "",
+        ),
+        ("- a\n\n    ```\n    [[in]]\n  ```\n[[p]]\n", "p"),
+        ("- a\n  ```\n  [[in]]\n\n[[p]]\n\n[[q]]\n", "p q"),
+        ("- a\n  ```\n  [[in]]\n- b [[p]]\n\n[[q]]\n", "p q"),
+        ("- a\n  ```\n  [[in]]\n     ```\n[[p]]\n", "p"),
+        (
+            "- a\n  ```\n  [[in]]\n      ```\n[[p]]\n  ```\n[[q]]\n",
+            "q",
+        ),
+        ("- a\n  - b\n\n  para\n\n      [[code]]\n\n    [[x]]\n", "x"),
+        ("- a\n\n     [[x]]\n", "x"),
+        ("1. a\n\n      [[x]]\n\n       [[code]]\n", "x code"),
+        ("-\n\n    [[x]]\n", "x"),
+        ("- a\n[[lazy]]\n\n    [[x]]\n", "lazy x"),
+        ("- a\n\n[[p]]\n\n    [[code]]\n", "p"),
+        (">     ```\n[[x]]\n\n```\n[[y]]\n", "x"),
+        (">    ```\n> [[in]]\n> ```\n[[out]]\n", "out"),
+        ("- > ```\n  > [[in]]\n  > ```\n[[out]]\n", "out"),
+        ("-\ta\n\n\t```\n\t[[in]]\n\t```\n[[out]]\n", "out"),
+        ("# h\n    [[code]]\n", ""),
+        ("text\n   # h\n    [[code]]\n", ""),
+        ("text\n    # h\n    [[x]]\n", "x"),
+        ("- a\n     # h\n      [[code]]\n", ""),
+        ("- a\n      # h\n      [[x]]\n", "x"),
+        ("> ```\n> [[in]]\n    # h\n[[p]]\n", "p"),
+    ] {
+        let found: Vec<String> = extract_links(text)
+            .into_iter()
+            .map(|link| link.target)
+            .collect();
+        assert_eq!(found.join(" "), links, "{text}");
+    }
+}
+
+#[test]
+fn an_embed_inside_code_is_not_a_base_region() {
+    for text in [
+        "```md\n![[T.base]]\n```\n",
+        "````md\n![[T.base]]\n````\n",
+        "~~~\n![[T.base]]\n~~~\n",
+        "- ```\n  ![[T.base]]\n  ```\n",
+        "para\n\n    ![[T.base]]\n",
+        "~~~\n```base\nviews: []\n```\n~~~\n",
+    ] {
+        assert!(
+            base_regions(&parse_note_with_embeds("A.md", text)).is_empty(),
+            "{text}"
+        );
+    }
+    let after_a_fence = "  ```\ncode\n```\n![[T.base]]\n";
+    assert_eq!(
+        base_regions(&parse_note_with_embeds("A.md", after_a_fence)).len(),
+        1
+    );
 }

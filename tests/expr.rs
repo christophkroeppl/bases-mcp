@@ -73,9 +73,19 @@ fn make_ctx(options: Option<AccessorsOptions>) -> EvalContext {
         mtime: Arc::new(move || mtime.clone()),
         size: Arc::new(|| 42),
         tasks: Arc::new(Vec::new),
-        resolve: Arc::new(|target: &str| {
-            Some(FileValue::new(target.to_string(), accessors_shim()))
-        }),
+        resolve: {
+            let known = opts.links.clone();
+            Arc::new(move |target: &str| {
+                let found = known.iter().find(|path| {
+                    let bare = path.strip_suffix(".md").unwrap_or(path);
+                    bare == target || bare.rsplit('/').next() == Some(target)
+                });
+                Some(FileValue::new(
+                    found.map_or_else(|| target.to_string(), String::clone),
+                    accessors_shim(),
+                ))
+            })
+        },
         links_to: Arc::new(|_: &str| false),
     };
     let file = FileValue::new(
@@ -84,12 +94,12 @@ fn make_ctx(options: Option<AccessorsOptions>) -> EvalContext {
     );
 
     let mut ctx = EvalContext::new(file, opts.clock.clone().unwrap_or_else(|| clock_at(0)));
-    ctx.note = opts.note.clone();
+    ctx.note = Arc::new(opts.note.clone());
     if let Some(this_path) = &opts.this_path {
         let host = FileValue::new(this_path.to_string(), accessors_shim());
         ctx.this_value = Some(ThisContext {
-            file: host,
-            note: opts.this_note.clone(),
+            file: Arc::new(host),
+            note: Arc::new(opts.this_note.clone()),
         });
     }
     ctx
@@ -566,9 +576,10 @@ fn reduce_seeds_from_the_second_argument() {
 }
 
 #[test]
-fn round_is_half_away_from_zero() {
+fn round_sends_a_half_up_like_math_round() {
+    // Measured on Obsidian 1.16.2: `(-2.5).round()` is -2, JavaScript's own rule.
     assert_eq!(n("2.5.round()"), 3.0);
-    assert_eq!(n("(-2.5).round()"), -3.0);
+    assert_eq!(n("(-2.5).round()"), -2.0);
     assert_eq!(n("(1.2345).round(2)"), 1.23);
 }
 
@@ -581,15 +592,16 @@ fn and_or_are_accepted_as_aliases() {
 #[test]
 fn the_not_keyword_has_no_working_position() {
     // Verified against the TypeScript implementation: `not` is lexed as a
-    // keyword and the parser has no prefix rule for it, and the infix rule never
-    // fires because the operand after `and` is parsed at a precedence that
-    // stops at `not`. So `!` is the only usable negation. Recorded as a known
-    // gap in the divergence registry rather than silently extended here, because
-    // fixing it would change behaviour the parity suite pins.
+    // keyword and the parser has no rule for it in either position. So `!` is the
+    // only usable negation, in Obsidian too: `not true` is a blank cell on
+    // 1.16.2.
     let prefix = ev("not false").expect_err("prefix not does not parse");
     assert!(prefix.message().contains("Unexpected token"));
     let infix = ev("true and not false").expect_err("infix not does not parse");
     assert!(infix.message().contains("Unexpected token"));
+    // It used to parse, and to answer `!false` having dropped `true` entirely.
+    let between = ev("true not false").expect_err("an infix not is no operator");
+    assert!(between.message().contains("Unexpected token"));
 }
 
 #[test]
@@ -1014,7 +1026,7 @@ fn a_list_equals_a_scalar_only_when_it_has_one_element() {
 #[test]
 fn the_clock_is_the_query_not_the_note_mtime() {
     let edited = clock_at(0);
-    let edited_much_later = edited.shifted_by_millis(10 * 86_400_000);
+    let edited_much_later = edited.shifted_by_millis(10 * 86_400_000).expect("in range");
     let early = make_ctx(Some(
         AccessorsOptions::default()
             .at("Notes/Early.md")
@@ -1058,7 +1070,11 @@ fn the_clock_is_the_query_not_the_note_mtime() {
 fn now_is_the_query_clock_with_its_own_offset() {
     let ctx = make_ctx(Some(
         AccessorsOptions::default()
-            .edited_at(clock_at(0).shifted_by_millis(10 * 86_400_000))
+            .edited_at(
+                clock_at(0)
+                    .shifted_by_millis(10 * 86_400_000)
+                    .expect("in range"),
+            )
             .clock(clock_at(14)),
     ));
 

@@ -2,9 +2,8 @@
 //!
 //! Reads are served from a snapshot so that a single query sees a consistent
 //! view: `file.backlinks` and `file.links` would otherwise observe the vault
-//! mid-write. [`FsVaultSource::refresh`] is explicit rather than watching,
-//! because the filesystem backend is a development and test path and
-//! deterministic behaviour matters more than freshness here.
+//! mid-write. There is no watcher: [`VaultSource::invalidate`] is explicit, and
+//! [`crate::vault::Vault::freshen`] decides when to call it.
 //!
 //! The blocking calls are `tokio::fs`, which is `spawn_blocking` under a
 //! hood — the right amount of ceremony for a stdio server whose vault lives on
@@ -13,6 +12,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Local};
@@ -20,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{BasesError, Result};
 use crate::vault::source::{
-    FileStat, SourceKind, VaultSource, is_indexable, normalise_line_endings,
+    FileStat, SourceKind, VaultSource, already_exists, is_indexable, normalise_line_endings,
 };
 
 /// The content hash every backend must compute identically.
@@ -50,11 +51,20 @@ pub fn content_hash(text: &str) -> String {
     hex::encode(digest)[..32].to_string()
 }
 
+/// Modification time and size: what a changed file cannot keep.
+type Stamp = (Option<SystemTime>, u64);
+
 pub struct FsVaultSource {
     root: PathBuf,
     /// `root` with every symlink resolved, for the write guard's parent check.
     root_real: PathBuf,
     files: RwLock<Option<Vec<String>>>,
+    /// Moves whenever `files` is dropped, so a listing that was already walking
+    /// the tree can tell its snapshot went stale and must not be kept.
+    generation: AtomicU64,
+    /// What each file looked like at the last listing, so the next one can tell
+    /// which cached texts it has outlived.
+    stamps: RwLock<HashMap<String, Stamp>>,
     /// Note text, NORMALISED — the same string [`VaultSource::read_note`] returns.
     /// The cache is not a copy of the bytes on disk and never was meant to be; it
     /// is what the next read would produce, so a cache hit and a fresh read cannot
@@ -93,6 +103,8 @@ impl FsVaultSource {
             root_real: std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone()),
             root,
             files: RwLock::new(None),
+            generation: AtomicU64::new(0),
+            stamps: RwLock::new(HashMap::new()),
             text_cache: RwLock::new(HashMap::new()),
             hash_cache: RwLock::new(HashMap::new()),
         })
@@ -107,9 +119,15 @@ impl FsVaultSource {
     /// Synchronous because there is nothing to await: the TypeScript is `async`
     /// only because every method in that interface was.
     pub fn refresh(&self) {
-        *self.files.write().unwrap() = None;
+        self.drop_listing();
         self.text_cache.write().unwrap().clear();
         self.hash_cache.write().unwrap().clear();
+    }
+
+    fn drop_listing(&self) {
+        let mut files = self.files.write().unwrap();
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        *files = None;
     }
 
     /// Depth-first over the tree, collecting indexable paths.
@@ -126,7 +144,7 @@ impl FsVaultSource {
     /// result of swallowing is a vault that answers every query with zero rows
     /// and no reason. `src/main.rs` compensates here by stat-ing the directory
     /// before opening it, and `tests/vault_equivalence.rs` pins both halves.
-    async fn walk(&self, rel: &str, out: &mut Vec<String>) {
+    async fn walk(&self, rel: &str, out: &mut Vec<(String, Stamp)>) {
         let abs = if rel.is_empty() {
             self.root.clone()
         } else {
@@ -161,7 +179,12 @@ impl FsVaultSource {
                 }
                 Box::pin(self.walk(&child_rel, out)).await;
             } else if file_type.is_file() && is_indexable(&child_rel) {
-                out.push(child_rel);
+                // An unreadable stamp matches nothing, so the text is re-read.
+                let stamp = match entry.metadata().await {
+                    Ok(meta) => (meta.modified().ok(), meta.len()),
+                    Err(_) => (None, 0),
+                };
+                out.push((child_rel, stamp));
             }
         }
     }
@@ -203,6 +226,151 @@ impl FsVaultSource {
             return Err(escapes_root(rel));
         }
         Ok(out)
+    }
+}
+
+impl FsVaultSource {
+    /// Everything a write checks before it touches the note: the path is inside
+    /// the vault, is not a symlink, and has a directory to live in.
+    async fn prepare_write(&self, rel: &str) -> Result<PathBuf> {
+        let abs = self.abs(rel)?;
+        // `abs` is lexical, so a link entry passes its root check; following it
+        // would write wherever it points.
+        match tokio::fs::symlink_metadata(&abs).await {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_in_path(rel)),
+            Ok(meta) if meta.is_dir() => {
+                return Err(BasesError::new(format!(
+                    "Refusing to write {rel}: it is a directory."
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io("stat", &abs, error)),
+        }
+        if let Some(parent) = abs.parent() {
+            self.create_dir_inside(parent, rel).await?;
+        }
+        Ok(abs)
+    }
+
+    /// `mkdir -p`, refused when the directory is reached through a symlink that
+    /// leaves the vault.
+    ///
+    /// Checked on the nearest ancestor that EXISTS and before anything is made:
+    /// a check that ran afterwards would refuse the write having already created
+    /// directories outside the vault.
+    async fn create_dir_inside(&self, dir: &Path, rel: &str) -> Result<()> {
+        let mut existing = dir;
+        loop {
+            match tokio::fs::symlink_metadata(existing).await {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match existing.parent() {
+                        Some(parent) => existing = parent,
+                        None => break,
+                    }
+                }
+                Err(error) => return Err(io("stat", existing, error)),
+            }
+        }
+        // A dangling link exists and does not resolve. It cannot be shown to stay
+        // inside the vault, so it is refused like one that leaves.
+        // The root itself may be missing, and then there is no link to follow.
+        if existing.starts_with(&self.root) {
+            match tokio::fs::canonicalize(existing).await {
+                Ok(real) if real.starts_with(&self.root_real) => {}
+                // Anything else, a denied directory above all, is not about links
+                // and must not be reported as one.
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(io("resolve", existing, error));
+                }
+                _ => return Err(symlink_in_path(rel)),
+            }
+        }
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|e| io("create directory", dir, e))
+    }
+
+    /// Bring the caches in line with a write that landed.
+    fn wrote(&self, rel: &str, data: &str) {
+        // What goes to disk is exactly what the caller asked for — a verbatim write
+        // that second-guessed its bytes would be a different tool. What goes in
+        // the cache is what a READ of that file will return, which is the
+        // normalised form; caching the raw bytes here would hand the next
+        // `read_note` line endings no read of this file could ever produce.
+        self.text_cache
+            .write()
+            .unwrap()
+            .insert(rel.to_string(), normalise_line_endings(data));
+        self.hash_cache.write().unwrap().remove(rel);
+        self.drop_listing();
+    }
+}
+
+/// Write `data` to a new file beside `target`, durably, and return its path.
+///
+/// Beside it because a rename is only atomic within one filesystem, and
+/// dot-prefixed because neither Obsidian nor [`is_indexable`] looks at those.
+async fn stage(target: &Path, data: &str) -> Result<PathBuf> {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    // Bounded, so a note whose name is near the filesystem's limit still writes.
+    let stem: String = name.chars().take(32).collect();
+    let temp = target.with_file_name(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let staged = async {
+        // The replacement keeps the mode the note had.
+        let mode = tokio::fs::metadata(target).await.ok();
+        write_exclusive(&temp, data, mode.map(|meta| meta.permissions())).await
+    };
+    if let Err(error) = staged.await {
+        return Err(io("write", target, error));
+    }
+    Ok(temp)
+}
+
+/// Create `path`, failing if it exists, and flush it to the disk.
+///
+/// A file it created and could not finish is removed: left behind, half a note
+/// would answer to the name and refuse the retry.
+///
+/// `permissions` are in force before the first byte is written. Applied
+/// afterwards, a note only its owner may read sat beside itself under the
+/// process's default mode for as long as the write took.
+async fn write_exclusive(
+    path: &Path,
+    data: &str,
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if permissions.is_some() {
+        options.mode(0o600);
+    }
+    // Outside the cleanup: a file that was already there is not ours to remove.
+    let mut file = options.open(path).await?;
+    let written = async {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions).await?;
+        }
+        tokio::io::AsyncWriteExt::write_all(&mut file, data.as_bytes()).await?;
+        file.sync_all().await
+    };
+    let written = written.await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    written
+}
+
+/// Flush the folder entry of a file just put in place, without which a power cut can
+/// still undo the rename. The note is written either way, so a filesystem that
+/// cannot flush a folder is no failure.
+async fn sync_folder_of(path: &Path) {
+    if let Some(folder) = path.parent()
+        && let Ok(folder) = tokio::fs::File::open(folder).await
+    {
+        let _ = folder.sync_all().await;
     }
 }
 
@@ -263,11 +431,38 @@ impl VaultSource for FsVaultSource {
         if let Some(files) = self.files.read().unwrap().clone() {
             return Ok(files);
         }
-        let mut out: Vec<String> = Vec::new();
-        self.walk("", &mut out).await;
-        out.sort();
-        *self.files.write().unwrap() = Some(out.clone());
+        let generation = self.generation.load(Ordering::Relaxed);
+        let mut found: Vec<(String, Stamp)> = Vec::new();
+        self.walk("", &mut found).await;
+        found.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let out: Vec<String> = found.iter().map(|(path, _)| path.clone()).collect();
+        let stamps: HashMap<String, Stamp> = found.into_iter().collect();
+
+        let before = std::mem::replace(&mut *self.stamps.write().unwrap(), stamps.clone());
+        let unchanged = |path: &String| match (before.get(path), stamps.get(path)) {
+            (Some(old), Some(new)) => old.0.is_some() && old == new,
+            _ => false,
+        };
+        self.text_cache
+            .write()
+            .unwrap()
+            .retain(|path, _| unchanged(path));
+        self.hash_cache
+            .write()
+            .unwrap()
+            .retain(|path, _| unchanged(path));
+        // A write that landed during the walk may be missing from it. The caller
+        // gets what was found; the next one lists again.
+        let mut files = self.files.write().unwrap();
+        if self.generation.load(Ordering::Relaxed) == generation {
+            *files = Some(out.clone());
+        }
+        drop(files);
         Ok(out)
+    }
+
+    fn invalidate(&self) {
+        self.drop_listing();
     }
 
     async fn read_note(&self, rel: &str) -> Result<String> {
@@ -334,50 +529,44 @@ impl VaultSource for FsVaultSource {
     }
 
     async fn write_text(&self, rel: &str, data: &str) -> Result<()> {
-        let abs = self.abs(rel)?;
-        // `abs` is lexical, so a link entry passes its root check; following it
-        // would write wherever it points. `O_NOFOLLOW` below closes the window
-        // between this check and the open.
-        match tokio::fs::symlink_metadata(&abs).await {
-            Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_in_path(rel)),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io("stat", &abs, error)),
+        let abs = self.prepare_write(rel).await?;
+        let temp = stage(&abs, data).await?;
+        // `rename` replaces the entry itself, so a reader sees the old note or
+        // the new one and never a truncated file, and a crash leaves the old one.
+        if let Err(error) = tokio::fs::rename(&temp, &abs).await {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(io("write", &abs, error));
         }
-        if let Some(parent) = abs.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| io("create directory", parent, e))?;
-            // The parent may itself be (or be reached through) a symlink. Resolve
-            // it and refuse if the real directory is outside the vault.
-            if let Ok(real) = tokio::fs::canonicalize(parent).await
-                && !real.starts_with(&self.root_real)
-            {
-                return Err(symlink_in_path(rel));
-            }
-        }
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(&abs).await.map_err(|e| io("write", &abs, e))?;
-        tokio::io::AsyncWriteExt::write_all(&mut file, data.as_bytes())
-            .await
-            .map_err(|e| io("write", &abs, e))?;
-        // What goes to disk is exactly what the caller asked for — a verbatim write
-        // that second-guessed its bytes would be a different tool. What goes in
-        // the cache is what a READ of that file will return, which is the
-        // normalised form; caching the raw bytes here would hand the next
-        // `read_note` line endings no read of this file could ever produce.
-        self.text_cache
-            .write()
-            .unwrap()
-            .insert(rel.to_string(), normalise_line_endings(data));
-        self.hash_cache.write().unwrap().remove(rel);
-        *self.files.write().unwrap() = None;
+        sync_folder_of(&abs).await;
+        self.wrote(rel, data);
         Ok(())
+    }
+
+    /// `link` rather than `rename`, because it fails when the name is taken: the
+    /// filesystem decides, so nothing can appear between a check and the write.
+    async fn write_new(&self, rel: &str, data: &str) -> Result<()> {
+        let abs = self.prepare_write(rel).await?;
+        let temp = stage(&abs, data).await?;
+        let mut linked = tokio::fs::hard_link(&temp, &abs).await;
+        let _ = tokio::fs::remove_file(&temp).await;
+        if let Err(error) = &linked
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            // Not every filesystem has hard links. `O_EXCL` keeps the guarantee
+            // that matters here and gives up only the atomic content.
+            linked = write_exclusive(&abs, data, None).await;
+        }
+        match linked {
+            Ok(()) => {
+                sync_folder_of(&abs).await;
+                self.wrote(rel, data);
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(already_exists(rel))
+            }
+            Err(error) => Err(io("write", &abs, error)),
+        }
     }
 
     async fn stat(&self, rel: &str) -> Result<FileStat> {
@@ -409,9 +598,7 @@ impl VaultSource for FsVaultSource {
 
     async fn ensure_dir(&self, rel: &str) -> Result<()> {
         let abs = self.abs(rel)?;
-        tokio::fs::create_dir_all(&abs)
-            .await
-            .map_err(|e| io("create directory", &abs, e))
+        self.create_dir_inside(&abs, rel).await
     }
 
     /// Remove a file, reporting success for one that was never there.
@@ -431,7 +618,7 @@ impl VaultSource for FsVaultSource {
         }
         self.text_cache.write().unwrap().remove(rel);
         self.hash_cache.write().unwrap().remove(rel);
-        *self.files.write().unwrap() = None;
+        self.drop_listing();
         Ok(())
     }
 }

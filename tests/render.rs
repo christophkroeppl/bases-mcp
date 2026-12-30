@@ -34,7 +34,7 @@ use bases_mcp::note::{RENDER_FENCE_LANG, is_base_region, parse_note_with_embeds}
 use bases_mcp::render::markdown::{RenderStyle, display_width, render_columns, render_markdown};
 use bases_mcp::render::project::{
     FenceProvenance, RENDER_FENCE, base_regions, fence_info, parse_fence_info, project,
-    reconcile_note, wrap_in_fence,
+    reconcile_note, refuse_reconciled, wrap_in_fence,
 };
 use bases_mcp::value::{BasesDate, BasesValue};
 use serde_yaml::Mapping;
@@ -65,6 +65,7 @@ fn view(view_type: &str) -> BaseView {
         filters: None,
         order: Some(vec!["file.name".to_string(), "status".to_string()]),
         group_by: None,
+        group_order: None,
         sort: None,
         summaries: None,
         extra: Mapping::new(),
@@ -74,8 +75,8 @@ fn view(view_type: &str) -> BaseView {
 fn row(path: &str, name: &str, status: &str) -> ResolvedRow {
     ResolvedRow {
         path: path.to_string(),
-        formula: BTreeMap::new(),
-        values: BTreeMap::from([
+        formula: std::sync::Arc::new(BTreeMap::new()),
+        values: std::sync::Arc::new(BTreeMap::from([
             (
                 "file.name".to_string(),
                 BasesValue::String(name.to_string()),
@@ -84,7 +85,7 @@ fn row(path: &str, name: &str, status: &str) -> ResolvedRow {
                 "note.status".to_string(),
                 BasesValue::String(status.to_string()),
             ),
-        ]),
+        ])),
     }
 }
 
@@ -130,6 +131,7 @@ fn grouped(view_type: &str, groups: Option<Vec<QueryGroup>>) -> QueryResult {
         total: all.len(),
         groups,
         context: None,
+        clock: bases_mcp::evaluator::query_clock(),
         warnings: Vec::new(),
     }
 }
@@ -160,11 +162,11 @@ fn with_rows(view_type: &str, order: &[&str], rows: Vec<ResolvedRow>) -> QueryRe
 fn numeric_row(path: &str, value: Option<f64>) -> ResolvedRow {
     ResolvedRow {
         path: path.to_string(),
-        formula: BTreeMap::new(),
-        values: BTreeMap::from([(
+        formula: std::sync::Arc::new(BTreeMap::new()),
+        values: std::sync::Arc::new(BTreeMap::from([(
             "note.n".to_string(),
             value.map_or(BasesValue::Null, BasesValue::Number),
-        )]),
+        )])),
     }
 }
 
@@ -424,7 +426,7 @@ fn a_missing_order_falls_back_to_file_name() {
 #[test]
 fn a_blank_primary_cell_renders_as_untitled() {
     let mut result = result("list");
-    result.rows[0].values.remove("file.name");
+    std::sync::Arc::make_mut(&mut result.rows[0].values).remove("file.name");
     assert!(render(&base(), &result, RenderStyle::Structured).starts_with("- (untitled)"));
 }
 
@@ -460,18 +462,22 @@ fn every_numeric_builtin_reduces_the_column() {
         numeric_row("C.md", Some(4.0)),
         numeric_row("D.md", None),
     ];
+    // The built-ins are expressions over `values` with the null INCLUDED:
+    // `Average` divides by all four rows (7/4), `Empty` counts the null row,
+    // `Unique` keeps it as a value, and `Count` — our extension — counts rows.
+    // `Stddev` is the expression's `round(2)`, so 1.247… reads as 1.25.
     let expected = [
-        ("Average", "| 2.333 |"),
+        ("Average", "| 1.75 |"),
         ("Sum", "| 7   |"),
         ("Min", "| 1   |"),
         ("Max", "| 4   |"),
         ("Range", "| 3   |"),
         ("Median", "| 2   |"),
-        ("Stddev", "| 1.247 |"),
-        ("Unique", "| 3   |"),
+        ("Stddev", "| 1.25 |"),
+        ("Unique", "| 4   |"),
         ("Filled", "| 3   |"),
-        ("Empty", "| 0   |"),
-        ("Count", "| 3   |"),
+        ("Empty", "| 1   |"),
+        ("Count", "| 4   |"),
     ];
     let base = base();
     for (spec, line) in expected {
@@ -503,8 +509,8 @@ fn booleans_and_dates_summarise_on_their_own_terms() {
         values.insert("note.due".to_string(), due.unwrap_or(BasesValue::Null));
         ResolvedRow {
             path: path.to_string(),
-            formula: BTreeMap::new(),
-            values,
+            formula: std::sync::Arc::new(BTreeMap::new()),
+            values: std::sync::Arc::new(values),
         }
     };
     let rows = vec![
@@ -516,8 +522,8 @@ fn booleans_and_dates_summarise_on_their_own_terms() {
     // TypeScript's `DateValue` carried a `dateOnly` flag and rendered a bare
     // `YYYY-MM-DD`. `BasesDate` carries the same flag and a date-only value
     // still renders bare; these two were built from an INSTANT, so they keep
-    // their time component. The SUMMARY cell is a bare date either way:
-    // a summary of timestamps is unreadable at a glance.
+    // their time component. The Earliest SUMMARY is `values.earliest()`, which
+    // always answers WITH a time, so the footer cell carries one too.
     let expected = r#"| flag  | due                 |
 | ----- | ------------------- |
 | true  | 2024-12-20T00:00:00 |
@@ -526,7 +532,7 @@ fn booleans_and_dates_summarise_on_their_own_terms() {
 
 | flag  | due                 |
 | ----- | ------------------- |
-| 1     | 2024-01-03          |"#;
+| 1     | 2024-01-03T00:00:00 |"#;
 
     let result = with_rows("table", &["note.flag", "note.due"], rows.clone());
     let result = summarised_onto(
@@ -539,12 +545,13 @@ fn booleans_and_dates_summarise_on_their_own_terms() {
         ("note.flag", "Checked", "| 1     |                     |"),
         ("note.flag", "Unchecked", "| 1     |                     |"),
         ("note.flag", "Filled", "| 2     |                     |"),
-        ("note.flag", "Empty", "| 0     |                     |"),
-        ("note.due", "Earliest", "|       | 2024-01-03          |"),
-        ("note.due", "Latest", "|       | 2024-12-20          |"),
-        // Not a span: a date is not a number, so a Range over one has nothing to
-        // take the difference of and is blank rather than a millisecond figure.
-        ("note.due", "Range", "|       |                     |"),
+        // `Empty` counts over EVERY row now, so the row with no flag counts.
+        ("note.flag", "Empty", "| 1     |                     |"),
+        ("note.due", "Earliest", "|       | 2024-01-03T00:00:00 |"),
+        ("note.due", "Latest", "|       | 2024-12-20T00:00:00 |"),
+        // A date Range is `(values.latest() - values.earliest())`: a duration,
+        // shown as Obsidian shows one — 352 days humanises to "a year".
+        ("note.due", "Range", "|       | a year              |"),
     ] {
         let result = with_rows("table", &["note.flag", "note.due"], rows.clone());
         let result = summarised_onto(result, &[(column, spec)]);
@@ -574,10 +581,15 @@ fn an_unknown_summary_name_hard_errors() {
     let result = summarised("table", &[("note.status", "NotASummaryName")]);
     let error = render_markdown(&base(), &result, RenderStyle::Structured)
         .expect_err("an unknown summary is not a blank cell");
-    assert!(error.message().contains("not implemented"), "{error}");
     assert!(
         error.message().contains("Average, Min, Max"),
-        "the message must list the built-ins"
+        "the message must list the built-ins: {error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains("must be defined under the Base's `summaries:`"),
+        "the message must say where a custom summary belongs: {error}"
     );
     assert_eq!(
         error.construct(),
@@ -594,6 +606,268 @@ fn a_summary_for_a_column_the_view_does_not_render_is_inert() {
     assert_eq!(
         render(&base(), &result, RenderStyle::Structured),
         SUMMARISED_TABLE
+    );
+}
+
+/// Rows holding one `note.x` column of the given values, nulls included.
+///
+/// Why nulls stay explicit: the whole point of these tests is that a summary
+/// sees EVERY row's value, so dropping them here would test the old renderer.
+fn rows_of(values: Vec<BasesValue>) -> Vec<ResolvedRow> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| ResolvedRow {
+            path: format!("R{index}.md"),
+            formula: BTreeMap::new().into(),
+            values: BTreeMap::from([("note.x".to_string(), value)]).into(),
+        })
+        .collect()
+}
+
+/// The footer cell of a one-column render, trimmed of its pipes and padding.
+///
+/// Why trim: the table cases below are about WHICH cell a summary produces,
+/// not about the padding around it, which the exact-string tests above pin.
+fn single_summary_cell(markdown: &str) -> String {
+    summary_line(markdown)
+        .trim()
+        .trim_matches('|')
+        .trim()
+        .to_string()
+}
+
+/// Render `values` under `spec` with `custom` as the Base's `summaries:`, and
+/// read back the one footer cell.
+///
+/// Why a helper: the per-type table runs the same render thirty-odd times, and
+/// spelling the result construction out in every row would bury the cases.
+fn rendered_summary(
+    custom: &[(&str, &str)],
+    spec: &str,
+    values: Vec<BasesValue>,
+) -> Result<String, bases_mcp::error::BasesError> {
+    let mut base = base();
+    base.summaries = custom
+        .iter()
+        .map(|(name, expression)| (name.to_string(), expression.to_string()))
+        .collect();
+    let result = with_rows("table", &["note.x"], rows_of(values));
+    let result = summarised_onto(result, &[("note.x", spec)]);
+    let markdown = render_markdown(&base, &result, RenderStyle::Structured)?;
+    Ok(single_summary_cell(&markdown))
+}
+
+#[test]
+fn builtins_choose_their_expression_set_by_the_first_value_type() {
+    // The table in brief B2, as data: numbers get the numeric expressions,
+    // dates the date ones, booleans the checked counts, and anything else the
+    // `any` ones — a name outside the chosen set is a blank cell, and a column
+    // with no non-null value at all blanks even `Empty`.
+    let day = |month: u32, day: u32| {
+        let instant = Utc
+            .with_ymd_and_hms(2024, month, day, 0, 0, 0)
+            .single()
+            .expect("a date in range has one instant in UTC");
+        BasesValue::Date(BasesDate::from_millis(instant.timestamp_millis()))
+    };
+    let numbers = vec![
+        BasesValue::Number(1.0),
+        BasesValue::Number(2.0),
+        BasesValue::Number(4.0),
+        BasesValue::Null,
+    ];
+    let dates = vec![day(12, 20), day(1, 3), BasesValue::Null];
+    let booleans = vec![
+        BasesValue::Bool(true),
+        BasesValue::Bool(false),
+        BasesValue::Null,
+    ];
+    let texts = vec![
+        BasesValue::String("b".to_string()),
+        BasesValue::String("a".to_string()),
+        BasesValue::Null,
+    ];
+    let all_null = vec![BasesValue::Null, BasesValue::Null];
+    let cases = vec![
+        (
+            numbers,
+            vec![
+                ("Average", "1.75"),
+                ("Sum", "7"),
+                ("Min", "1"),
+                ("Max", "4"),
+                ("Range", "3"),
+                ("Median", "2"),
+                ("Stddev", "1.25"),
+                ("Empty", "1"),
+                ("Filled", "3"),
+                ("Unique", "4"),
+                ("Count", "4"),
+                ("Checked", ""),
+                ("Earliest", ""),
+            ],
+        ),
+        (
+            dates,
+            vec![
+                ("Earliest", "2024-01-03T00:00:00"),
+                ("Latest", "2024-12-20T00:00:00"),
+                ("Range", "a year"),
+                ("Average", ""),
+                ("Checked", ""),
+                ("Empty", "1"),
+                ("Filled", "2"),
+                ("Unique", "3"),
+                ("Count", "3"),
+            ],
+        ),
+        (
+            booleans,
+            vec![
+                ("Checked", "1"),
+                ("Unchecked", "1"),
+                ("Empty", "1"),
+                ("Filled", "2"),
+                ("Unique", "3"),
+                ("Count", "3"),
+                ("Average", ""),
+                ("Earliest", ""),
+            ],
+        ),
+        (
+            texts,
+            vec![
+                ("Unique", "3"),
+                ("Filled", "2"),
+                ("Empty", "1"),
+                ("Count", "3"),
+                ("Average", ""),
+                ("Checked", ""),
+                ("Sum", ""),
+            ],
+        ),
+        (
+            all_null,
+            vec![
+                ("Average", ""),
+                ("Empty", ""),
+                ("Filled", ""),
+                ("Unique", ""),
+                ("Checked", ""),
+                ("Count", "2"),
+            ],
+        ),
+    ];
+    for (values, expected) in cases {
+        for (spec, cell) in expected {
+            assert_eq!(
+                rendered_summary(&[], spec, values.clone()).expect("the render resolves"),
+                cell,
+                "{spec} over {values:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_custom_summary_expression_reads_values_and_the_lambdas_inside_it() {
+    // A custom summary is an expression over `values`, lambdas included: the
+    // `value` a filter binds is the element being tested, as everywhere else.
+    let custom = [
+        ("Doubled", "values.sum() * 2"),
+        ("Big", "values.filter(value > 2).length"),
+        ("Host", "this.file.name"),
+        ("Ns", "note.x"),
+        ("Own", "file.name"),
+    ];
+    let values = vec![
+        BasesValue::Number(1.0),
+        BasesValue::Number(2.0),
+        BasesValue::Number(4.0),
+        BasesValue::Null,
+    ];
+    for (spec, cell) in [
+        ("Doubled", "14"),
+        ("Big", "1"),
+        // Every identifier but `values` is null inside a summary: `this`, a
+        // namespace and `file` alike answer blank rather than a host note.
+        ("Host", ""),
+        ("Ns", ""),
+        ("Own", ""),
+    ] {
+        assert_eq!(
+            rendered_summary(&custom, spec, values.clone()).expect("the render resolves"),
+            cell,
+            "{spec}"
+        );
+    }
+    // A custom summary still runs on a column with no non-null value, where
+    // every built-in blanks: it is the author's expression, not a chosen set.
+    assert_eq!(
+        rendered_summary(
+            &[("Span", "values.length")],
+            "Span",
+            vec![BasesValue::Null, BasesValue::Null,]
+        )
+        .expect("the render resolves"),
+        "2"
+    );
+}
+
+#[test]
+fn a_base_summary_overrides_a_builtin_of_the_same_name() {
+    // The Base-level `summaries:` entry is looked up FIRST, so an author can
+    // redefine `Sum` — and, by the same lookup, our own `Count`.
+    let values = vec![BasesValue::Number(1.0), BasesValue::Null];
+    assert_eq!(
+        rendered_summary(&[("Sum", "42")], "Sum", values.clone()).expect("resolves"),
+        "42"
+    );
+    assert_eq!(
+        rendered_summary(&[("Count", "99")], "Count", values).expect("resolves"),
+        "99"
+    );
+}
+
+#[test]
+fn a_custom_summary_runs_once_per_group_over_that_groups_values() {
+    // Grouped tables summarise per group: each footer counts its own group's
+    // rows, not the whole view's, which would answer 2 in both footers.
+    let mut base = base();
+    base.summaries
+        .insert("GroupCount".to_string(), "values.length".to_string());
+    let mut result = grouped("table", Some(groups()));
+    result.view.summaries = Some(BTreeMap::from([(
+        "note.status".to_string(),
+        "GroupCount".to_string(),
+    )]));
+    let markdown = render(&base, &result, RenderStyle::Structured);
+    assert_eq!(
+        markdown.matches("| 1      |").count(),
+        2,
+        "one footer per group, each counting one row: {markdown}"
+    );
+}
+
+#[test]
+fn a_custom_summary_that_fails_hard_errors_naming_the_summary() {
+    // Parse and evaluation failures name the summary as the construct, so the
+    // author is pointed at the entry in their Base that is broken (D4).
+    let values = vec![BasesValue::Number(1.0)];
+    for (name, expression) in [("Boom", "values.nope()"), ("Broken", "values.")] {
+        let error = rendered_summary(&[(name, expression)], name, values.clone())
+            .expect_err("a failing custom summary is not a blank cell");
+        assert_eq!(error.construct(), Some(name), "{expression}");
+    }
+    // The flat style never evaluates summaries, so even a failing one renders.
+    let mut base = base();
+    base.summaries
+        .insert("Boom".to_string(), "values.nope()".to_string());
+    let result = summarised("table", &[("file.name", "Boom")]);
+    assert!(
+        render_markdown(&base, &result, RenderStyle::Flat).is_ok(),
+        "flat must not evaluate summaries"
     );
 }
 
@@ -698,7 +972,7 @@ fn a_wide_cell_widens_its_column_by_its_rendered_width() {
     // columns, so the whole table has to be six columns wide or it will not line
     // up in a reader's terminal.
     let mut wide = row("W.md", "日本語", "active");
-    wide.values
+    std::sync::Arc::make_mut(&mut wide.values)
         .insert("file.name".into(), BasesValue::String("日本語".into()));
     let result = with_rows("table", &["file.name", "note.status"], vec![wide]);
     let markdown = render(&base(), &result, RenderStyle::Flat);
@@ -772,16 +1046,9 @@ fn a_quoted_attribute_cannot_break_out_of_its_own_string() {
     let provenance = FenceProvenance::new().with_path("a\"b\\c.base");
     let info = fence_info(&provenance);
     assert_eq!(info, r#"base-rendered path="a\"b\\c.base""#);
-    // Reading it back truncates at the escaped quote: an attribute value cannot
-    // contain an escaped quote, because the attribute pattern stops at the first
-    // one. The escaping is for the fence, not for a lossless round trip.
-    assert_eq!(
-        parse_fence_info(&info)
-            .expect("still provenance")
-            .path
-            .as_deref(),
-        Some("a\\")
-    );
+    // The path is what pairs the fence with its region again, so it has to come
+    // back whole.
+    assert_eq!(parse_fence_info(&info), Some(provenance));
     // A path with no quote in it round-trips exactly.
     let plain = FenceProvenance::new()
         .with_path("a b/c.base")
@@ -1067,7 +1334,7 @@ fn project_substitutes_every_region_and_leaves_the_prose_alone() {
     });
     assert_eq!(
         rendered,
-        "---\nstatus: active\n---\n\n## Tickets\n\n```base-rendered path=\"Tickets.base\"\n| rendered |\n```\n"
+        "---\nstatus: active\n---\n\n## Tickets\n\n```base-rendered path=\"Tickets.base\"\n| rendered |\n<!-- end of rows -->\n```\n"
     );
 }
 
@@ -1145,6 +1412,7 @@ the two hosts under `Projects/` do.
 | file name | priority |
 | --- | --- |
 | Root Ticket | 1 – high |
+<!-- end of rows -->
 ```
 
 ## Inline
@@ -1155,6 +1423,7 @@ binds `this` to the containing note, so this resolves identically.
 ```base-rendered context="Root Project.md"
 - Root Ticket
   - status: active
+<!-- end of rows -->
 ```
 "#;
 
@@ -1497,4 +1766,311 @@ fn no_prose_is_lost_when_a_region_is_deleted_from_either_ending() {
             result.text
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The fence survives whatever it carries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_body_holding_a_fence_cannot_close_the_one_around_it() {
+    // A property is arbitrary text and a newline in one splits the row, so a cell
+    // can put a line of backticks into the body. A fence no longer than that line
+    // ends there, and the rest of the rows would be written to disk as prose.
+    let provenance = FenceProvenance::new().with_path("Tickets.base");
+    for body in ["| a\n```\nleaked |", "| ````` |", "> ```\nleaked"] {
+        let projection = HOST.replace("![[Tickets.base]]", &wrap_in_fence(body, &provenance).text);
+        let result = reconcile_note("Host.md", HOST, &projection);
+        assert_eq!(result.text, HOST, "{body:?}");
+        assert_eq!(result.refused, Vec::new(), "{body:?}");
+    }
+}
+
+#[test]
+fn a_view_name_no_info_string_could_hold_still_round_trips() {
+    for name in ["a`b", "two\nlines", "back\\slash", "quo\"te", "\\n"] {
+        let provenance = FenceProvenance::new().with_path("T.base").with_view(name);
+        let info = fence_info(&provenance);
+        assert!(!info.contains(['`', '\n']), "{info}");
+        assert_eq!(parse_fence_info(&info), Some(provenance), "{name:?}");
+    }
+}
+
+#[test]
+fn a_language_that_only_starts_like_ours_is_not_provenance() {
+    assert_eq!(parse_fence_info("base-renderedish path=\"T.base\""), None);
+}
+
+// ---------------------------------------------------------------------------
+// Pairing a region with the original it replaces
+// ---------------------------------------------------------------------------
+
+/// A rendered fence for `path`, with a view when one is named.
+fn rendered(path: Option<&str>, view: Option<&str>) -> String {
+    let mut provenance = FenceProvenance::new();
+    provenance.path = path.map(str::to_string);
+    provenance.view = view.map(str::to_string);
+    wrap_in_fence("rows", &provenance).text
+}
+
+#[test]
+fn two_views_of_one_base_swap_places_without_swapping_identities() {
+    let original = "![[T.base#A]]\n\n![[T.base#B]]\n";
+    let edited = format!(
+        "{}\n\n{}\n",
+        rendered(Some("T.base"), Some("B")),
+        rendered(Some("T.base"), Some("A"))
+    );
+    let result = reconcile_note("Host.md", original, &edited);
+    assert_eq!(result.text, "![[T.base#B]]\n\n![[T.base#A]]\n");
+    assert_eq!(result.refused, Vec::new());
+}
+
+#[test]
+fn deleting_the_first_of_two_live_regions_reports_that_one_alone() {
+    // Paired by position alone, the survivor sat where the deleted region had
+    // been, matched nothing, and was reported as an insertion.
+    let original = "![[One.base]]\n\nprose\n\n![[Two.base]]\n";
+    let result = reconcile_note("Host.md", original, "prose\n\n![[Two.base]]\n");
+    assert_eq!(result.refused.len(), 1, "{:?}", result.refused);
+    assert_eq!(result.refused[0].base_path.as_deref(), Some("One.base"));
+    assert_eq!(result.refused[0].reason, "The base region was removed.");
+    let one = result.text.find("One.base").expect("restored");
+    let two = result.text.find("Two.base").expect("kept");
+    assert!(one < two, "{}", result.text);
+}
+
+#[test]
+fn a_deleted_region_between_two_others_goes_back_between_them() {
+    let original = "![[A.base]]\n\n![[B.base]]\n\n![[C.base]]\n";
+    let edited = format!(
+        "{}\n\n{}\n",
+        rendered(Some("A.base"), None),
+        rendered(Some("C.base"), None)
+    );
+    let text = reconcile_note("Host.md", original, &edited).text;
+    let at = |name: &str| text.find(name).expect("every region survives");
+    assert!(
+        at("A.base") < at("B.base") && at("B.base") < at("C.base"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_inline_region_survives_the_deletion_of_an_embed_before_it() {
+    let fence = "```base\nviews: []\n```";
+    let original = format!("![[One.base]]\n\n{fence}\n");
+    let edited = format!("{}\n", rendered(None, None));
+    let result = reconcile_note("Host.md", &original, &edited);
+    assert!(result.text.contains(fence), "{}", result.text);
+    assert_eq!(result.refused.len(), 1, "{:?}", result.refused);
+}
+
+// ---------------------------------------------------------------------------
+// Summaries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_group_carries_its_own_summaries_footer() {
+    let mut result = grouped("table", Some(groups()));
+    result.view.summaries = Some(
+        [("note.status".to_string(), "Filled".to_string())]
+            .into_iter()
+            .collect(),
+    );
+    let markdown = render(&base(), &result, RenderStyle::Structured);
+    assert_eq!(
+        markdown.matches("|           | 1      |").count(),
+        2,
+        "{markdown}"
+    );
+}
+
+#[test]
+fn a_grouped_view_with_no_rows_still_shows_its_columns() {
+    let mut result = with_rows("table", &["file.name", "note.status"], Vec::new());
+    result.groups = Some(Vec::new());
+    let markdown = render(&base(), &result, RenderStyle::Structured);
+    assert!(markdown.contains("| file name | status |"), "{markdown:?}");
+}
+
+#[test]
+fn earliest_names_the_day_the_property_holds_in_its_own_zone() {
+    // Local midnight east of Greenwich is the day before in UTC.
+    let local = chrono::DateTime::parse_from_rfc3339("2024-03-05T00:00:00+02:00").expect("a date");
+    let mut only = row("A.md", "A", "x");
+    std::sync::Arc::make_mut(&mut only.values).insert(
+        "note.due".to_string(),
+        BasesValue::Date(BasesDate::new(local, true)),
+    );
+    let result = summarised_onto(
+        with_rows("table", &["note.due"], vec![only]),
+        &[("note.due", "Earliest")],
+    );
+    let markdown = render(&base(), &result, RenderStyle::Structured);
+    assert!(summary_line(&markdown).contains("2024-03-05"), "{markdown}");
+}
+
+/// Rows that hold a fence of their own, which is the body hardest to put back.
+fn stand_in(region: &bases_mcp::render::project::BaseRegionRef) -> String {
+    let mut provenance = FenceProvenance::new();
+    if let Some(path) = &region.base_path {
+        provenance = provenance.with_path(path);
+    }
+    if let Some(view) = &region.view_name {
+        provenance = provenance.with_view(view);
+    }
+    let body = match region.base_path.as_deref() {
+        Some("T.base") => "| a |\n| - |\n| 1 |\n",
+        _ => "| a |\n| - |\n| ```\n    b |\n- c\n",
+    };
+    wrap_in_fence(body, &provenance).text
+}
+
+const NOTE_LINES: [&str; 25] = [
+    "![[T.base]]",
+    "![[T.base]]",
+    "![[T.base#All]]",
+    "  ![[U.base]]",
+    "    ![[U.base]]",
+    "```base\nviews: []\n```",
+    "```",
+    "```md",
+    "````",
+    "~~~",
+    "  ```",
+    "    ```",
+    "      ```",
+    "> ```",
+    "- a",
+    "- ```",
+    "  - b",
+    "1. c",
+    "text",
+    "    text",
+    "> quote",
+    "# heading",
+    "```base-rendered path=\"T.base\"\nold\n```",
+    "",
+    "",
+];
+
+/// A repeatable stream of numbers below a bound.
+fn numbers() -> impl FnMut(usize) -> usize {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    move |bound| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    }
+}
+
+fn region_texts(note: &str) -> Vec<String> {
+    let mut texts: Vec<String> = base_regions(&parse_note_with_embeds("N.md", note))
+        .iter()
+        .map(|region| note[region.start..region.end].to_string())
+        .collect();
+    texts.sort();
+    texts
+}
+
+fn random_note(below: &mut impl FnMut(usize) -> usize) -> String {
+    let count = 1 + below(12);
+    let mut note: String = (0..count)
+        .map(|_| format!("{}\n", NOTE_LINES[below(NOTE_LINES.len())]))
+        .collect();
+    if below(4) == 0 {
+        note.pop();
+    }
+    note
+}
+
+#[test]
+fn an_unedited_projection_of_any_note_reconciles_to_the_note() {
+    let mut below = numbers();
+    let mut with_regions = 0;
+    for _ in 0..4_000 {
+        let note = random_note(&mut below);
+        let parsed = parse_note_with_embeds("N.md", &note);
+        with_regions += usize::from(!base_regions(&parsed).is_empty());
+        let projection = project(&parsed, stand_in);
+        let result = reconcile_note("N.md", &note, &projection);
+        assert_eq!(result.text, note, "projection:\n{projection}");
+        assert!(result.refused.is_empty(), "{note}\n{:?}", result.refused);
+        assert_eq!(refuse_reconciled(&note, &projection, &result), None);
+    }
+    assert!(with_regions > 1_000, "{with_regions}");
+}
+
+#[test]
+fn a_line_lost_from_an_edited_projection_takes_no_other_line_with_it_unreported() {
+    let mut below = numbers();
+    let mut written = 0;
+    for _ in 0..4_000 {
+        let note: String = random_note(&mut below)
+            .lines()
+            .enumerate()
+            .map(|(at, line)| match line {
+                "text" => format!("text {at}\n"),
+                line => format!("{line}\n"),
+            })
+            .collect();
+        let projection = project(&parse_note_with_embeds("N.md", &note), stand_in);
+        let mut lines: Vec<&str> = projection.lines().collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let mut deleted = vec![lines.remove(below(lines.len()))];
+        if below(3) == 0 && !lines.is_empty() {
+            deleted.push(lines.remove(below(lines.len())));
+        }
+        let prose: Vec<usize> = (0..lines.len())
+            .filter(|&at| lines[at].starts_with("text "))
+            .collect();
+        let mut changed = "";
+        if !prose.is_empty() {
+            let at = prose[below(prose.len())];
+            changed = std::mem::replace(&mut lines[at], "| revised");
+        }
+        if below(2) == 0 {
+            lines.insert(below(lines.len() + 1), "| added");
+        }
+        if below(2) == 0 {
+            let fence = ["```", "````", "`````"][below(3)];
+            let at = below(lines.len() + 1);
+            lines.splice(at..at, [fence, "added", fence]);
+        }
+        let edited: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let result = reconcile_note("N.md", &note, &edited);
+        if refuse_reconciled(&note, &edited, &result).is_some() {
+            continue;
+        }
+        assert_eq!(
+            region_texts(&result.text),
+            region_texts(&note),
+            "note:\n{note}\nedited:\n{edited}"
+        );
+        if !result.refused.is_empty() {
+            continue;
+        }
+        written += 1;
+        assert!(
+            !result.text.contains("| a |"),
+            "note:\n{note}\nedited:\n{edited}"
+        );
+        let mut left: Vec<&str> = result.text.lines().collect();
+        for line in note.lines().filter(|line| !line.is_empty()) {
+            match left.iter().position(|other| *other == line) {
+                Some(at) => {
+                    left.remove(at);
+                }
+                None => assert!(
+                    deleted.contains(&line) || line == changed,
+                    "{line}\nnote:\n{note}\nedited:\n{edited}"
+                ),
+            }
+        }
+    }
+    assert!(written > 1_000, "{written}");
 }

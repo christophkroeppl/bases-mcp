@@ -1,0 +1,13 @@
+filters:
+  and:
+    - file.ext == "md"
+formulas:
+  has_self: file.hasLink(file)
+  own_backlinks: file.backlinks
+views:
+  - type: table
+    name: All
+    order:
+      - file.name
+      - formula.has_self
+      - formula.own_backlinks

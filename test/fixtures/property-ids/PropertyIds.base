@@ -1,0 +1,28 @@
+filters:
+  and:
+    - file.ext == "md"
+properties:
+  note.my-prop:
+    displayName: My Prop
+  note.status-code: {}
+formulas:
+  a: formula.b
+  b: formula.ab
+  ab: "1"
+  score-code: "1"
+views:
+  - type: table
+    name: All
+    order:
+      - file.name
+      - note.my-prop
+      - note.status-code
+      - formula.score-code
+      - formula.a
+      - formula.b
+    sort:
+      - property: note.my-prop
+        direction: ASC
+    summaries:
+      note.my-prop: Sum
+      formula.score-code: Sum

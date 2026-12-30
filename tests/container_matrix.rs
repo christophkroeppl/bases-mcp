@@ -289,6 +289,10 @@ struct StdioContainerClient {
     child: Child,
 }
 
+/// Maps whoever runs the tests onto the image's own uid, which is not theirs on every host: a
+/// GitHub runner is uid 1001.
+const OWN_THE_VAULT: &str = "--userns=keep-id:uid=1000";
+
 impl StdioContainerClient {
     /// Start the container with `--transport stdio` and return a client.
     fn start(vault: &HostVault, extra_env: &[(&str, &str)]) -> Self {
@@ -297,7 +301,7 @@ impl StdioContainerClient {
             "run".into(),
             "--rm".into(),
             "-i".into(),
-            "--userns=keep-id".into(),
+            OWN_THE_VAULT.into(),
             "--pull=never".into(),
             // The host gateway, so the container can reach a host-side
             // WebDAV server. 127.0.0.1 inside a container is its own.
@@ -482,7 +486,7 @@ impl HttpContainerClient {
             // reasons: without the user namespace the server cannot WRITE the
             // vault, and without the mount there is no vault at all -- the
             // server exits at startup because /vault does not exist.
-            "--userns=keep-id".into(),
+            OWN_THE_VAULT.into(),
             "--pull=never".into(),
             "--add-host=host.containers.internal:host-gateway".into(),
             "-p".into(),

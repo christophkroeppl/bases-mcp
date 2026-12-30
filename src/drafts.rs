@@ -14,13 +14,12 @@
 //! hands back the Base's raw YAML, so the correction is made against the filter
 //! rather than against our guess at it.
 //!
-//! Verification runs against an overlay vault that splices the unsaved note into
-//! the real index and REFUSES every write. That is deliberate: link resolution,
-//! tag collection and frontmatter coercion are exactly the machinery a filter
-//! like `project.contains(link(this.file.name))` depends on, and a hand-built
-//! stand-in would be a second, drifting implementation of all three. Making the
-//! overlay read-only makes "verify cannot write" structural rather than a
-//! promise.
+//! Verification runs against a snapshot of the real vault with the unsaved
+//! note overlaid in its index, and performs no backend I/O at all. That is
+//! deliberate: link resolution, tag collection and frontmatter coercion are
+//! exactly the machinery a filter like `project.contains(link(this.file.name))`
+//! depends on, and a hand-built stand-in would be a second, drifting
+//! implementation of all three.
 //!
 //! The dependency runs one way: the Resolver calls into this module, never the
 //! reverse. The methods below are therefore `impl Resolver` blocks rather than a
@@ -31,13 +30,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::RwLock;
 
-use async_trait::async_trait;
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_yaml::{Mapping, Value as Yaml};
 
 use crate::ast::{Literal, Node, NodeKind};
-use crate::base::{BaseFile, BaseView, FilterNode, order_formulas, resolve_host_note, select_view};
+use crate::base::{
+    BaseFile, BaseView, FilterNode, canonical, filter_holds, order_formulas, resolve_host_note,
+    select_view,
+};
 use crate::depth::{Depth, FILTER};
 use crate::error::{BasesError, Result};
 use crate::evaluator::{EvalContext, RESERVED, evaluate, query_clock};
@@ -45,8 +46,7 @@ use crate::note::parse_note_with_embeds;
 use crate::parser::{parse, try_parse};
 use crate::service::Resolver;
 use crate::value::{BasesValue, strip_extension};
-use crate::vault::source::{FileStat, SourceKind, VaultSource, normalise_line_endings};
-use crate::vault::{Vault, content_hash};
+use crate::vault::Vault;
 
 /// What the agent sent. Every field is optional, and only `draft_id` is load
 /// bearing: it is the one field that says which half of the handshake this is.
@@ -132,6 +132,9 @@ impl AddNoteToBaseResult {
 /// filter nobody is looking at any more.
 pub const DRAFT_TTL_MS: i64 = 30 * 60 * 1000;
 
+/// How many drafts are held at once, across every session.
+const MAX_DRAFTS: usize = 256;
+
 /// What the commit needs, kept until the note is written or the draft expires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDraft {
@@ -162,8 +165,9 @@ pub struct DraftSeed {
 ///
 /// Bounded by TTL rather than by a timer: nothing lives long enough to pile up,
 /// so there is no sweep task to keep alive and no state that survives a restart
-/// by accident. `RefCell` because a server is one vault in one process and
-/// answers one call at a time.
+/// by accident. An `RwLock`, not a `RefCell`, because the store is reached by
+/// `&self` methods on the shared Resolver and drafts may be put and taken from
+/// whichever worker thread a call lands on.
 #[derive(Debug)]
 pub struct DraftStore {
     drafts: RwLock<HashMap<String, StoredDraft>>,
@@ -187,6 +191,9 @@ impl DraftStore {
     }
 
     /// Store a draft and hand back the record, id and expiry included.
+    ///
+    /// Beyond [`MAX_DRAFTS`] the one closest to expiry goes: a proposal costs a
+    /// caller nothing, so a loop of them must not grow this for half an hour.
     pub fn put(&self, seed: DraftSeed) -> StoredDraft {
         self.prune();
         let record = StoredDraft {
@@ -198,10 +205,18 @@ impl DraftStore {
             original: seed.original,
             expires_at: now_ms() + self.ttl_ms,
         };
-        self.drafts
-            .write()
-            .unwrap()
-            .insert(record.id.clone(), record.clone());
+        let mut drafts = self.drafts.write().unwrap();
+        while drafts.len() >= MAX_DRAFTS {
+            let Some(oldest) = drafts
+                .values()
+                .min_by_key(|draft| draft.expires_at)
+                .map(|draft| draft.id.clone())
+            else {
+                break;
+            };
+            drafts.remove(&oldest);
+        }
+        drafts.insert(record.id.clone(), record.clone());
         record
     }
 
@@ -419,6 +434,9 @@ fn assert_note_path(path: &str) -> Result<()> {
 /// each refusal says what the rule is rather than only that a path was refused.
 fn assert_portable_path(path: &str) -> Option<BasesError> {
     for segment in path.split('/') {
+        if segment.is_empty() {
+            return Some(empty_segment(path));
+        }
         if segment.contains('\\') {
             return Some(backslash(path));
         }
@@ -466,6 +484,14 @@ fn backslash(path: &str) -> BasesError {
          separator on Windows. The same path therefore names one file on this platform and several \
          on that one -- and `..\\..\\outside\\evil.md` walks out of the vault entirely there. \
          Separate segments with `/`."
+    ))
+    .with_note(path)
+}
+
+fn empty_segment(path: &str) -> BasesError {
+    BasesError::new(format!(
+        "Refusing to write {path}: it has an empty segment. A vault path is relative to the vault \
+         root and has exactly one \"/\" between names."
     ))
     .with_note(path)
 }
@@ -589,7 +615,10 @@ async fn commit_draft(
         .with_note(&stored.path));
     }
 
-    let failures = verification_failures(resolver, &base, &view, &stored, &content).await?;
+    // Before the verdict and not after it: another session's write may have landed
+    // without being indexed yet, and it holds this lock until it is.
+    let _writing = resolver.lock_writes().await;
+    let failures = verification_failures(resolver, &base, &view, &stored, &content)?;
     if !failures.is_empty() {
         let yaml = resolver.vault().read_note(&stored.base).await?;
         return Err(verification_error(&stored, &view, &failures, &yaml));
@@ -597,7 +626,7 @@ async fn commit_draft(
 
     // The absence check that ran when the draft was PROPOSED cannot answer this.
     // Between then and now a human may have created a note at this path -- minutes
-    // later, while they read the proposal -- and `create_note` replaces verbatim.
+    // later, while they read the proposal.
     //
     // The index is the wrong instrument here for the same reason the write path
     // reads fresh: it only moves when THIS SERVER writes, and a human's save
@@ -605,6 +634,9 @@ async fn commit_draft(
     // handshake is allowed to be a snapshot by then; this one is the last thing
     // before an overwrite, and "I could not find out" must not read as "the path
     // is free" -- hence `exists` returning a `Result` at all.
+    //
+    // `create_note` refuses a taken path by itself, atomically where the storage
+    // can. This check runs first because it can say what to do about it.
     if resolver.backend().exists(&stored.path).await? {
         return Err(BasesError::new(format!(
             "{path} was created after this draft was proposed, so nothing was written. \
@@ -661,23 +693,30 @@ impl ProbeOutcome {
 /// truthiness the query pipeline uses, against a context assembled the way
 /// `query_base` assembles one. Only the reporting is ours.
 ///
-/// `query_base` keeps its filter compilation private and hands back only rows,
-/// so the tree walk is mirrored rather than shared. [`probe`] below and those
-/// two functions have to keep agreeing; `tests/service.rs` pins it by asserting
-/// that a note this accepts is a row `Resolver::query` returns.
-async fn verification_failures(
+/// `or` and `not` run the query's own filter. The conjunctions around them are
+/// walked by [`probe`], so that every leaf that failed can be named.
+fn verification_failures(
     resolver: &Resolver,
     base: &BaseFile,
     view: &BaseView,
     stored: &StoredDraft,
     content: &str,
 ) -> Result<Vec<FilterProbe>> {
-    let vault = vault_with_draft(resolver.shared_backend(), &stored.path, content).await?;
+    let vault =
+        resolver
+            .vault()
+            .with_unsaved_note(&stored.path, content, Local::now().fixed_offset());
     let ctx = draft_eval_context(&vault, &stored.path, base, stored.context.as_deref())?;
 
     let mut failures = Vec::new();
     for filter in effective_filters(base, view) {
-        probe(filter.node, &filter.where_, &ctx, &mut failures, true);
+        probe(
+            filter.node,
+            &filter.where_,
+            &ctx,
+            &mut failures,
+            &Depth::new(),
+        );
     }
     Ok(failures)
 }
@@ -700,7 +739,7 @@ fn draft_eval_context(
         .with_note(path));
     };
     let mut ctx = EvalContext::new(vault.file_value(path), query_clock());
-    ctx.note = (*record.frontmatter).clone();
+    ctx.note = Arc::clone(&record.frontmatter);
     // The same resolver the query pipeline uses, so a bad host note is refused
     // in one voice here and in `resolve_base` rather than two.
     ctx.this_value = resolve_host_note(vault, context)?;
@@ -708,144 +747,72 @@ fn draft_eval_context(
     for name in order_formulas(&base.formulas)? {
         let expression = &base.formulas[&name];
         let value = evaluate(&parse(expression)?, &ctx)?;
-        ctx.formula.insert(name, value);
+        Arc::make_mut(&mut ctx.formula).insert(name, value);
     }
     Ok(ctx)
 }
 
-/// Run one filter node, recording every leaf that came out falsy.
+/// Run one filter node, recording every leaf that did not hold.
 ///
 /// `or` and `not` are reported as a whole rather than branch by branch. Which
 /// branch an author meant is a guess, and naming a branch they did not write
 /// would be a worse error than naming the group.
+///
+/// An evaluation error is a failure of that one leaf or group: to the agent it is
+/// still "this filter did not pass", and a raw type error would hide the filter
+/// behind it. An error inside `or` or `not` fails the group, as it fails the query.
 fn probe(
     node: &FilterNode,
     where_: &str,
     ctx: &EvalContext,
     failures: &mut Vec<FilterProbe>,
-    collect: bool,
-) -> bool {
-    probe_within(node, where_, ctx, failures, collect, &Depth::new())
-}
-
-/// The walk itself, against a budget the caller holds.
-///
-/// Bounded for the same reason [`crate::base::query`]'s `run_filter` is, and
-/// because `probe` is a third independent copy of the tree walk that this
-/// module has to keep agreeing with it.
-///
-/// A refusal is not an error return, because `probe` answers `bool`, so an
-/// over-nested subtree reports itself as a leaf that did not match — which is
-/// the shape an agent correcting its frontmatter already knows how to read.
-/// Under a `not:` that inverts into a group that holds, since a child that did
-/// not match is exactly what `not:` wants. That costs a third return value to
-/// say properly, and the path is not reachable to get it wrong: the YAML loader
-/// refuses a filter tree past 63 levels and [`crate::depth`] spends
-/// [`crate::depth::MAX_DEPTH`], so the refusal never fires from a parsed Base.
-/// Recorded rather than threaded through, because the day it does become
-/// reachable it should be fixed loudly.
-fn probe_within(
-    node: &FilterNode,
-    where_: &str,
-    ctx: &EvalContext,
-    failures: &mut Vec<FilterProbe>,
-    collect: bool,
     depth: &Depth,
-) -> bool {
-    let Ok(_level) = depth.enter(FILTER) else {
-        return false;
+) {
+    let mut fail = |expression: String, outcome: ProbeOutcome| {
+        failures.push(FilterProbe {
+            where_: where_.to_string(),
+            expression,
+            outcome,
+        });
+    };
+    let threw =
+        |error: BasesError| ProbeOutcome::Threw(format!("threw: {}", error.display_message()));
+    let _level = match depth.enter(FILTER) {
+        Ok(level) => level,
+        Err(error) => return fail(describe(node), threw(error)),
     };
     match node {
-        // A draft that omits a property the filter dereferences makes the
-        // expression THROW rather than evaluate to false. From the agent's point
-        // of view that is still just "this filter did not pass", and reporting
-        // it as a raw type error would hide the filter and the Base YAML behind
-        // it. So an evaluation error is recorded as a failure of that one leaf,
-        // and the loop carries on to the others.
-        FilterNode::Expression(source) => match parse(source) {
-            Err(error) => {
-                if collect {
-                    failures.push(FilterProbe {
-                        where_: where_.to_string(),
-                        expression: source.clone(),
-                        outcome: ProbeOutcome::Threw(format!("threw: {}", error.display_message())),
-                    });
-                }
-                false
+        FilterNode::Expression(source) => {
+            match parse(source).and_then(|node| evaluate(&node, ctx)) {
+                Ok(value) if value.is_truthy() => {}
+                Ok(value) => fail(source.clone(), ProbeOutcome::Value(value)),
+                Err(error) => fail(source.clone(), threw(error)),
             }
-            Ok(node) => match evaluate(&node, ctx) {
-                Err(error) => {
-                    if collect {
-                        failures.push(FilterProbe {
-                            where_: where_.to_string(),
-                            expression: source.clone(),
-                            outcome: ProbeOutcome::Threw(format!(
-                                "threw: {}",
-                                error.display_message()
-                            )),
-                        });
-                    }
-                    false
-                }
-                Ok(value) if value.is_truthy() => true,
-                Ok(value) => {
-                    if collect {
-                        failures.push(FilterProbe {
-                            where_: where_.to_string(),
-                            expression: source.clone(),
-                            outcome: ProbeOutcome::Value(value),
-                        });
-                    }
-                    false
-                }
-            },
-        },
-        // Every conjunct is evaluated, not short-circuited: an agent correcting
-        // its frontmatter needs all the expressions that did not match, not the
-        // first one. Spelled as a loop rather than a `&&` chain precisely so
-        // nothing here can short-circuit.
+        }
+        // Every conjunct, not the first that fails: an agent correcting its
+        // frontmatter needs all of them.
         FilterNode::And(children) => {
-            let mut all = true;
             for (index, child) in children.iter().enumerate() {
-                let held = probe_within(
+                probe(
                     child,
                     &format!("{where_}.and[{index}]"),
                     ctx,
                     failures,
-                    collect,
                     depth,
                 );
-                all = all && held;
             }
-            all
         }
-        FilterNode::Or(children) => {
-            let ok = children.iter().any(|child| {
-                probe_within(child, &format!("{where_}.or"), ctx, failures, false, depth)
-            });
-            if !ok && collect {
-                failures.push(FilterProbe {
-                    where_: where_.to_string(),
-                    expression: format!("any of ({})", describe_all(children)),
-                    outcome: ProbeOutcome::Value(BasesValue::Bool(false)),
-                });
+        FilterNode::Or(_) | FilterNode::Not(_) => match filter_holds(node, where_, ctx) {
+            Ok(true) => {}
+            Ok(false) => {
+                let a_child_held = matches!(node, FilterNode::Not(_));
+                fail(
+                    describe(node),
+                    ProbeOutcome::Value(BasesValue::Bool(a_child_held)),
+                );
             }
-            ok
-        }
-        // `not` is NAND, not negation: none of these may be true.
-        FilterNode::Not(children) => {
-            let ok = children.iter().all(|child| {
-                !probe_within(child, &format!("{where_}.not"), ctx, failures, false, depth)
-            });
-            if !ok && collect {
-                failures.push(FilterProbe {
-                    where_: where_.to_string(),
-                    expression: format!("none of ({})", describe_all(children)),
-                    outcome: ProbeOutcome::Value(BasesValue::Bool(true)),
-                });
-            }
-            ok
-        }
+            Err(error) => fail(describe(node), threw(error)),
+        },
     }
 }
 
@@ -1302,11 +1269,14 @@ fn render_draft(path: &str, inversion: &Inversion, view: &BaseView) -> String {
 fn seed_columns(view: &BaseView, taken: &mut Vec<String>) -> Vec<Entry> {
     let mut out = Vec::new();
     for id in view.order.iter().flatten() {
-        let Some(ast) = try_parse(id) else { continue };
-        let Some(key) = note_property_key(&ast) else {
+        // A Property ID is a key rather than an expression, so `due-date` seeds a
+        // property where parsing it would find a subtraction.
+        let Some(key) = canonical(id).strip_prefix("note.").map(str::to_string) else {
             continue;
         };
-        if taken.contains(&key) {
+        // A dotted ID may reach INTO a value, as `note.tags.length` does, and a
+        // key of that whole name would then hide the value it reads.
+        if key.is_empty() || key.contains('.') || taken.contains(&key) {
             continue;
         }
         taken.push(key.clone());
@@ -1366,139 +1336,6 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The real vault with one unsaved note spliced in, and read-only. The index
-/// build can fail (a refused WebDAV `PROPFIND` is an error, not a smaller
-/// vault), and rmcp has no panic isolation, so it is propagated.
-async fn vault_with_draft(
-    inner: Arc<dyn VaultSource>,
-    path: &str,
-    content: &str,
-) -> Result<Arc<Vault>> {
-    let vault = Arc::new(Vault::new(Box::new(DraftVaultSource {
-        inner,
-        path: path.to_string(),
-        content: content.to_string(),
-    })));
-    vault.load().await?;
-    Ok(vault)
-}
-
-/// The overlay the verify step reads through.
-struct DraftVaultSource {
-    inner: Arc<dyn VaultSource>,
-    path: String,
-    content: String,
-}
-
-impl std::fmt::Debug for DraftVaultSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DraftVaultSource")
-            .field("inner", &self.inner.kind())
-            .field("path", &self.path)
-            .finish()
-    }
-}
-
-#[async_trait]
-impl VaultSource for DraftVaultSource {
-    fn kind(&self) -> SourceKind {
-        self.inner.kind()
-    }
-
-    async fn list(&self) -> Result<Vec<String>> {
-        // The draft is added even when a note is already at that path, because a
-        // commit replaces it; the set is what stops it being indexed twice.
-        let mut paths: std::collections::BTreeSet<String> =
-            self.inner.list().await?.into_iter().collect();
-        paths.insert(self.path.clone());
-        Ok(paths.into_iter().collect())
-    }
-
-    /// Normalised on the way out like every other backend's read, because this
-    /// IS a backend as far as the index is concerned. The draft's content comes
-    /// from the agent rather than from storage, so it is the one note that could
-    /// arrive with CRLF — and a verify step that indexed it with the endings
-    /// normalised while the real vault was read raw would be comparing two
-    /// different readings of the same note.
-    async fn read_note(&self, path: &str) -> Result<String> {
-        if path == self.path {
-            return Ok(normalise_line_endings(&self.content));
-        }
-        self.inner.read_note(path).await
-    }
-
-    /// The draft overlays the real vault, so a fresh read still has to consult
-    /// the draft for its own path before going to the backend for anything else.
-    async fn read_fresh(&self, path: &str) -> Result<String> {
-        if path == self.path {
-            return Ok(normalise_line_endings(&self.content));
-        }
-        self.inner.read_fresh(path).await
-    }
-
-    /// Refuses rather than delegating, so verification is incapable of touching
-    /// the vault: the note is written once, after its filter has matched.
-    async fn write_text(&self, path: &str, _data: &str) -> Result<()> {
-        Err(BasesError::new(format!(
-            "Refusing to write {path}: a verification vault is read-only. The note is written \
-             once, after its filter has matched."
-        ))
-        .with_note(path))
-    }
-
-    /// The draft is at its own path, unsaved, so this source answers `true` there
-    /// and asks the backend about everything else.
-    ///
-    /// It has to answer at all: the overlay wraps a real backend and the whole
-    /// point of `Vault::rebuild` is that it asks every question of the source it
-    /// was built from. Nothing in the verify step consults existence — it wants
-    /// the draft indexed whether or not anything is on disk — so this is not on
-    /// the path that decides anything, only on the one that must not fall over.
-    async fn exists(&self, path: &str) -> Result<bool> {
-        if path == self.path {
-            return Ok(true);
-        }
-        self.inner.exists(path).await
-    }
-
-    async fn stat(&self, path: &str) -> Result<FileStat> {
-        if path != self.path {
-            return self.inner.stat(path).await;
-        }
-        // A draft has no mtime of its own, so the write time is the honest answer.
-        Ok(FileStat {
-            size: self.content.len() as u64,
-            mtime: Local::now().fixed_offset(),
-        })
-    }
-
-    async fn hash(&self, path: &str) -> Result<String> {
-        if path != self.path {
-            return self.inner.hash(path).await;
-        }
-        // Over the same text `read_note` hands back. Every other backend reaches
-        // this answer by hashing a read, so a raw hash here would make a CRLF draft
-        // disagree with the LF vault it is being verified against.
-        Ok(content_hash(&normalise_line_endings(&self.content)))
-    }
-
-    async fn ensure_dir(&self, _path: &str) -> Result<()> {
-        Err(read_only("create a directory"))
-    }
-
-    async fn delete(&self, _path: &str) -> Result<()> {
-        Err(read_only("delete a file"))
-    }
-}
-
-fn read_only(what: &str) -> BasesError {
-    BasesError::new(format!(
-        "Refusing to {what} in a verification vault: it is read-only. The note is written once, \
-         after its filter has matched."
-    ))
-    .with_construct("verification")
-}
-
 /// An epoch-millisecond instant as `Date.prototype.toISOString()` spells it.
 pub fn iso_millis(millis: i64) -> String {
     DateTime::<Utc>::from_timestamp_millis(millis)
@@ -1551,21 +1388,128 @@ mod tests {
         }
     }
 
-    /// A refused listing is an error the caller can report, not a panic that
-    /// unwinds the session worker (rmcp has no panic isolation).
+    struct CountingSource {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        files: std::collections::BTreeMap<String, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl VaultSource for CountingSource {
+        fn kind(&self) -> SourceKind {
+            SourceKind::Fs
+        }
+        async fn list(&self) -> Result<Vec<String>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.files.keys().cloned().collect())
+        }
+        async fn read_note(&self, path: &str) -> Result<String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.files[path].clone())
+        }
+        async fn read_fresh(&self, path: &str) -> Result<String> {
+            self.read_note(path).await
+        }
+        async fn exists(&self, path: &str) -> Result<bool> {
+            Ok(self.files.contains_key(path))
+        }
+        async fn write_text(&self, _path: &str, _data: &str) -> Result<()> {
+            unreachable!("verification does not write")
+        }
+        async fn stat(&self, path: &str) -> Result<FileStat> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(FileStat {
+                size: self.files[path].len() as u64,
+                mtime: chrono::Utc::now().fixed_offset(),
+            })
+        }
+        async fn hash(&self, _path: &str) -> Result<String> {
+            unreachable!("verification does not hash")
+        }
+        async fn ensure_dir(&self, _path: &str) -> Result<()> {
+            unreachable!("verification does not write")
+        }
+        async fn delete(&self, _path: &str) -> Result<()> {
+            unreachable!("verification does not write")
+        }
+    }
+
+    /// A refused listing is an error the caller can report, not a panic, and
+    /// building the verification overlay performs no backend I/O.
     #[tokio::test]
     async fn a_failed_listing_is_an_error_rather_than_a_panic() {
-        let error = vault_with_draft(
-            std::sync::Arc::new(FailingList),
-            "Draft.md",
-            "---\ntags:\n  - x\n---\n",
-        )
-        .await
-        .expect_err("a refused listing is an error");
+        let vault = Vault::new(Box::new(FailingList));
+        let error = vault
+            .load()
+            .await
+            .expect_err("a refused listing is an error");
         assert!(
             error.message().contains("listing refused"),
             "{}",
             error.message()
         );
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("Host.md".to_string(), "# host\n".to_string());
+        let vault = Vault::new(Box::new(CountingSource {
+            calls: std::sync::Arc::clone(&calls),
+            files,
+        }));
+        vault.load().await.expect("the counting vault loads");
+        calls.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let draft = vault.with_unsaved_note(
+            "Draft.md",
+            "---\ntags:\n  - x\n---\n",
+            chrono::Utc::now().fixed_offset(),
+        );
+        assert!(draft.note("Draft.md").is_some(), "the draft is indexed");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "verification performs no backend I/O"
+        );
+    }
+
+    /// Session A's edit removes the link that makes session B's draft a row. B
+    /// must not be told `verified` on the strength of the index from before it.
+    #[tokio::test]
+    async fn a_draft_is_judged_after_a_write_already_under_way() {
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let base = "filters: 'file.backlinks.length > 0'\nviews:\n  - type: table\n    name: V\n";
+        std::fs::write(dir.path().join("T.base"), base).expect("a base");
+        std::fs::write(dir.path().join("Other.md"), "[[Draft]]\n").expect("a note");
+        let resolver = Resolver::open_dir(dir.path()).await.expect("opens");
+        let propose = AddNoteOptions {
+            base: Some("T.base".to_string()),
+            path: Some("Draft.md".to_string()),
+            ..Default::default()
+        };
+        let proposal = add_note_to_base(&resolver, &propose)
+            .await
+            .expect("proposes");
+        let commit = AddNoteOptions {
+            draft_id: Some(proposal.draft_id().to_string()),
+            content: Some("# Draft\n".to_string()),
+            ..Default::default()
+        };
+
+        let writing = resolver.lock_writes().await;
+        let other_session = async {
+            resolver
+                .backend()
+                .write_text("Other.md", "no link\n")
+                .await
+                .expect("writes");
+            resolver
+                .vault()
+                .refresh_note("Other.md")
+                .await
+                .expect("reindexes");
+            drop(writing);
+        };
+        let (verdict, ()) = futures::join!(add_note_to_base(&resolver, &commit), other_session);
+        verdict.expect_err("nothing links to the draft any more");
+        assert!(!dir.path().join("Draft.md").exists());
     }
 }

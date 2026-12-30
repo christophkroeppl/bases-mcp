@@ -20,7 +20,7 @@ use serde_yaml::{Mapping, Value as Yaml};
 use crate::depth::{Depth, FILTER};
 use crate::error::{BasesError, Result};
 
-/// Sort or group direction. Anything Obsidian does not spell `DESC` is `ASC`.
+/// Sort or group direction, spelled exactly `ASC` or `DESC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Asc,
@@ -90,6 +90,9 @@ pub struct BaseView {
     pub filters: Option<FilterNode>,
     pub order: Option<Vec<String>>,
     pub group_by: Option<GroupBy>,
+    /// The groups to show, in order, as written. Rows of any other group are not
+    /// part of the view.
+    pub group_order: Option<Vec<Yaml>>,
     pub sort: Option<Vec<SortEntry>>,
     pub summaries: Option<BTreeMap<String, String>>,
     /// Every other key at the view level, preserved untouched. Includes the
@@ -120,13 +123,14 @@ const BASE_CORE_KEYS: [&str; 5] = ["filters", "formulas", "properties", "summari
 
 /// View-level keys the engine reads. Everything else lands in
 /// [`BaseView::extra`].
-const VIEW_CORE_KEYS: [&str; 8] = [
+const VIEW_CORE_KEYS: [&str; 9] = [
     "type",
     "name",
     "limit",
     "filters",
     "order",
     "groupBy",
+    "groupOrder",
     "sort",
     "summaries",
 ];
@@ -136,45 +140,62 @@ const VIEW_CORE_KEYS: [&str; 8] = [
 /// Every refusal names the path, because a base that fails to parse is a file
 /// the agent can see and cannot use, and "invalid YAML" alone does not say which.
 pub fn parse_base(path: &str, text: &str) -> Result<BaseFile> {
-    // Obsidian's own writer escapes `|` inside filter expressions, which would
-    // otherwise be read as a YAML block scalar indicator.
-    let unescaped = text.replace("\\|", "|");
-    let raw: Yaml = serde_yaml::from_str(&unescaped).map_err(|error| {
+    let raw: Yaml = serde_yaml::from_str(text).map_err(|error| {
         BasesError::new(format!("Invalid YAML in {path}: {error}")).with_note(path)
     })?;
-    let Some(root) = raw.as_mapping() else {
+    let empty_root = Mapping::new();
+    let root = if raw.is_null() {
+        &empty_root
+    } else if let Some(root) = raw.as_mapping() {
+        root
+    } else {
         return Err(
             BasesError::new(format!("A base file must be a YAML mapping: {path}")).with_note(path),
         );
     };
 
-    let Some(views_raw) = present(root, "views").and_then(Yaml::as_sequence) else {
-        return Err(
-            BasesError::new(format!("A base file must define a \"views\" list: {path}"))
-                .with_note(path),
-        );
+    let views = if !contains(root, "views") {
+        vec![default_view()]
+    } else {
+        match raw_of(root, "views").and_then(Yaml::as_sequence) {
+            Some(views_raw) if views_raw.is_empty() => vec![default_view()],
+            Some(views_raw) => views_raw
+                .iter()
+                .enumerate()
+                .map(|(index, view)| parse_view(view, index, path))
+                .collect::<Result<Vec<_>>>()?,
+            None => {
+                return Err(BasesError::new(format!(
+                    "A base file must define a \"views\" list: {path}"
+                ))
+                .with_note(path));
+            }
+        }
     };
 
-    let views = views_raw
-        .iter()
-        .enumerate()
-        .map(|(index, view)| parse_view(view, index, path))
-        .collect::<Result<Vec<_>>>()?;
-    if views.is_empty() {
-        return Err(
-            BasesError::new(format!("A base file must define at least one view: {path}"))
-                .with_note(path),
-        );
-    }
-
     Ok(BaseFile {
-        filters: normalise_filters(present(root, "filters"), path, "filters")?,
+        filters: normalise_filters_within(
+            raw_of(root, "filters"),
+            path,
+            "filters",
+            &Depth::new(),
+            FilterLevel::Top,
+        )?,
         formulas: string_map(present(root, "formulas"), "formulas", path)?,
         properties: property_configs(present(root, "properties"), path)?,
         summaries: string_map(present(root, "summaries"), "summaries", path)?,
         views,
         extra: extras(root, &BASE_CORE_KEYS),
     })
+}
+
+/// The view of a Base that declares none.
+fn default_view() -> BaseView {
+    BaseView {
+        view_type: "table".to_string(),
+        name: "View".to_string(),
+        ..BaseView::default()
+    }
 }
 
 fn parse_view(raw: &Yaml, index: usize, path: &str) -> Result<BaseView> {
@@ -195,67 +216,124 @@ fn parse_view(raw: &Yaml, index: usize, path: &str) -> Result<BaseView> {
         );
     };
 
+    let Some(name) = present(view, "name")
+        .and_then(Yaml::as_str)
+        .filter(|name| !name.is_empty())
+    else {
+        return Err(BasesError::new(format!(
+            "Missing or invalid \"name\" in view {} in {path}",
+            index + 1
+        ))
+        .with_note(path));
+    };
+
     let mut parsed = BaseView {
         view_type: view_type.to_string(),
-        name: present(view, "name")
-            .and_then(Yaml::as_str)
-            .map_or_else(|| format!("View {}", index + 1), str::to_string),
+        name: name.to_string(),
         limit: present(view, "limit").and_then(Yaml::as_f64),
-        filters: normalise_filters(
-            present(view, "filters"),
+        filters: normalise_filters_within(
+            raw_of(view, "filters"),
             path,
             &format!("views[{index}].filters"),
+            &Depth::new(),
+            FilterLevel::View,
         )?,
         order: None,
         group_by: None,
+        group_order: None,
         sort: None,
         summaries: None,
         extra: extras(view, &VIEW_CORE_KEYS),
     };
 
-    if let Some(order) = present(view, "order").and_then(Yaml::as_sequence) {
-        parsed.order = Some(
-            order
-                .iter()
-                .filter_map(Yaml::as_str)
-                .map(str::to_string)
-                .collect(),
-        );
+    if let Some(raw_order) = raw_of(view, "order") {
+        let Some(order) = raw_order.as_sequence() else {
+            return Err(
+                BasesError::new(format!("views[{index}].order must be a list in {path}"))
+                    .with_note(path),
+            );
+        };
+        let mut columns = Vec::with_capacity(order.len());
+        for column in order {
+            let Some(column) = column.as_str() else {
+                return Err(BasesError::new(format!(
+                    "views[{index}].order must contain only strings in {path}"
+                ))
+                .with_note(path));
+            };
+            columns.push(column.to_string());
+        }
+        parsed.order = Some(columns);
     }
 
-    if let Some(group) = present(view, "groupBy").and_then(Yaml::as_mapping)
-        && let Some(property) = present(group, "property").and_then(Yaml::as_str)
+    if let Some(raw_group) = raw_of(view, "groupBy") {
+        let Some(group) = raw_group.as_mapping() else {
+            return Err(BasesError::new(format!(
+                "views[{index}].groupBy must be a mapping in {path}"
+            ))
+            .with_note(path));
+        };
+        if !contains(group, "property") || !contains(group, "direction") {
+            return Err(BasesError::new(format!(
+                "views[{index}].groupBy must contain \"property\" and \"direction\" in {path}"
+            ))
+            .with_note(path));
+        }
+        let property = present(group, "property")
+            .and_then(Yaml::as_str)
+            .filter(|property| !property.is_empty());
+        if let (Some(property), Some(direction)) =
+            (property, strict_direction(present(group, "direction")))
+        {
+            parsed.group_by = Some(GroupBy {
+                property: property.to_string(),
+                direction,
+            });
+        }
+    }
+
+    if parsed.group_by.is_some()
+        && let Some(keys) = raw_of(view, "groupOrder").and_then(Yaml::as_sequence)
     {
-        parsed.group_by = Some(GroupBy {
-            property: property.to_string(),
-            direction: read_direction(present(group, "direction")),
-        });
+        parsed.group_order = Some(keys.clone());
     }
 
     if let Some(entries) = present(view, "sort").and_then(Yaml::as_sequence) {
-        parsed.sort = Some(
-            entries
-                .iter()
-                .filter_map(Yaml::as_mapping)
-                .filter_map(|entry| {
-                    // Obsidian 1.9 wrote `column:`; it is `property:` now. Both
-                    // occur in the wild -- TaskNotes still emits `column:` -- so
-                    // accept either.
-                    let property =
-                        present(entry, "property").or_else(|| present(entry, "column"))?;
-                    let property = property.as_str()?;
-                    Some(SortEntry {
-                        property: property.to_string(),
-                        direction: read_direction(present(entry, "direction")),
-                    })
-                })
-                .collect(),
-        );
+        let mut sort = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.is_null() {
+                return Err(BasesError::new(format!(
+                    "views[{index}].sort must not contain null in {path}"
+                ))
+                .with_note(path));
+            }
+            let Some(entry_map) = entry.as_mapping() else {
+                continue;
+            };
+            let candidate = match raw_of(entry_map, "column") {
+                Some(column) if js_truthy(column) => Some(column),
+                _ => raw_of(entry_map, "property"),
+            };
+            let Some(property) = candidate
+                .and_then(Yaml::as_str)
+                .filter(|property| !property.is_empty())
+            else {
+                continue;
+            };
+            let Some(direction) = strict_direction(raw_of(entry_map, "direction")) else {
+                continue;
+            };
+            sort.push(SortEntry {
+                property: property.to_string(),
+                direction,
+            });
+        }
+        parsed.sort = Some(sort);
     }
 
-    if present(view, "summaries").is_some() {
+    if let Some(raw_summaries) = raw_of(view, "summaries") {
         parsed.summaries = Some(string_map(
-            present(view, "summaries"),
+            Some(raw_summaries),
             &format!("views[{index}].summaries"),
             path,
         )?);
@@ -264,19 +342,30 @@ fn parse_view(raw: &Yaml, index: usize, path: &str) -> Result<BaseView> {
     Ok(parsed)
 }
 
-/// Anything that is not `DESC` sorts ascending, which is what Obsidian does with
-/// a missing or misspelled direction.
-fn read_direction(value: Option<&Yaml>) -> Direction {
+/// Exactly `ASC` or `DESC`. Obsidian ignores an entry with anything else, a
+/// lowercase `desc` included, rather than reading it as ascending.
+fn strict_direction(value: Option<&Yaml>) -> Option<Direction> {
     match value.and_then(Yaml::as_str) {
-        Some(text) if text.eq_ignore_ascii_case("DESC") => Direction::Desc,
-        _ => Direction::Asc,
+        Some("ASC") => Some(Direction::Asc),
+        Some("DESC") => Some(Direction::Desc),
+        _ => None,
     }
 }
 
-/// A mapping of strings, with non-string values dropped rather than refused.
-///
-/// Refusing would break a base Obsidian opens happily, and a non-string formula
-/// has no meaning we could report usefully.
+/// JavaScript truthiness, which decides whether the old `column:` spelling wins
+/// over `property:`.
+fn js_truthy(value: &Yaml) -> bool {
+    match value {
+        Yaml::Null => false,
+        Yaml::Bool(flag) => *flag,
+        Yaml::Number(number) => number.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
+        Yaml::String(text) => !text.is_empty(),
+        _ => true,
+    }
+}
+
+/// A mapping of strings. A value that is not one is refused, as Obsidian refuses
+/// the file: dropping it would answer without a formula the author wrote.
 fn string_map(value: Option<&Yaml>, what: &str, path: &str) -> Result<BTreeMap<String, String>> {
     let Some(raw) = value else {
         return Ok(BTreeMap::new());
@@ -284,17 +373,24 @@ fn string_map(value: Option<&Yaml>, what: &str, path: &str) -> Result<BTreeMap<S
     let Some(entries) = raw.as_mapping() else {
         return Err(BasesError::new(format!("{what} must be a mapping in {path}")).with_note(path));
     };
-    Ok(entries
-        .iter()
-        .filter_map(|(key, value)| Some((yaml_key(key), value.as_str()?.to_string())))
-        .collect())
+    let mut out = BTreeMap::new();
+    for (key, value) in entries {
+        let Some(text) = value.as_str() else {
+            return Err(BasesError::new(format!(
+                "{what} entry \"{}\" must be a string in {path}",
+                yaml_key(key)
+            ))
+            .with_note(path));
+        };
+        out.insert(yaml_key(key), text.to_string());
+    }
+    Ok(out)
 }
 
 /// The display config for each Property ID.
 ///
-/// A value that is not a mapping is skipped: `properties: {note.x: null}` says
-/// nothing about how to display `note.x`, and refusing the file over it would
-/// lose the views that are perfectly readable.
+/// A null entry says nothing about how to display its property and is skipped. Any
+/// other scalar is refused, and a list has no `displayName` to read.
 fn property_configs(value: Option<&Yaml>, path: &str) -> Result<BTreeMap<String, PropertyConfig>> {
     let Some(raw) = value else {
         return Ok(BTreeMap::new());
@@ -304,20 +400,31 @@ fn property_configs(value: Option<&Yaml>, path: &str) -> Result<BTreeMap<String,
             BasesError::new(format!("properties must be a mapping in {path}")).with_note(path),
         );
     };
-    Ok(entries
-        .iter()
-        .filter_map(|(key, value)| {
-            let fields = value.as_mapping()?;
-            let mut config = PropertyConfig {
-                display_name: present(fields, "displayName")
-                    .and_then(Yaml::as_str)
-                    .map(str::to_string),
-                extra: Mapping::new(),
-            };
-            config.extra = extras(fields, &["displayName"]);
-            Some((yaml_key(key), config))
-        })
-        .collect())
+    let mut out = BTreeMap::new();
+    for (key, value) in entries {
+        if value.is_null() {
+            continue;
+        }
+        if value.is_sequence() {
+            out.insert(yaml_key(key), PropertyConfig::default());
+            continue;
+        }
+        let Some(fields) = value.as_mapping() else {
+            return Err(BasesError::new(format!(
+                "properties entry \"{}\" must be a mapping in {path}",
+                yaml_key(key)
+            ))
+            .with_note(path));
+        };
+        let config = PropertyConfig {
+            display_name: present(fields, "displayName")
+                .and_then(Yaml::as_str)
+                .map(str::to_string),
+            extra: extras(fields, &["displayName"]),
+        };
+        out.insert(yaml_key(key), config);
+    }
+    Ok(out)
 }
 
 /// Validate a filter node.
@@ -330,7 +437,16 @@ pub fn normalise_filters(
     path: &str,
     where_: &str,
 ) -> Result<Option<FilterNode>> {
-    normalise_filters_within(value, path, where_, &Depth::new())
+    normalise_filters_within(value, path, where_, &Depth::new(), FilterLevel::Top)
+}
+
+/// Where a filter stands, because Obsidian is laxer at the top: a falsy global
+/// filter is no filter, while the same value in a view or a group is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterLevel {
+    Top,
+    View,
+    Child,
 }
 
 /// The walk itself, against a budget the caller holds.
@@ -346,12 +462,29 @@ fn normalise_filters_within(
     path: &str,
     where_: &str,
     depth: &Depth,
+    level: FilterLevel,
 ) -> Result<Option<FilterNode>> {
     let _level = depth.enter(FILTER)?;
     let Some(raw) = value else { return Ok(None) };
 
+    if raw.is_null() {
+        if level == FilterLevel::Top {
+            return Ok(None);
+        }
+        return Err(
+            BasesError::new(format!("Invalid filter at {where_} in {path}")).with_note(path),
+        );
+    }
     if let Some(expression) = raw.as_str() {
+        if expression.is_empty() && level == FilterLevel::Top {
+            return Ok(None);
+        }
         return Ok(Some(FilterNode::Expression(expression.to_string())));
+    }
+    if level == FilterLevel::Top
+        && (raw.as_bool() == Some(false) || raw.as_f64().is_some_and(|number| number == 0.0))
+    {
+        return Ok(None);
     }
     if raw.is_sequence() {
         // A bare YAML list under `filters:` is invalid in Obsidian.
@@ -384,9 +517,16 @@ fn normalise_filters_within(
         };
         return Err(BasesError::new(refusal).with_note(path));
     };
+    if entries.len() != 1 {
+        return Err(BasesError::new(format!(
+            "\"filters\" may only have one of an \"and\", \"or\", or \"not\" keys. \
+             (at {where_} in {path})"
+        ))
+        .with_note(path));
+    }
 
     let children = normalise_list(
-        present(entries, group.key()),
+        raw_of(entries, group.key()),
         path,
         &format!("{where_}.{}", group.key()),
         depth,
@@ -422,26 +562,24 @@ impl FilterGroup {
     }
 }
 
-/// A group's operands. `not:` accepts a single scalar as well as a list.
 fn normalise_list(
     value: Option<&Yaml>,
     path: &str,
     where_: &str,
     depth: &Depth,
 ) -> Result<Vec<FilterNode>> {
-    if let Some(expression) = value.and_then(Yaml::as_str) {
-        return Ok(vec![FilterNode::Expression(expression.to_string())]);
-    }
     let Some(items) = value.and_then(Yaml::as_sequence) else {
         return Err(BasesError::new(format!(
             "Filter group \"{where_}\" in {path} must be a list"
         ))
         .with_note(path));
     };
-    items
-        .iter()
-        .filter_map(|item| normalise_filters_within(Some(item), path, where_, depth).transpose())
-        .collect::<Result<Vec<_>>>()
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let child = normalise_filters_within(Some(item), path, where_, depth, FilterLevel::Child)?;
+        out.push(child.expect("a child filter is never absent"));
+    }
+    Ok(out)
 }
 
 /// Select a view by name; falls back to the first view, as Obsidian does.
@@ -478,6 +616,11 @@ fn present<'a>(entries: &'a Mapping, key: &str) -> Option<&'a Yaml> {
     entries
         .get(Yaml::String(key.to_string()))
         .filter(|value| !value.is_null())
+}
+
+/// The entry as written, for the keys where an explicit null is an error.
+fn raw_of<'a>(entries: &'a Mapping, key: &str) -> Option<&'a Yaml> {
+    entries.get(Yaml::String(key.to_string()))
 }
 
 fn contains(entries: &Mapping, key: &str) -> bool {

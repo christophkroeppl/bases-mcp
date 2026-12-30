@@ -22,12 +22,13 @@
 //!   * List values are joined with ", " and tags keep their leading `#`.
 //!   * Cells are centred with padding, which `flat` must keep for parity.
 
-use std::collections::BTreeSet;
-
 use crate::base::{BaseFile, BaseView, QueryResult, ResolvedRow, canonical};
-use crate::error::{BasesError, Result};
+use crate::error::Result;
 use crate::labels::display_name_for;
-use crate::value::{BasesDate, BasesValue, format_number};
+use crate::render::summary::{
+    PreparedSummaries, cells as summary_cells, prepare as prepare_summaries,
+};
+use crate::value::{BasesValue, FileValue};
 
 /// A rendered column: the Property ID its rows are keyed by, and its header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,10 +91,37 @@ fn view_order(view: &BaseView) -> Vec<String> {
     }
 }
 
+/// Render without a vault: summaries evaluate, but nothing in them resolves,
+/// because there is no vault to resolve through. See [`render_markdown_in`].
 pub fn render_markdown(
     base: &BaseFile,
     result: &QueryResult,
     style: RenderStyle,
+) -> Result<String> {
+    render_markdown_with(base, result, style, None)
+}
+
+/// Render with a vault file supplying link resolution for summaries.
+///
+/// A summary is an expression, and an expression comparing links has to
+/// resolve them through the vault the rows came from; `file` is that vault's
+/// handle on the Base being rendered. The flat style never evaluates
+/// summaries, so it ignores `file` entirely.
+pub fn render_markdown_in(
+    base: &BaseFile,
+    result: &QueryResult,
+    style: RenderStyle,
+    file: &FileValue,
+) -> Result<String> {
+    render_markdown_with(base, result, style, Some(file))
+}
+
+/// The shared body of both entry points, with the vault file optional.
+fn render_markdown_with(
+    base: &BaseFile,
+    result: &QueryResult,
+    style: RenderStyle,
+    file: Option<&FileValue>,
 ) -> Result<String> {
     if style == RenderStyle::Flat {
         let columns = render_columns(base, &result.view);
@@ -102,7 +130,7 @@ pub fn render_markdown(
     if renders_as_list(&result.view) {
         return Ok(render_as_list(base, result));
     }
-    render_as_table(base, result)
+    render_as_table(base, result, file)
 }
 
 /// The columns a view renders, as Property IDs paired with their headers.
@@ -121,9 +149,7 @@ pub fn render_columns(base: &BaseFile, view: &BaseView) -> Vec<RenderColumn> {
 
 /// The value a row holds for a Property ID, or `None` when it holds none.
 ///
-/// Absent and `null` are the same thing to a CELL -- both render blank, exactly
-/// as they do in Obsidian -- but they are not the same thing to a summary, which
-/// counts a column's blanks, so the difference is kept rather than flattened.
+/// Absent and `null` are the same thing: both render blank, as they do in Obsidian.
 fn cell_value<'a>(row: &'a ResolvedRow, id: &str) -> Option<&'a BasesValue> {
     row.values
         .get(id)
@@ -318,31 +344,63 @@ fn is_east_asian_wide(code: u32) -> bool {
 }
 
 /// A table view, keeping its group headers and its summaries footer.
-fn render_as_table(base: &BaseFile, result: &QueryResult) -> Result<String> {
+fn render_as_table(
+    base: &BaseFile,
+    result: &QueryResult,
+    file: Option<&FileValue>,
+) -> Result<String> {
     let columns = render_columns(base, &result.view);
+    // Parsed once for the whole render, then evaluated per table: a grouped
+    // view summarises group by group, and neither the parsing nor the clock
+    // may be redone for each group.
+    let prepared = prepare_summaries(base, &result.view, &columns, file, &result.clock)?;
 
-    if let Some(groups) = &result.groups {
+    // A grouped view with no rows has no groups, and still has columns: it falls
+    // through to the empty table an ungrouped view gets rather than to nothing.
+    if let Some(groups) = result.groups.as_ref().filter(|groups| !groups.is_empty()) {
         let mut out = String::new();
         for group in groups {
             out.push_str(&format!("**{}**\n\n", group.key));
-            out.push_str(&table_for(&columns, &group.rows, TableAlign::Left, None));
+            // Summarised per group, which is what Obsidian's own table shows.
+            out.push_str(&table_with_footer(
+                &columns,
+                prepared.as_ref(),
+                &group.rows,
+            )?);
             out.push_str("\n\n");
         }
         return Ok(one_trailing_newline(&out));
     }
+    table_with_footer(&columns, prepared.as_ref(), &result.rows)
+}
 
+/// A left-aligned table, and its summaries footer when the view has one.
+fn table_with_footer(
+    columns: &[RenderColumn],
+    prepared: Option<&PreparedSummaries>,
+    rows: &[ResolvedRow],
+) -> Result<String> {
     // Measure the summaries footer together with the rows, so the footer lines up
     // under the table instead of being squeezed to its own narrower widths.
-    let cells = summary_cells(&columns, &result.view, &result.rows)?;
-    let widths = column_widths(&columns, &result.rows, cells.as_deref().unwrap_or(&[]));
+    let cells = prepared
+        .map(|prepared| {
+            summary_cells(prepared, columns, rows).map(|cells| {
+                cells
+                    .into_iter()
+                    .map(|cell| escape_cell(&cell))
+                    .collect::<Vec<String>>()
+            })
+        })
+        .transpose()?;
+    let widths = column_widths(columns, rows, cells.as_deref().unwrap_or(&[]));
 
-    let table = table_for(&columns, &result.rows, TableAlign::Left, Some(&widths));
+    let table = table_for(columns, rows, TableAlign::Left, Some(&widths));
     let Some(cells) = cells else {
         return Ok(table);
     };
     Ok(format!(
         "{table}\n\n{}",
-        summary_table(&columns, &cells, &widths)
+        summary_table(columns, &cells, &widths)
     ))
 }
 
@@ -408,42 +466,6 @@ fn one_trailing_newline(text: &str) -> String {
     format!("{}\n", text.trim_end_matches('\n'))
 }
 
-/// The summarised value for each column, or `""` for a column the view does not
-/// summarise.
-///
-/// Returned as cells rather than a rendered table so the caller can measure them
-/// into the column widths first.
-fn summary_cells(
-    columns: &[RenderColumn],
-    view: &BaseView,
-    rows: &[ResolvedRow],
-) -> Result<Option<Vec<String>>> {
-    let Some(summaries) = &view.summaries else {
-        return Ok(None);
-    };
-    let cells = columns
-        .iter()
-        .map(|column| {
-            // Keyed on the canonical ID, so a view may summarise `status` or
-            // `note.status` and mean the same column. A summary for a column the
-            // view does not render is inert config, not an error.
-            let found = summaries
-                .iter()
-                .find(|(id, _)| canonical(id) == column.id)
-                .map(|(_, spec)| spec.as_str());
-            let Some(spec) = found else {
-                return Ok(String::new());
-            };
-            let values: Vec<&BasesValue> = rows
-                .iter()
-                .filter_map(|row| cell_value(row, &column.id))
-                .collect();
-            summarise(spec, &values).map(|cell| escape_cell(&cell))
-        })
-        .collect::<Result<Vec<String>>>()?;
-    Ok(Some(cells))
-}
-
 /// The footer: a one-row table reusing the main table's column widths.
 fn summary_table(columns: &[RenderColumn], cells: &[String], widths: &[usize]) -> String {
     let labels: Vec<String> = columns
@@ -456,177 +478,4 @@ fn summary_table(columns: &[RenderColumn], cells: &[String], widths: &[usize]) -
         table_line(columns, &pad_cells(cells, widths, TableAlign::Left)),
     ]
     .join("\n")
-}
-
-/// Reduce a column's values to its summary cell.
-///
-/// `values` has already had the absent and `null` cells removed, so `Count` and
-/// `Empty` both count over what is here rather than over every row.
-fn summarise(spec: &str, values: &[&BasesValue]) -> Result<String> {
-    let mut numbers: Vec<f64> = Vec::new();
-    let mut unique: BTreeSet<String> = BTreeSet::new();
-    let mut filled = 0usize;
-    let mut checked = 0usize;
-    let mut unchecked = 0usize;
-
-    for value in values {
-        // An empty string is skipped for every count but `Count`: it IS a value
-        // the row holds, it just holds nothing.
-        if matches!(value, BasesValue::String(text) if text.is_empty()) {
-            continue;
-        }
-        filled += 1;
-        if let BasesValue::Bool(is_checked) = value {
-            if *is_checked {
-                checked += 1;
-            } else {
-                unchecked += 1;
-            }
-        }
-        if let Some(number) = numeric(value) {
-            numbers.push(number);
-        }
-        unique.insert(value.to_display_string());
-    }
-
-    Ok(match spec {
-        // The six numeric summaries read the same numeric view of the column, and
-        // an empty column has nothing to reduce.
-        "Average" => reduce_numbers(&numbers, |column| sum(column) / column.len() as f64),
-        "Sum" => reduce_numbers(&numbers, sum),
-        "Min" => reduce_numbers(&numbers, min_of),
-        "Max" => reduce_numbers(&numbers, max_of),
-        // Range over a date column is blank, not a millisecond span. A date
-        // renders as text, `Number()` of that text is `NaN`, so there is nothing
-        // to take the difference of -- and the TypeScript, which has a date branch
-        // here, never reaches it: its own empty-column guard fires first.
-        "Range" => reduce_numbers(&numbers, |column| max_of(column) - min_of(column)),
-        "Median" => reduce_numbers(&numbers, median),
-        // A single point has no spread, so a one-row column reports nothing.
-        "Stddev" if numbers.len() < 2 => String::new(),
-        "Stddev" => reduce_numbers(&numbers, stddev),
-        "Unique" => unique.len().to_string(),
-        "Filled" => filled.to_string(),
-        "Empty" => (values.len() - filled).to_string(),
-        "Checked" => checked.to_string(),
-        "Unchecked" => unchecked.to_string(),
-        "Count" => values.len().to_string(),
-        "Earliest" => boundary_time(values, f64::min),
-        "Latest" => boundary_time(values, f64::max),
-        // A custom summary expression over `values` is not supported yet.
-        _ => {
-            return Err(BasesError::new(format!(
-                "Custom summary \"{spec}\" is not implemented; use a built-in summary name \
-(Average, Min, Max, Sum, Range, Median, Stddev, Unique, Filled, Empty, Checked, Unchecked, \
-Count, Earliest, Latest)."
-            ))
-            .with_construct(spec));
-        }
-    })
-}
-
-/// Reduce a column's numbers to a summary cell, or `""` for an empty column.
-fn reduce_numbers(numbers: &[f64], reduce: impl Fn(&[f64]) -> f64) -> String {
-    if numbers.is_empty() {
-        return String::new();
-    }
-    rounded(reduce(numbers))
-}
-
-/// The earliest or latest date in a column, as a bare `YYYY-MM-DD`.
-///
-/// Both are documented as date summaries, and both are overloaded onto whatever
-/// orderable values are present. A date-only summary keeps no time component
-/// because a summary of timestamps is unreadable at a glance.
-fn boundary_time(values: &[&BasesValue], pick: fn(f64, f64) -> f64) -> String {
-    let times: Vec<f64> = values
-        .iter()
-        .filter_map(|value| epoch_millis(value))
-        .collect();
-    let Some(first) = times.first() else {
-        return String::new();
-    };
-    let picked = times.iter().copied().fold(*first, pick);
-    let date = BasesDate::from_millis(picked as i64);
-    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
-}
-
-/// The epoch milliseconds of a date or a duration, and `None` for anything else.
-fn epoch_millis(value: &BasesValue) -> Option<f64> {
-    match value {
-        BasesValue::Date(date) => Some(date.millis() as f64),
-        BasesValue::Duration(duration) => Some(duration.millis as f64),
-        _ => None,
-    }
-}
-
-/// The number a value contributes to a numeric summary, or `None` when it is
-/// not one.
-///
-/// A string that spells a number counts, because a frontmatter `priority: "2"`
-/// and `priority: 2` have to summarise identically.
-fn numeric(value: &BasesValue) -> Option<f64> {
-    if let BasesValue::Number(number) = value {
-        return Some(*number);
-    }
-    js_number(&value.to_display_string())
-}
-
-/// `Number(text)` as JavaScript defines it.
-///
-/// Whitespace is trimmed and an empty string is zero, because that is what a
-/// cell holding an empty list contributes; anything unparseable is `None`,
-/// which the caller treats exactly as `NaN` was.
-fn js_number(text: &str) -> Option<f64> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Some(0.0);
-    }
-    trimmed
-        .parse::<f64>()
-        .ok()
-        .filter(|number| !number.is_nan())
-}
-
-/// Format a summary number, or `""` when there was nothing to summarise.
-fn rounded(number: f64) -> String {
-    format_number(round3(number))
-}
-
-fn sum(numbers: &[f64]) -> f64 {
-    numbers.iter().sum()
-}
-
-fn min_of(numbers: &[f64]) -> f64 {
-    numbers.iter().copied().fold(f64::INFINITY, f64::min)
-}
-
-fn max_of(numbers: &[f64]) -> f64 {
-    numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-}
-
-fn median(numbers: &[f64]) -> f64 {
-    let mut sorted = numbers.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mid = sorted.len() / 2;
-    if sorted.len() % 2 == 1 {
-        return sorted[mid];
-    }
-    (sorted[mid - 1] + sorted[mid]) / 2.0
-}
-
-/// The POPULATION standard deviation, which is what Obsidian reports.
-///
-/// A sample deviation would make a one-row column read as zero rather than as
-/// having nothing to measure.
-fn stddev(numbers: &[f64]) -> f64 {
-    let mean = sum(numbers) / numbers.len() as f64;
-    let squared: f64 = numbers.iter().map(|value| (value - mean).powi(2)).sum();
-    (squared / numbers.len() as f64).sqrt()
-}
-
-/// Round to three decimal places, as JavaScript's `Math.round(x * 1000) / 1000`
-/// does -- that is, halves go UP, not away from zero.
-fn round3(number: f64) -> f64 {
-    ((number * 1000.0) + 0.5).floor() / 1000.0
 }

@@ -15,7 +15,9 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, Offset, TimeZone};
+
+use crate::lexer::RegexLiteral;
 
 /// An instant, kept with its offset so `file.mtime` round-trips the way it was
 /// read rather than being silently normalised to UTC.
@@ -79,22 +81,77 @@ impl BasesDate {
         }
     }
 
+    /// The instant `millis` names, read in LOCAL time.
+    ///
+    /// What `date(<number>)` means: Obsidian's date is a JavaScript `Date`,
+    /// which has no frame of its own and answers `.hour` in the host's.
+    pub fn local_from_millis(millis: i64) -> Option<Self> {
+        DateTime::from_timestamp_millis(millis)
+            .map(|at| Self::new(at.with_timezone(&Local).fixed_offset(), false))
+    }
+
     pub fn millis(&self) -> i64 {
         self.at.timestamp_millis()
     }
 
-    /// The same value moved by `millis`, keeping its offset and its day flag.
+    /// The same value moved by `millis` of wall clock, keeping its day flag.
     ///
     /// [`Self::from_millis`] cannot do this: it rebuilds from a timestamp, and
     /// `DateTime::from_timestamp_millis` is always UTC, so a local date shifts
     /// into another frame and `today() + "1d"` stays "today" for part of every
-    /// day outside UTC. Adding to `at` keeps the offset the backend reported.
-    pub fn shifted_by_millis(&self, millis: i64) -> Self {
-        Self {
-            at: self.at + chrono::Duration::milliseconds(millis),
-            date_only: self.date_only,
-        }
+    /// day outside UTC. Moving the wall clock keeps the frame the backend
+    /// reported. Hours move it too, not only days: measured on 1.16.2, 01:30 plus
+    /// "2h" is 03:30 on the days the clocks change in either direction.
+    ///
+    /// `None` when the result is outside the representable range.
+    pub fn shifted_by_millis(&self, millis: i64) -> Option<Self> {
+        let span = chrono::Duration::try_milliseconds(millis)?;
+        self.at_wall_clock(self.at.naive_local().checked_add_signed(span)?)
     }
+
+    /// The same instant as a datetime, so it displays its time of day.
+    pub fn with_time_of_day(self) -> Self {
+        Self::new(self.at, false)
+    }
+
+    /// This value with its wall clock replaced, in the same frame.
+    ///
+    /// A local value has its offset looked up again, because the new day may
+    /// sit on the other side of a clock change: reusing January's offset in July
+    /// would name an instant an hour away from the July date beside it.
+    pub fn at_wall_clock(&self, wall: NaiveDateTime) -> Option<Self> {
+        let at = if self.is_local() {
+            local_datetime(&wall)?
+        } else {
+            self.at.offset().from_local_datetime(&wall).single()?
+        };
+        Some(Self::new(at, self.date_only))
+    }
+
+    fn is_local(&self) -> bool {
+        Local.offset_from_utc_datetime(&self.at.naive_utc()).fix() == *self.at.offset()
+    }
+}
+
+const DAY_MILLIS: i64 = 86_400_000;
+
+/// A local wall-clock time as an instant, total over clock changes.
+///
+/// A repeated hour takes the FIRST occurrence and a skipped one moves forward
+/// by the size of the gap, which are JavaScript's rules and so Obsidian's.
+/// Refusing either would turn a real date in a note into a string.
+pub fn local_datetime(wall: &NaiveDateTime) -> Option<DateTime<FixedOffset>> {
+    if let Some(at) = Local.from_local_datetime(wall).earliest() {
+        return Some(at.fixed_offset());
+    }
+    let before_gap = wall.checked_sub_signed(chrono::Duration::hours(24))?;
+    let offset = Local
+        .from_local_datetime(&before_gap)
+        .earliest()?
+        .offset()
+        .fix();
+    let at = offset.from_local_datetime(wall).single()?;
+    Some(at.with_timezone(&Local).fixed_offset())
 }
 
 /// Equality and ordering are over the INSTANT alone. Two dates with one instant
@@ -156,18 +213,44 @@ impl fmt::Display for BasesDate {
 /// Both `.days` and `number()` are supported, so `((number(date(due)) -
 /// number(today())) / 86400000).floor()` and `(now() - file.mtime).days` both
 /// work. See the module docs of `lib.rs` and `docs/divergences.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Duration {
+    /// The fixed span, whole days included.
     pub millis: i64,
+    /// The part of `millis` that was given in hours or smaller units.
+    ///
+    /// Obsidian keeps the two apart, and it shows: a day plus "1d" is a day, and
+    /// a day plus "24h" is a datetime at midnight.
+    pub clock_millis: i64,
     /// Calendar months, kept separately because a month is not a fixed span.
     pub months: i64,
     /// Calendar years, likewise.
     pub years: i64,
 }
 
+/// By length alone: "24h" and "1d" are equal however differently they move a day.
+impl PartialEq for Duration {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Duration {}
+impl PartialOrd for Duration {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Duration {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |d: &Self| (d.millis, d.months, d.years);
+        key(self).cmp(&key(other))
+    }
+}
+
 impl Duration {
     pub const ZERO: Duration = Duration {
         millis: 0,
+        clock_millis: 0,
         months: 0,
         years: 0,
     };
@@ -175,6 +258,7 @@ impl Duration {
     pub fn from_millis(millis: i64) -> Self {
         Self {
             millis,
+            clock_millis: millis,
             months: 0,
             years: 0,
         }
@@ -199,26 +283,45 @@ impl Duration {
 
 impl fmt::Display for Duration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let abs = self.millis.abs();
-        if abs == 0 {
-            return write!(f, "0 seconds");
-        }
-        let (n, unit) = if abs % 86_400_000 == 0 {
-            (abs / 86_400_000, "day")
-        } else if abs % 3_600_000 == 0 {
-            (abs / 3_600_000, "hour")
-        } else if abs % 60_000 == 0 {
-            (abs / 60_000, "minute")
-        } else if abs % 1_000 == 0 {
-            (abs / 1_000, "second")
+        // Moment's `humanize`, which is what Obsidian renders: rounded to one
+        // unit, unsigned, and switching unit at Moment's own thresholds.
+        // Measured on 1.16.2: "36h" is `2 days`, "-3d" is `3 days` and a zero
+        // span is `a few seconds`. See `docs/divergences.md`.
+        const DAYS_PER_MONTH: f64 = 146_097.0 / 4_800.0;
+        let own_days = self.millis as f64 / DAY_MILLIS as f64;
+        let own_months = self.months as f64 + self.years as f64 * 12.0;
+        let days = (own_days + own_months * DAYS_PER_MONTH).abs();
+        let months = (own_months + own_days / DAYS_PER_MONTH).abs();
+
+        let round = |n: f64| n.round() as i64;
+        let (seconds, minutes, hours) = (
+            round(days * 86_400.0),
+            round(days * 1_440.0),
+            round(days * 24.0),
+        );
+        let (days, whole_months, years) = (round(days), round(months), round(months / 12.0));
+        if seconds < 45 {
+            f.write_str("a few seconds")
+        } else if minutes <= 1 {
+            f.write_str("a minute")
+        } else if minutes < 45 {
+            write!(f, "{minutes} minutes")
+        } else if hours <= 1 {
+            f.write_str("an hour")
+        } else if hours < 22 {
+            write!(f, "{hours} hours")
+        } else if days <= 1 {
+            f.write_str("a day")
+        } else if days < 26 {
+            write!(f, "{days} days")
+        } else if whole_months <= 1 {
+            f.write_str("a month")
+        } else if whole_months < 11 {
+            write!(f, "{whole_months} months")
+        } else if years <= 1 {
+            f.write_str("a year")
         } else {
-            (abs, "millisecond")
-        };
-        let plural = if n == 1 { "" } else { "s" };
-        if self.millis < 0 {
-            write!(f, "-{n} {unit}{plural}")
-        } else {
-            write!(f, "{n} {unit}{plural}")
+            write!(f, "{years} years")
         }
     }
 }
@@ -246,6 +349,10 @@ pub enum BasesValue {
     Tag(String),
     Date(BasesDate),
     Duration(Duration),
+    /// A regular-expression literal, which `matches`, `replace` and `split`
+    /// take. A type of its own rather than its source text: as a string,
+    /// `replace(/a.c/, "x")` would look for the three characters `a.c`.
+    Regex(RegexLiteral),
     List(Vec<BasesValue>),
     /// A link to another note.
     ///
@@ -380,6 +487,23 @@ pub fn strip_extension(path: &str) -> String {
     }
 }
 
+/// A path without the `.md` a link may leave out, in any case.
+///
+/// `.md` and nothing else: `[[Foo.base]]` and `[[Foo.pdf]]` name other files, so
+/// they must not reach `Foo.md`, and the note `v1.2.md` is linked as `[[v1.2]]`,
+/// where the `.2` is part of its name. Measured on 1.16.2.
+pub fn strip_note_extension(path: &str) -> &str {
+    match path.rfind('.') {
+        Some(i) if i > 0 && path[i..].eq_ignore_ascii_case(".md") => &path[..i],
+        _ => path,
+    }
+}
+
+/// How much text a nested value may build, every level counted, before it is
+/// written plainly instead.
+/// See [`BasesValue::nested_text`].
+const NESTED_TEXT_LIMIT: usize = 64 * 1024;
+
 impl BasesValue {
     /// Obsidian's truthiness: an empty list is falsy, a zero is truthy, and
     /// `""` is truthy. Only the empty list and null are falsy among the
@@ -439,9 +563,10 @@ impl BasesValue {
             BasesValue::Tag(s) => s.clone(),
             BasesValue::Date(d) => d.to_string(),
             BasesValue::Duration(d) => d.to_string(),
-            BasesValue::List(items) => items
+            BasesValue::Regex(r) => format!("/{}/{}", r.body, r.flags),
+            BasesValue::List(items) if !self.holds_map() => items
                 .iter()
-                .map(|i| i.to_display_string())
+                .map(BasesValue::element_text)
                 .collect::<Vec<_>>()
                 .join(", "),
             BasesValue::Link {
@@ -452,11 +577,82 @@ impl BasesValue {
             },
             BasesValue::Url { text } => text.clone(),
             BasesValue::File(f) => f.path.clone(),
-            BasesValue::Namespace(map) => map
+            BasesValue::List(_) | BasesValue::Namespace(_) => self
+                .nested_text(&mut { NESTED_TEXT_LIMIT })
+                .unwrap_or_else(|| self.plain_nested_text()),
+        }
+    }
+
+    fn holds_map(&self) -> bool {
+        match self {
+            BasesValue::Namespace(_) => true,
+            BasesValue::List(items) => items.iter().any(BasesValue::holds_map),
+            _ => false,
+        }
+    }
+
+    /// The text of a map, or of a list that holds one, as Obsidian writes it.
+    ///
+    /// JSON, but of each value's TEXT: `{a: 2}` reads `{"a":"2"}`, and a map inside
+    /// a map is a string of JSON inside the JSON. Every level escapes the quotes of
+    /// the level below again, so the text doubles per level, and a note of a few
+    /// hundred bytes could ask for more memory than there is. `budget` is what may
+    /// still be built, over the whole value and not per map; `None` is past it.
+    fn nested_text(&self, budget: &mut usize) -> Option<String> {
+        let text = match self {
+            BasesValue::List(items) => items
                 .iter()
-                .map(|(k, v)| format!("{k}: {}", v.to_display_string()))
+                .map(|item| item.nested_text(budget))
+                .collect::<Option<Vec<_>>>()?
+                .join(", "),
+            BasesValue::Namespace(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| Some((k.clone(), v.nested_text(budget)?.into())))
+                    .collect::<Option<_>>()?,
+            )
+            .to_string(),
+            scalar => scalar.element_text(),
+        };
+        *budget = budget.checked_sub(text.len())?;
+        Some(text)
+    }
+
+    /// The same past [`NESTED_TEXT_LIMIT`]: maps nest as JSON objects, which grows
+    /// with the value. A map that holds no other reads the same either way.
+    fn plain_nested_text(&self) -> String {
+        match self {
+            BasesValue::List(items) => items
+                .iter()
+                .map(BasesValue::plain_nested_text)
                 .collect::<Vec<_>>()
                 .join(", "),
+            BasesValue::Namespace(_) => self.plain_nested_json().to_string(),
+            scalar => scalar.element_text(),
+        }
+    }
+
+    fn plain_nested_json(&self) -> serde_json::Value {
+        match self {
+            BasesValue::Namespace(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), v.plain_nested_json()))
+                    .collect(),
+            ),
+            BasesValue::List(items) if self.holds_map() => {
+                items.iter().map(BasesValue::plain_nested_json).collect()
+            }
+            other => other.element_text().into(),
+        }
+    }
+
+    /// The text of a value held in a list or a map.
+    ///
+    /// Null is blank as a cell and `null` in here, so `[1, null]` reads `1, null`.
+    /// Measured on 1.16.2, in cells, `toString()` and `join()` alike.
+    pub fn element_text(&self) -> String {
+        match self {
+            BasesValue::Null => "null".to_string(),
+            other => other.to_display_string(),
         }
     }
 
@@ -531,12 +727,26 @@ pub fn tag_matches(tag: &str, needle: &str) -> bool {
     tag_lower.len() == needle_lower.len() || tag_lower.as_bytes()[needle_lower.len()] == b'/'
 }
 
-/// A number as Obsidian spells it: integral values have no `.0`.
+/// A number as Obsidian spells it, which is JavaScript's `Number.prototype.toString`: `1`, `1e+21`,
+/// `1e-7`, `Infinity`. Measured on 1.16.2.
 pub fn format_number(n: f64) -> String {
-    if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{}", n as i64)
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    if n.is_nan() {
+        return "NaN".to_string();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    if (1e-6..1e21).contains(&n.abs()) {
+        return format!("{n}");
+    }
+    let exponential = format!("{n:e}");
+    if n.abs() < 1.0 {
+        exponential
     } else {
-        format!("{n}")
+        exponential.replace('e', "e+")
     }
 }
 
@@ -565,6 +775,10 @@ pub fn compare(a: &BasesValue, b: &BasesValue) -> Option<std::cmp::Ordering> {
         (Tag(x), String(y)) => Some(x.cmp(y)),
         (String(x), Tag(y)) => Some(x.cmp(y)),
         (Date(x), Date(y)) => Some(x.cmp(y)),
+        // A date orders against a string that spells one, so
+        // `due > "2026-01-01"` filters. Measured on 1.16.2.
+        (Date(x), String(s)) => crate::stdlib::parse_date_loose(s).map(|y| x.cmp(&y)),
+        (String(s), Date(y)) => crate::stdlib::parse_date_loose(s).map(|x| x.cmp(y)),
         (Duration(x), Duration(y)) => Some(x.cmp(y)),
         (List(x), List(y)) => {
             for (xa, ya) in x.iter().zip(y.iter()) {
@@ -677,6 +891,12 @@ pub fn values_equal(a: &BasesValue, b: &BasesValue) -> bool {
             }
         }
         (BasesValue::Date(x), BasesValue::Date(y)) => dates_equal(x, y),
+        // Element by element, by this same rule. `compare` cannot answer: it
+        // steps over a pair it cannot order, so `[1]` and `["a"]` would tie.
+        (BasesValue::List(x), BasesValue::List(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(xa, ya)| values_equal(xa, ya))
+        }
+        (BasesValue::Regex(x), BasesValue::Regex(y)) => x == y,
         _ => compare(a, b) == Some(std::cmp::Ordering::Equal),
     }
 }

@@ -13,27 +13,29 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use chrono::{Datelike, Days, Months, NaiveDate};
+
 use crate::ast::{BinOp, Node, NodeKind, UnaryOp};
 use crate::depth::{Depth, EXPRESSION};
 use crate::error::{BasesError, MissingThisContext, Result};
 use crate::parser::parse;
-use crate::stdlib::{MethodFn, get_global, get_method};
-use crate::value::{BasesDate, BasesValue, Duration, FileValue, compare, values_equal};
+use crate::stdlib::{MethodFn, ValueBudget, get_global, get_method, loose_equals};
+use crate::value::{BasesDate, BasesValue, Duration, FileValue, compare};
 
 /// The host note `this` binds to.
 #[derive(Debug, Clone)]
 pub struct ThisContext {
-    pub file: FileValue,
-    pub note: BTreeMap<String, BasesValue>,
+    pub file: Arc<FileValue>,
+    pub note: Arc<BTreeMap<String, BasesValue>>,
 }
 
 /// Everything an expression can see.
 #[derive(Clone)]
 pub struct EvalContext {
-    pub note: BTreeMap<String, BasesValue>,
-    pub file: FileValue,
+    pub note: Arc<BTreeMap<String, BasesValue>>,
+    pub file: Arc<FileValue>,
     /// Computed formula columns.
-    pub formula: BTreeMap<String, BasesValue>,
+    pub formula: Arc<BTreeMap<String, BasesValue>>,
     /// The host note. `None` means no host was supplied, and any reference to
     /// `this` is then a hard error.
     pub this_value: Option<ThisContext>,
@@ -84,11 +86,11 @@ impl EvalContext {
     /// a context without deciding what time it is. A query passes the one
     /// instant it sampled for the whole view; anything else that evaluates an
     /// expression passes [`query_clock`] once at its own entry point.
-    pub fn new(file: FileValue, clock: BasesDate) -> Self {
+    pub fn new(file: impl Into<Arc<FileValue>>, clock: BasesDate) -> Self {
         Self {
-            note: BTreeMap::new(),
-            file,
-            formula: BTreeMap::new(),
+            note: Arc::new(BTreeMap::new()),
+            file: file.into(),
+            formula: Arc::new(BTreeMap::new()),
             this_value: None,
             bindings: None,
             clock,
@@ -121,8 +123,13 @@ fn evaluate_within(node: &Node, ctx: &EvalContext, depth: &Depth) -> Result<Base
         NodeKind::Literal(l) => Ok(l.clone().into()),
         NodeKind::List(items) => {
             let mut out = Vec::with_capacity(items.len());
+            // Spent as each element arrives: `[acc, acc, …]` in a `reduce` holds
+            // that many copies before anything downstream could weigh them.
+            let mut budget = ValueBudget::new("[]");
             for item in items {
-                out.push(evaluate_within(item, ctx, depth)?);
+                let value = evaluate_within(item, ctx, depth)?;
+                budget.spend(&value)?;
+                out.push(value);
             }
             Ok(BasesValue::List(out))
         }
@@ -202,14 +209,14 @@ fn resolve_identifier(name: &str, ctx: &EvalContext) -> Result<BasesValue> {
             })?;
             BasesValue::File(Arc::new(this_as_file(tc)))
         }
-        "file" => BasesValue::File(Arc::new(ctx.file.clone())),
+        "file" => BasesValue::File(Arc::clone(&ctx.file)),
         "note" => namespace_map(&ctx.note),
         "formula" => namespace_map(&ctx.formula),
         // Bound only inside a lambda. Outside one they are simply absent, which
         // the `isEmpty()` semantics treat as an empty value rather than an error.
         "value" | "index" | "acc" => BasesValue::Null,
         // A bare identifier is a note property (the documented default).
-        _ => lookup_path(&namespace_map(&ctx.note), &[name]),
+        _ => ctx.note.get(name).cloned().unwrap_or(BasesValue::Null),
     })
 }
 
@@ -219,12 +226,28 @@ fn resolve_identifier(name: &str, ctx: &EvalContext) -> Result<BasesValue> {
 /// member access on it goes through `read_member`, which is what `lookup_path`
 /// does. An empty map reads as `Null` so `note.nothing.length` is null rather
 /// than a type error.
-fn namespace_map(map: &BTreeMap<String, BasesValue>) -> BasesValue {
-    BasesValue::Namespace(Arc::new(map.clone()))
+fn namespace_map(map: &Arc<BTreeMap<String, BasesValue>>) -> BasesValue {
+    BasesValue::Namespace(Arc::clone(map))
 }
 
 fn resolve_property_path(path: &str, ctx: &EvalContext) -> Result<BasesValue> {
     let (head, rest) = path.split_once('.').unwrap_or((path, ""));
+    // A summary binds `file`, `note`, `formula` and `this` to null in its
+    // bindings (see `render::summary`), and that binding must win here too:
+    // `this.x` reaches this function through a special path that never consults
+    // bindings, so without this check a summary mentioning `this` would read
+    // the host note — or fail with MissingThisContext — instead of answering
+    // null like every other identifier a summary cannot see. Ordinary contexts
+    // never bind those names (lambdas bind `value`/`index`/`acc`), so this
+    // leaves every other evaluation untouched.
+    if matches!(head, "this" | "file" | "note" | "formula")
+        && ctx
+            .bindings
+            .as_ref()
+            .is_some_and(|bindings| bindings.contains_key(head))
+    {
+        return Ok(BasesValue::Null);
+    }
     let parts: Vec<&str> = if rest.is_empty() {
         Vec::new()
     } else {
@@ -240,7 +263,10 @@ fn resolve_property_path(path: &str, ctx: &EvalContext) -> Result<BasesValue> {
             if parts.first() == Some(&"note") {
                 lookup_path(&namespace_map(&tc.note), &parts[1..])
             } else if parts.first() == Some(&"file") {
-                lookup_path(&BasesValue::File(Arc::new(this_as_file(tc))), &parts[1..])
+                // The bare file, without the frontmatter overlay: `this.file`
+                // is unambiguous, and a host note with a `name:` key must not
+                // answer for `this.file.name`.
+                lookup_path(&BasesValue::File(Arc::clone(&tc.file)), &parts[1..])
             } else {
                 // Otherwise the spelling is ambiguous and real vaults use both
                 // senses: `this.path` is a File member while `this.projects` is
@@ -253,7 +279,7 @@ fn resolve_property_path(path: &str, ctx: &EvalContext) -> Result<BasesValue> {
                 }
             }
         }
-        "file" => lookup_path(&BasesValue::File(Arc::new(ctx.file.clone())), &parts),
+        "file" => lookup_path(&BasesValue::File(Arc::clone(&ctx.file)), &parts),
         "note" => lookup_path(&namespace_map(&ctx.note), &parts),
         "formula" => lookup_path(&namespace_map(&ctx.formula), &parts),
         _ => {
@@ -273,8 +299,8 @@ fn resolve_property_path(path: &str, ctx: &EvalContext) -> Result<BasesValue> {
 /// Rust has no equivalent proxy and a wrapper struct would have to be threaded
 /// through every file method.
 fn this_as_file(tc: &ThisContext) -> FileValue {
-    let mut f = tc.file.clone();
-    f.overrides = Some(Arc::new(tc.note.clone()));
+    let mut f = (*tc.file).clone();
+    f.overrides = Some(Arc::clone(&tc.note));
     f
 }
 
@@ -333,10 +359,13 @@ pub fn read_member(target: &BasesValue, name: &str) -> BasesValue {
             _ => BasesValue::Null,
         },
         BasesValue::Duration(d) => match name {
-            "days" => BasesValue::Number(d.days() as f64),
-            "hours" => BasesValue::Number(d.hours() as f64),
-            "minutes" => BasesValue::Number(d.minutes() as f64),
-            "seconds" => BasesValue::Number(d.seconds() as f64),
+            // Fractional, as Obsidian has them: 36 hours is 1.5 days, and
+            // `.days.round(1)` depends on the half. Measured on 1.16.2.
+            "days" => BasesValue::Number(d.millis as f64 / 86_400_000.0),
+            "weeks" => BasesValue::Number(d.millis as f64 / 604_800_000.0),
+            "hours" => BasesValue::Number(d.millis as f64 / 3_600_000.0),
+            "minutes" => BasesValue::Number(d.millis as f64 / 60_000.0),
+            "seconds" => BasesValue::Number(d.millis as f64 / 1_000.0),
             "milliseconds" => BasesValue::Number(d.millis as f64),
             "months" => BasesValue::Number(d.months as f64),
             "years" => BasesValue::Number(d.years as f64),
@@ -380,7 +409,7 @@ pub fn read_member(target: &BasesValue, name: &str) -> BasesValue {
             Some(v) => v.clone(),
             None => BasesValue::Null,
         },
-        BasesValue::Bool(_) | BasesValue::Number(_) => BasesValue::Null,
+        BasesValue::Bool(_) | BasesValue::Number(_) | BasesValue::Regex(_) => BasesValue::Null,
     }
 }
 
@@ -410,7 +439,7 @@ fn read_file_member(file: &FileValue, name: &str) -> BasesValue {
         "links" => BasesValue::List((a.links)()),
         "embeds" => BasesValue::List((a.embeds)()),
         "backlinks" => BasesValue::List((a.backlinks)()),
-        "properties" => namespace_map(&(a.properties)()),
+        "properties" => BasesValue::Namespace(Arc::new((a.properties)())),
         "file" => BasesValue::File(Arc::new(file.clone())),
         // Not in the official `file.*` table; Obsidian returns null. We ship it
         // as a documented extension. See docs/divergences.md D3.
@@ -426,6 +455,12 @@ fn evaluate_unary(
     depth: &Depth,
 ) -> Result<BasesValue> {
     let v = evaluate_within(operand, ctx, depth)?;
+    // Null propagates through both operators, so `!missing` is null and a
+    // filter on it DROPS the row. Measured on 1.16.2; `missing.isEmpty()` and
+    // `missing == null` are the tests that select one.
+    if matches!(v, BasesValue::Null) {
+        return Ok(BasesValue::Null);
+    }
     Ok(match op {
         UnaryOp::Not => BasesValue::Bool(!v.is_truthy()),
         UnaryOp::Negate => BasesValue::Number(-to_number(&v, "unary -")?),
@@ -451,19 +486,24 @@ fn evaluate_binary(
     }
     if op == BinOp::Or {
         let l = evaluate_within(left, ctx, depth)?;
-        if l.is_truthy() {
-            return Ok(l);
-        }
-        return evaluate_within(right, ctx, depth);
+        // A boolean, not the operand: `missing || "x"` is true in Obsidian.
+        // Measured on 1.16.2.
+        return Ok(BasesValue::Bool(
+            l.is_truthy() || evaluate_within(right, ctx, depth)?.is_truthy(),
+        ));
     }
 
     let l = evaluate_within(left, ctx, depth)?;
     let r = evaluate_within(right, ctx, depth)?;
 
+    if propagates_null(op, &l, &r) {
+        return Ok(BasesValue::Null);
+    }
+
     use std::cmp::Ordering;
     Ok(match op {
-        BinOp::Eq => BasesValue::Bool(values_equal(&l, &r)),
-        BinOp::NotEq => BasesValue::Bool(!values_equal(&l, &r)),
+        BinOp::Eq => BasesValue::Bool(loose_equals(&l, &r, ctx)),
+        BinOp::NotEq => BasesValue::Bool(!loose_equals(&l, &r, ctx)),
         BinOp::Gt | BinOp::Lt | BinOp::GtEq | BinOp::LtEq => {
             // An incomparable pair is falsy rather than an error, matching
             // Obsidian's behaviour of treating a mismatched type as "not
@@ -504,13 +544,40 @@ fn evaluate_binary(
     })
 }
 
+/// Whether arithmetic answers null because an operand is.
+///
+/// Obsidian's rule, measured on 1.16.2: `missing + 1` and `date + missing` are
+/// null, so one note without the property gets a blank cell rather than failing
+/// the view. Text and lists are the exception, where null contributes nothing:
+/// `"x" + null` is "x".
+fn propagates_null(op: BinOp, l: &BasesValue, r: &BasesValue) -> bool {
+    let absorbs_null = |v: &BasesValue| matches!(v, BasesValue::String(_) | BasesValue::List(_));
+    match op {
+        BinOp::Add if absorbs_null(l) || absorbs_null(r) => false,
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+            matches!(l, BasesValue::Null) || matches!(r, BasesValue::Null)
+        }
+        _ => false,
+    }
+}
+
 fn add(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
     // Date arithmetic wins over string concatenation, so `date + "1d"` is a date
     // rather than the literal text of a date followed by "1d".
     if matches!(a, BasesValue::Date(_)) || matches!(b, BasesValue::Date(_)) {
-        return apply_duration_or_number(a, b, |d, n| BasesValue::Date(d.shifted_by_millis(n)));
+        // Addition commutes, so `"1d" + date` is the same day as `date + "1d"`.
+        let (date, span) = if matches!(a, BasesValue::Date(_)) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        return shift_date(date, span, Sign::Forward);
     }
     if matches!(a, BasesValue::String(_)) || matches!(b, BasesValue::String(_)) {
+        // Both sides are weighed before the result is allocated.
+        let mut budget = ValueBudget::new("+");
+        budget.spend(a)?;
+        budget.spend(b)?;
         return Ok(BasesValue::String(format!(
             "{}{}",
             a.to_display_string(),
@@ -518,9 +585,12 @@ fn add(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
         )));
     }
     if matches!(a, BasesValue::Duration(_)) || matches!(b, BasesValue::Duration(_)) {
-        return Ok(combine_durations(a, b, |x, y| x + y));
+        return combine_durations(a, b, i64::checked_add);
     }
     if matches!(a, BasesValue::List(_)) || matches!(b, BasesValue::List(_)) {
+        let mut budget = ValueBudget::new("+");
+        budget.spend(a)?;
+        budget.spend(b)?;
         let mut out = a.to_list();
         out.extend(b.to_list());
         return Ok(BasesValue::List(out));
@@ -534,15 +604,16 @@ fn subtract(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
         // milliseconds. We return a Duration AND make `number()` work on it, so
         // both the documented `((a-b)/86400000).round()` and the real-world
         // `(a-b).days.round(0)` idioms work. See docs/divergences.md.
+        let span = x.millis().checked_sub(y.millis());
         return Ok(BasesValue::Duration(Duration::from_millis(
-            x.millis() - y.millis(),
+            span.ok_or_else(out_of_range)?,
         )));
     }
     if matches!(a, BasesValue::Date(_)) {
-        return apply_duration_or_number(a, b, |d, n| BasesValue::Date(d.shifted_by_millis(-n)));
+        return shift_date(a, b, Sign::Back);
     }
     if matches!(a, BasesValue::Duration(_)) {
-        return Ok(combine_durations(a, b, |x, y| x - y));
+        return combine_durations(a, b, i64::checked_sub);
     }
     Ok(BasesValue::Number(to_number(a, "-")? - to_number(b, "-")?))
 }
@@ -573,6 +644,7 @@ fn divide(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
     if let BasesValue::Duration(d) = a {
         return Ok(BasesValue::Duration(Duration {
             millis: (d.millis as f64 / divisor) as i64,
+            clock_millis: (d.clock_millis as f64 / divisor) as i64,
             months: (d.months as f64 / divisor) as i64,
             years: (d.years as f64 / divisor) as i64,
         }));
@@ -591,6 +663,7 @@ fn modulo(a: &BasesValue, b: &BasesValue) -> Result<BasesValue> {
 fn scale_duration(d: Duration, n: f64) -> Duration {
     Duration {
         millis: (d.millis as f64 * n) as i64,
+        clock_millis: (d.clock_millis as f64 * n) as i64,
         months: (d.months as f64 * n) as i64,
         years: (d.years as f64 * n) as i64,
     }
@@ -606,41 +679,181 @@ fn as_duration(v: &BasesValue) -> Result<Duration> {
     })
 }
 
-fn combine_durations(a: &BasesValue, b: &BasesValue, f: fn(i64, i64) -> i64) -> BasesValue {
-    let da = as_duration(a).unwrap_or(Duration::ZERO);
-    let db = as_duration(b).unwrap_or(Duration::ZERO);
-    BasesValue::Duration(Duration {
-        millis: f(da.millis, db.millis),
-        months: f(da.months, db.months),
-        years: f(da.years, db.years),
-    })
+fn combine_durations(
+    a: &BasesValue,
+    b: &BasesValue,
+    f: fn(i64, i64) -> Option<i64>,
+) -> Result<BasesValue> {
+    // An operand that does not parse is an error rather than a zero span: a
+    // typo that quietly adds nothing is the silent wrong answer D4 rules out.
+    let da = as_duration(a)?;
+    let db = as_duration(b)?;
+    let combined = (|| {
+        Some(Duration {
+            millis: f(da.millis, db.millis)?,
+            clock_millis: f(da.clock_millis, db.clock_millis)?,
+            months: f(da.months, db.months)?,
+            years: f(da.years, db.years)?,
+        })
+    })();
+    combined.map(BasesValue::Duration).ok_or_else(out_of_range)
 }
 
-fn apply_duration_or_number(
-    date: &BasesValue,
-    other: &BasesValue,
-    f: impl Fn(BasesDate, i64) -> BasesValue,
-) -> Result<BasesValue> {
+/// Which way a span moves a date.
+#[derive(Clone, Copy)]
+enum Sign {
+    Forward,
+    Back,
+}
+
+fn out_of_range() -> BasesError {
+    BasesError::new("Date arithmetic overflowed: the result is outside the supported range")
+}
+
+/// Move a date by a span: the calendar part by calendar, then the fixed part.
+///
+/// The sign applies to the whole span, and a span carrying both parts applies
+/// both, so `date - "1M"` goes back and `date + (duration("1M") + "1d")` keeps
+/// its day.
+fn shift_date(date: &BasesValue, span: &BasesValue, sign: Sign) -> Result<BasesValue> {
     let Some(d) = coerce_date(date) else {
         return Err(BasesError::new(
             "Expected a date on the left of an arithmetic operator",
         ));
     };
-    match other {
-        BasesValue::Duration(dur) => {
-            // Calendar months/years are added by calendar, not by millisecond span.
-            if dur.years != 0 || dur.months != 0 {
-                let shifted = shift_months(&d, dur.months + dur.years * 12)?;
-                return Ok(BasesValue::Date(shifted));
-            }
-            Ok(f(d, dur.millis))
-        }
-        BasesValue::String(s) => {
-            let dur = crate::stdlib::parse_duration_literal(s)?;
-            apply_duration_or_number(&BasesValue::Date(d), &BasesValue::Duration(dur), f)
-        }
-        other => Ok(f(d, to_number_loose(other).unwrap_or(0.0) as i64)),
+    let span = match span {
+        BasesValue::Duration(_) | BasesValue::String(_) => as_duration(span)?,
+        other => Duration::from_millis(to_number_loose(other).unwrap_or(0.0) as i64),
+    };
+    let signed = |n: i64| match sign {
+        Sign::Forward => Some(n),
+        Sign::Back => n.checked_neg(),
+    };
+    let months = span
+        .years
+        .checked_mul(12)
+        .and_then(|years| years.checked_add(span.months))
+        .and_then(signed)
+        .ok_or_else(out_of_range)?;
+    let millis = signed(span.millis).ok_or_else(out_of_range)?;
+
+    let shifted = if months == 0 {
+        d
+    } else {
+        crate::stdlib::add_months(&d, months)?
+    };
+    let moved = shifted.shifted_by_millis(millis).ok_or_else(out_of_range)?;
+    // A day moved by hours is a time on a day, even when they add up to midnight.
+    Ok(BasesValue::Date(if span.clock_millis == 0 {
+        moved
+    } else {
+        moved.with_time_of_day()
+    }))
+}
+
+/// A duration read back in another unit, as Obsidian's Moment-based reader does.
+///
+/// A duration has no frame of its own, so Obsidian adds it to NOW and takes
+/// Moment's `diff(now, unit, true)`: fixed units divide the millisecond span,
+/// days and weeks first remove the UTC-offset change between the two ends,
+/// and months and years go through [`month_diff`]. Reading against the
+/// context's one clock (rather than the wall clock per read) keeps every row
+/// of a query answering from the same instant, which is what `now()` already
+/// guarantees. An unknown unit, or a span that overflows, reads as null like
+/// every other absent member.
+fn duration_value(duration: &Duration, name: &str, clock: &BasesDate) -> BasesValue {
+    if !matches!(
+        name,
+        "milliseconds" | "seconds" | "minutes" | "hours" | "days" | "weeks" | "months" | "years"
+    ) {
+        return BasesValue::Null;
     }
+    // The same shift `date + duration` performs, overflow of month-end included:
+    // the span is ADDED to the clock exactly as a date addition would add it.
+    let Ok(end) = shift_date(
+        &BasesValue::Date(clock.clone()),
+        &BasesValue::Duration(*duration),
+        Sign::Forward,
+    ) else {
+        return BasesValue::Null;
+    };
+    let BasesValue::Date(end) = end else {
+        return BasesValue::Null;
+    };
+    let diff = (end.millis() - clock.millis()) as f64;
+    // Moment's zoneDelta: `(that.utcOffset() - this.utcOffset()) * 6e4` with
+    // `this` the end and `that` the clock, so a span crossing a clock change
+    // still counts whole local days rather than 23- or 25-hour ones.
+    let zone_delta =
+        (clock.at.offset().local_minus_utc() - end.at.offset().local_minus_utc()) as f64 * 1000.0;
+    let days = (diff - zone_delta) / 86_400_000.0;
+    let months = month_diff(&end, clock);
+    let value = match name {
+        "milliseconds" => diff,
+        "seconds" => diff / 1_000.0,
+        "minutes" => diff / 60_000.0,
+        "hours" => diff / 3_600_000.0,
+        "days" => days,
+        "weeks" => days / 7.0,
+        "months" => match months {
+            Some(months) => months,
+            None => return BasesValue::Null,
+        },
+        "years" => match months {
+            Some(months) => months / 12.0,
+            None => return BasesValue::Null,
+        },
+        _ => return BasesValue::Null,
+    };
+    BasesValue::Number(value)
+}
+
+/// Moment's `monthDiff(a, b)`: the fractional months from `b` to `a`.
+///
+/// This is the algorithm behind `.months` and `.years` on any duration,
+/// calendar or not, which is why 36 hours reads as 0.05 months. The fractional
+/// part is measured between the whole-month anchors around `b`, and the
+/// anchors are added with [`clamped_add_months`] — Moment's adding, not the
+/// overflowing adding `date + duration` uses, because the two operations
+/// genuinely differ in Obsidian.
+fn month_diff(a: &BasesDate, b: &BasesDate) -> Option<f64> {
+    if a.day() < b.day() {
+        // The negated mirror image, so the whole-month count below always
+        // rounds the same way. `-0` is normalised away further down.
+        return month_diff(b, a).map(|months| if months == 0.0 { 0.0 } else { -months });
+    }
+    let whole = (b.year() - a.year()) * 12 + (b.month() as i32 - a.month() as i32);
+    let anchor = clamped_add_months(a, i64::from(whole))?;
+    let (anchor_ms, b_ms) = (anchor.millis(), b.millis());
+    let adjust = if b_ms < anchor_ms {
+        let before = clamped_add_months(a, i64::from(whole) - 1)?;
+        (b_ms - anchor_ms) as f64 / (anchor_ms - before.millis()) as f64
+    } else {
+        let after = clamped_add_months(a, i64::from(whole) + 1)?;
+        (b_ms - anchor_ms) as f64 / (after.millis() - anchor_ms) as f64
+    };
+    let months = -(f64::from(whole) + adjust);
+    Some(if months == 0.0 { 0.0 } else { months })
+}
+
+/// `a` moved by whole calendar months, the day CLAMPED to the month's end.
+///
+/// Moment's month addition clamps (31 January + 1 month is 28/29 February),
+/// where [`crate::stdlib::add_months`] overflows like JavaScript's `setMonth`
+/// (31 January + 1 month is 3 March). Only `monthDiff`'s anchors clamp; the
+/// shift that finds a duration's end keeps the overflowing rule.
+fn clamped_add_months(d: &BasesDate, months: i64) -> Option<BasesDate> {
+    let wall = d.at.naive_local();
+    let index = (i64::from(wall.year()) * 12 + i64::from(wall.month0())).checked_add(months)?;
+    let year = i32::try_from(index.div_euclid(12)).ok()?;
+    let month = index.rem_euclid(12) as u32 + 1;
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let last_day = first
+        .checked_add_months(Months::new(1))?
+        .checked_sub_days(Days::new(1))?;
+    let day = wall.day().min(last_day.day());
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    d.at_wall_clock(date.and_time(wall.time()))
 }
 
 /// The lambda body and the context it runs in, passed together.
@@ -766,6 +979,12 @@ fn evaluate_member(
         return resolve_property_path(&format!("this.{property}"), ctx);
     }
     let target = evaluate_within(object, ctx, depth)?;
+    // A duration's units are read against the context clock (see
+    // `duration_value`), which `read_member` cannot do: it has no clock, so
+    // the member read that reaches here is the one place the two meet.
+    if let BasesValue::Duration(duration) = &target {
+        return Ok(duration_value(duration, property, &ctx.clock));
+    }
     Ok(read_member(&target, property))
 }
 
@@ -777,7 +996,7 @@ fn evaluate_index(
 ) -> Result<BasesValue> {
     let target = evaluate_within(object, ctx, depth)?;
     let idx = evaluate_within(index, ctx, depth)?;
-    Ok(index_into(&target, &idx))
+    Ok(index_into(&target, &idx, &ctx.clock))
 }
 
 /// A link's target, for the places that index or slice it.
@@ -791,7 +1010,7 @@ fn link_text(value: &BasesValue) -> String {
     }
 }
 
-fn index_into(target: &BasesValue, index: &BasesValue) -> BasesValue {
+fn index_into(target: &BasesValue, index: &BasesValue, clock: &BasesDate) -> BasesValue {
     match target {
         BasesValue::List(items) => {
             let Some(i) = to_number_loose(index) else {
@@ -807,20 +1026,31 @@ fn index_into(target: &BasesValue, index: &BasesValue) -> BasesValue {
                 return BasesValue::Null;
             };
             // A string indexes by character, not by byte, so an emoji is one index.
-            match s.chars().nth(i.max(0.0) as usize) {
+            // A fraction truncates and a negative index is out of range, as in
+            // Obsidian: `"abc"[1.5]` is "b" and `"abc"[-1]` is null.
+            if i < 0.0 {
+                return BasesValue::Null;
+            }
+            match s.chars().nth(i as usize) {
                 Some(c) => BasesValue::String(c.to_string()),
                 None => BasesValue::Null,
             }
         }
         // A URL indexes like the string it is. Measured against Obsidian
         // 1.14.4: `url[0]` is the URL's first character.
-        BasesValue::Url { text } => index_into(&BasesValue::String(text.clone()), index),
+        BasesValue::Url { text } => index_into(&BasesValue::String(text.clone()), index, clock),
         // A Link indexes like its TARGET by number, and by member by name.
         // Measured against Obsidian 1.14.4: `link[0]` is the target's first
         // character, while `link["target"]` is a member read.
         BasesValue::Link { .. } => match index {
             BasesValue::String(name) => read_member(target, name),
-            other => index_into(&BasesValue::String(link_text(target)), other),
+            other => index_into(&BasesValue::String(link_text(target)), other, clock),
+        },
+        // `duration["days"]` is the same clock-relative read as `.days`; the
+        // clock has to travel this far because `read_member` has none.
+        BasesValue::Duration(duration) => match index {
+            BasesValue::String(name) => duration_value(duration, name, clock),
+            _ => BasesValue::Null,
         },
         // `file["name"]` is a documented spelling of `file.name`.
         BasesValue::File(_) | BasesValue::Namespace(_) => match index {
@@ -863,19 +1093,11 @@ pub fn coerce_date(v: &BasesValue) -> Option<BasesDate> {
     match v {
         BasesValue::Date(d) => Some(d.clone()),
         BasesValue::String(s) => crate::stdlib::parse_date_loose(s),
-        BasesValue::Number(n) => Some(BasesDate::from_millis(*n as i64)),
+        BasesValue::Number(n) => BasesDate::local_from_millis(*n as i64),
         _ => None,
     }
 }
 
 pub fn describe_type(v: &BasesValue) -> &'static str {
     crate::stdlib::describe(v)
-}
-
-/// Add calendar months, clamping the day to the target month's length.
-///
-/// `2024-01-31 + 1 month` is `2024-02-29`, not `2024-03-02`, and a filter on a
-/// due date depends on that.
-fn shift_months(d: &BasesDate, months: i64) -> Result<BasesDate> {
-    crate::stdlib::add_months(d, months)
 }

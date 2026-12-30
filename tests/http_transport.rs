@@ -18,30 +18,22 @@
 //! concurrent scenario runs the one case the `Arc`/`RwLock` refactor was for:
 //! several sessions, at once.
 
+mod common;
+
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use common::http_server::HttpServerProcess;
 use futures::stream::{FuturesUnordered, StreamExt};
 
 use serde_json::{Value as Json, json};
 
-use bases_mcp::transport::{HTTP_PATH, HttpEndpoint, Transport, select_transport};
-
-/// How long to wait for the listener to come up before giving up.
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// How many times to retry binding an ephemeral port.
-///
-/// [`ephemeral_port`] asks the kernel for a free port, closes it, and spawns a
-/// server to bind it. Another process can take the port in that gap, and then
-/// the readiness probe connects to a stranger while our server exits on its own
-/// failed bind — the probe sees an open port, never looks at the child, and the
-/// first real request dies with `Connection reset by peer`. Measured exactly
-/// once in a gate run at load 60, which is why the retry and the child check
-/// below exist rather than a bare connect.
-const START_ATTEMPTS: usize = 5;
+use bases_mcp::transport::{
+    HTTP_PATH, HttpEndpoint, MAX_REQUEST_BODY_BYTES, Transport, router, select_transport,
+    session_manager,
+};
 
 /// `MCP_TRANSPORT`, `MCP_HTTP_HOST` and `MCP_HTTP_PORT` are process-global, and
 /// this file shares a process with the other tests in this binary. The tests
@@ -72,32 +64,22 @@ fn unset_env(name: &str) {
 
 /// One server process, one session.
 struct Server {
-    child: Child,
-    /// The address the process is listening on. Every readiness probe and every
-    /// request goes to this address rather than to a hard-coded loopback: a
-    /// server bound to a specific address is not reachable on `127.0.0.1`, and
-    /// a probe that could not see the listener would time out instead of
-    /// reporting the address it guessed.
-    bound: SocketAddr,
+    process: HttpServerProcess,
     base_url: String,
     session_id: Option<String>,
 }
 
 impl Server {
-    /// Spawn the binary in HTTP mode on an ephemeral port and wait until it
-    /// answers.
+    /// Spawn the binary in HTTP mode and wait until it listens.
     fn start() -> Self {
         Self::start_on("127.0.0.1")
     }
 
-    /// Spawn the binary in HTTP mode on an ephemeral port of `host`.
+    /// Spawn the binary in HTTP mode on `host`.
     ///
     /// `host` is anything `ToSocketAddrs` accepts, so a name is resolved here
     /// rather than assumed: a test that binds `localhost` gets the address the
     /// resolver actually returned, which is the address the process is bound to.
-    ///
-    /// Retried, because the port can be taken between [`ephemeral_port`]
-    /// releasing it and this child binding it — see [`START_ATTEMPTS`].
     fn start_on(host: &str) -> Self {
         Self::start_on_auditing(host, None)
     }
@@ -108,75 +90,24 @@ impl Server {
     }
 
     fn start_on_auditing(host: &str, audit: Option<&std::path::Path>) -> Self {
-        let mut last = String::new();
-        for _ in 0..START_ATTEMPTS {
-            match Self::try_start_on(host, audit) {
-                Ok(server) => return server,
-                Err(reason) => last = reason,
-            }
-        }
-        panic!("the HTTP server did not start in {START_ATTEMPTS} attempts: {last}");
-    }
-
-    fn try_start_on(host: &str, audit: Option<&std::path::Path>) -> Result<Self, String> {
-        let port = ephemeral_port();
-        let vault = vault_dir();
-        let resolved = (host, port)
+        let resolved = (host, 0)
             .to_socket_addrs()
             .expect("the host resolves")
             .next()
             .expect("the host resolves to an address");
         let mut command = Command::new(env!("CARGO_BIN_EXE_bases-mcp"));
         command
-            .arg("--transport")
-            .arg("http")
-            .env("MCP_HTTP_PORT", port.to_string())
             .env("MCP_HTTP_HOST", resolved.ip().to_string())
-            .env("BASES_MCP_VAULT", &vault)
-            // The server's own diagnostics go to stderr; keeping them means a
-            // failure prints the server's complaint rather than a bare
-            // "connection refused".
-            .stderr(Stdio::piped())
-            .stdout(Stdio::piped());
-        // A trail file only when the test asked for one: a server whose trail
-        // is stderr writes a line per call into the pipe nobody reads.
+            .env("BASES_MCP_VAULT", vault_dir());
         if let Some(audit) = audit {
             command.env("MCP_AUDIT_LOG", audit);
         }
-        let mut child = command.spawn().expect("the binary spawns");
-
-        let bound = SocketAddr::new(resolved.ip(), port);
-        let base_url = format!("http://{bound}{HTTP_PATH}");
-        let deadline = Instant::now() + STARTUP_TIMEOUT;
-        loop {
-            assert!(
-                Instant::now() <= deadline,
-                "the HTTP server did not start listening within {STARTUP_TIMEOUT:?}"
-            );
-            if port_is_open(bound) {
-                // An open port is not proof it is OUR server: a process that
-                // took the port would answer here while our child exits on its
-                // own failed bind, and the first real request would then die
-                // with "Connection reset by peer". So let the child's exit land
-                // and require it to still be running.
-                std::thread::sleep(Duration::from_millis(20));
-                if let Some(status) = child.try_wait().expect("the child is pollable") {
-                    return Err(format!("exited {status} after port {port} was taken"));
-                }
-                break;
-            }
-            if let Some(status) = child.try_wait().expect("the child is pollable") {
-                return Err(format!("exited {status} before listening on port {port}"));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
-        Ok(Self {
-            child,
-            bound,
-            base_url,
+        let process = HttpServerProcess::start(&mut command);
+        Self {
+            base_url: format!("http://{}{HTTP_PATH}", process.address),
+            process,
             session_id: None,
-        })
+        }
     }
 
     /// Complete a session: `initialize`, then `notifications/initialized`.
@@ -240,13 +171,6 @@ impl Server {
         }
         let body = response.text().await.expect("the body is text");
         (sse_payload(&body), session_id)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -318,18 +242,6 @@ fn vault_dir() -> std::path::PathBuf {
     dir.push("test");
     dir.push("vault");
     dir
-}
-
-/// A port nothing is listening on, so the spawned server cannot collide with a
-/// concurrent test.
-fn ephemeral_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("an ephemeral port binds");
-    listener.local_addr().expect("the address is known").port()
-}
-
-/// Is anything accepting on this address?
-fn port_is_open(address: SocketAddr) -> bool {
-    std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok()
 }
 
 /// The JSON-RPC payload out of a `text/event-stream` body.
@@ -692,7 +604,7 @@ async fn a_host_header_naming_the_bound_address_is_served() {
     let mut server = Server::start_on(HOST);
     server.connect_as("host-header-test").await;
 
-    let bound = server.bound;
+    let bound = server.process.address;
     let url = server.base_url.clone();
     let body = serde_json::to_string(&tools_list(1)).expect("the payload serialises");
     let post = move |host: String| {
@@ -748,7 +660,7 @@ async fn a_bind_address_given_as_a_name_binds_and_is_served() {
     // The endpoint answered a handshake, which is the assertion: a name that did
     // not resolve, or that resolved to an address the listener was not bound to,
     // would have refused here.
-    let bound = server.bound;
+    let bound = server.process.address;
     assert!(
         bound.ip().is_loopback(),
         "`localhost` binds a loopback address: {bound}"
@@ -944,6 +856,436 @@ async fn the_trail_names_the_caller_the_session_and_the_peer() {
         !trail.contains("# Root ticket"),
         "the trail carried the note's content: {trail}"
     );
+}
+
+/// MCP 2026-07-28 has no handshake and no session: a client's first request may be the call
+/// itself, and the trail still names it.
+#[tokio::test]
+async fn a_client_of_the_sessionless_protocol_is_served_and_recorded() {
+    let dir = tempfile::TempDir::new().expect("a temp dir is writable");
+    let log = dir.path().join("audit.log");
+    let server = Server::start_auditing(&log);
+
+    let response = client()
+        .post(&server.base_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", "get_note")
+        .body(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_note",
+                    "arguments": { "path": "Root Ticket.md", "raw": true },
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientInfo": { "name": "modern", "version": "0" },
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("the POST is sent");
+    assert_eq!(response.status().as_u16(), 200, "the call is served");
+    assert!(
+        !response.headers().contains_key("Mcp-Session-Id"),
+        "no session is opened for it"
+    );
+    let body = sse_payload(&response.text().await.expect("the body is text"));
+    assert!(
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("# Root ticket")),
+        "the note comes back: {body}"
+    );
+
+    let trail = wait_for_trail(&log, |text| text.contains("\"tool\":\"get_note\""));
+    let record: Json = serde_json::from_str(trail.lines().next().expect("one record"))
+        .expect("a record is one JSON value");
+    assert_eq!(record["caller"], "modern 0", "{record}");
+    assert_eq!(record["target"], "Root Ticket.md", "{record}");
+    assert!(record.get("session").is_none(), "{record}");
+    assert!(record["peer"].is_string(), "{record}");
+}
+
+/// A body over the cap is a 413, and the session carries on afterwards.
+///
+/// The cap is rmcp's `max_request_body_bytes`, stated in
+/// [`MAX_REQUEST_BODY_BYTES`]: an oversized POST is refused without being
+/// read in full, and the refusal is not a session failure.
+#[tokio::test]
+async fn a_body_over_the_cap_is_refused_and_the_session_continues() {
+    let mut server = Server::start();
+    server.connect().await;
+    let session = server.session_id.clone().expect("a session was issued");
+
+    let response = client()
+        .post(&server.base_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session)
+        .body("x".repeat(MAX_REQUEST_BODY_BYTES + 1024))
+        .send()
+        .await
+        .expect("the POST is sent");
+    assert_eq!(
+        response.status().as_u16(),
+        413,
+        "a body over the cap is refused as too large: {}",
+        response.status()
+    );
+
+    let (response, _) = server.post(&tools_list(9)).await;
+    assert!(
+        response["result"]["tools"].is_array(),
+        "the session's work continues after the refusal: {response}"
+    );
+}
+
+/// SIGTERM with a standing SSE stream open exits with success.
+///
+/// A client's GET stream never ends on its own, so a graceful shutdown
+/// that waits for every connection would hang until SIGKILL. The server
+/// must stop accepting, let in-flight work finish briefly, then cancel
+/// the transport so the stream ends.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_with_an_open_sse_stream_exits_with_success() {
+    let mut server = Server::start();
+    server.connect().await;
+    let session = server.session_id.clone().expect("a session was issued");
+
+    // Held open for the rest of the test: the standing GET stream.
+    let stream = client()
+        .get(&server.base_url)
+        .header("Accept", "text/event-stream")
+        .header("Mcp-Session-Id", &session)
+        .send()
+        .await
+        .expect("the SSE stream opens");
+    assert!(
+        stream.status().is_success(),
+        "the SSE stream is open: {}",
+        stream.status()
+    );
+
+    sigterm(server.process.child.id());
+    let exited = wait_for_exit(&mut server.process.child, Duration::from_secs(10)).await;
+    assert!(
+        exited.is_some(),
+        "SIGTERM with an open SSE stream exits within 10 s"
+    );
+    assert!(exited.unwrap().success(), "the exit is a success");
+    // The stream was ended by the cancellation, not by giving up on it.
+    let stderr = server.process.stderr();
+    assert!(!stderr.contains("grace expired"), "{stderr}");
+    drop(stream);
+}
+
+/// SIGTERM with nothing open exits promptly with success.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_with_nothing_open_exits_promptly_with_success() {
+    let mut server = Server::start();
+    let started = Instant::now();
+    sigterm(server.process.child.id());
+    let exited = wait_for_exit(&mut server.process.child, Duration::from_secs(10)).await;
+    let elapsed = started.elapsed();
+    assert!(exited.is_some(), "SIGTERM exits within 10 s");
+    assert!(exited.unwrap().success(), "the exit is a success");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "with nothing open the exit is prompt, not after a grace: {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+fn sigterm(pid: u32) {
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()
+        .expect("kill runs");
+    assert!(status.success(), "kill -TERM {pid} was delivered");
+}
+
+async fn wait_for_exit(child: &mut Child, within: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().expect("the child is pollable") {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// One `initialize` POST without a session header, exactly as a client
+/// opening a session sends it.
+async fn initialize_once(url: &str) -> (reqwest::StatusCode, Option<String>, String) {
+    let response = client()
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "session-cap-test", "version": "0" }
+                }
+            }))
+            .expect("the payload serialises"),
+        )
+        .send()
+        .await
+        .expect("the POST is sent");
+    let status = response.status();
+    let session_id = response
+        .headers()
+        .get("Mcp-Session-Id")
+        .map(|value| value.to_str().expect("the header is ASCII").to_string());
+    let retry_after = response
+        .headers()
+        .get("Retry-After")
+        .map(|value| value.to_str().expect("the header is ASCII").to_string());
+    let body = response.text().await.expect("the body is text");
+    if status.as_u16() == 503 {
+        assert_eq!(
+            retry_after.as_deref(),
+            Some("30"),
+            "a cap refusal asks to retry"
+        );
+        assert_eq!(
+            body.trim().lines().count(),
+            1,
+            "the refusal body is one line: {body:?}"
+        );
+    }
+    (status, session_id, body)
+}
+
+/// The very router `main` serves, on an ephemeral port, with a small cap.
+async fn in_process_server(
+    max_sessions: usize,
+) -> (
+    String,
+    std::sync::Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager>,
+    tokio::task::AbortHandle,
+) {
+    in_process_server_with(session_manager(), max_sessions).await
+}
+
+async fn in_process_server_with(
+    manager: rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
+    max_sessions: usize,
+) -> (
+    String,
+    std::sync::Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager>,
+    tokio::task::AbortHandle,
+) {
+    use bases_mcp::service::Resolver;
+    use bases_mcp::tools::ToolSurface;
+    use rmcp::transport::streamable_http_server::StreamableHttpService;
+
+    let resolver = Resolver::open_dir(vault_dir())
+        .await
+        .expect("the testing vault opens");
+    let factory = std::sync::Arc::new(resolver);
+    let manager = std::sync::Arc::new(manager);
+    let endpoint = HttpEndpoint::from_values(Some("127.0.0.1".to_string()), Some("0".to_string()))
+        .expect("loopback parses");
+    let service = StreamableHttpService::new(
+        move || Ok(ToolSurface::new(std::sync::Arc::clone(&factory))),
+        std::sync::Arc::clone(&manager),
+        endpoint.rmcp_config(),
+    );
+    let app = router(service, std::sync::Arc::clone(&manager), max_sessions);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("an ephemeral port binds");
+    let address = listener.local_addr().expect("the address is known");
+    let url = format!("http://{address}{HTTP_PATH}");
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("the router serves");
+    })
+    .abort_handle();
+    (url, manager, handle)
+}
+
+/// At the cap, a new session is a 503 with `Retry-After`; an existing
+/// session still answers, and closing one frees its slot.
+#[tokio::test]
+async fn the_session_cap_refuses_a_new_session_and_a_delete_frees_a_slot() {
+    let (url, _manager, handle) = in_process_server(2).await;
+
+    let (status, first, _) = initialize_once(&url).await;
+    assert_eq!(status.as_u16(), 200, "the first session is admitted");
+    let first = first.expect("the first session is issued");
+    let (status, second, _) = initialize_once(&url).await;
+    assert_eq!(status.as_u16(), 200, "the second session is admitted");
+    let second = second.expect("the second session is issued");
+
+    let (status, refused, _) = initialize_once(&url).await;
+    assert_eq!(
+        status.as_u16(),
+        503,
+        "a third session is refused at the cap"
+    );
+    assert!(refused.is_none(), "a refused session is not issued an id");
+
+    for session in [&first, &second] {
+        post_once(
+            &url,
+            Some(session),
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+    }
+    let (response, _) = post_once(&url, Some(&first), &tools_list(7)).await;
+    assert!(
+        response["result"]["tools"].is_array(),
+        "an existing session still answers at the cap: {response}"
+    );
+
+    let deleted = client()
+        .delete(&url)
+        .header("Mcp-Session-Id", &first)
+        .send()
+        .await
+        .expect("the DELETE is sent");
+    assert!(
+        deleted.status().is_success(),
+        "the DELETE closes: {}",
+        deleted.status()
+    );
+
+    let (status, third, _) = initialize_once(&url).await;
+    assert_eq!(status.as_u16(), 200, "a freed slot admits a new session");
+    assert!(third.is_some(), "the new session is issued an id");
+
+    handle.abort();
+}
+
+/// An open stream keeps its session, and so its slot; once the stream is dropped the idle limit
+/// applies again.
+#[tokio::test]
+async fn an_open_stream_holds_its_session_past_the_idle_limit() {
+    let idle = Duration::from_secs(1);
+    let mut sessions = session_manager();
+    sessions.session_config.keep_alive = Some(idle);
+    let (url, _manager, handle) = in_process_server_with(sessions, 1).await;
+
+    let session = open_session(&url, "listener").await;
+    let stream = client()
+        .get(&url)
+        .header("Accept", "text/event-stream")
+        .header("Mcp-Session-Id", &session)
+        .send()
+        .await
+        .expect("the GET is sent");
+    assert_eq!(stream.status().as_u16(), 200, "the stream opens");
+
+    tokio::time::sleep(idle * 4).await;
+    let (status, _, _) = initialize_once(&url).await;
+    assert_eq!(status.as_u16(), 503, "the listener still holds the slot");
+
+    drop(stream);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, _, _) = initialize_once(&url).await;
+        if status.as_u16() == 200 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a dropped stream never freed its slot"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    handle.abort();
+}
+
+/// A request whose body never finishes does not take a session slot.
+#[tokio::test]
+async fn an_unfinished_body_holds_no_session_slot() {
+    use tokio::io::AsyncWriteExt;
+
+    let (url, _manager, handle) = in_process_server(1).await;
+    let address = url
+        .trim_start_matches("http://")
+        .trim_end_matches(HTTP_PATH);
+    let mut stalled = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("the server accepts");
+    let head = format!(
+        "POST {HTTP_PATH} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nContent-Length: 1000\r\n\r\n{{"
+    );
+    stalled
+        .write_all(head.as_bytes())
+        .await
+        .expect("the head is sent");
+    // Long enough for the server to have read the head.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (status, _, _) = initialize_once(&url).await;
+    assert_eq!(status.as_u16(), 200, "the only slot is still free");
+
+    drop(stalled);
+    handle.abort();
+}
+
+/// A concurrent burst of initialises never yields more than the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_concurrent_burst_of_initialises_never_exceeds_the_session_cap() {
+    const MAX: usize = 3;
+    let (url, manager, handle) = in_process_server(MAX).await;
+
+    let attempts: Vec<_> = (0..10)
+        .map(|_| {
+            let url = url.clone();
+            async move { initialize_once(&url).await }
+        })
+        .collect();
+    let results = futures::future::join_all(attempts).await;
+
+    let issued: Vec<String> = results
+        .into_iter()
+        .filter(|(status, _, _)| status.as_u16() == 200)
+        .map(|(_, session, _)| session.expect("an admitted session is issued an id"))
+        .collect();
+    assert!(
+        issued.len() <= MAX,
+        "no more than the cap was admitted: {} issued",
+        issued.len()
+    );
+    let distinct: std::collections::HashSet<&String> = issued.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        issued.len(),
+        "each admission is its own session"
+    );
+    assert_eq!(
+        manager.sessions.read().await.len(),
+        issued.len(),
+        "the manager holds exactly the admitted sessions"
+    );
+
+    handle.abort();
 }
 
 /// Read the trail, waiting until `ready` accepts what is there.

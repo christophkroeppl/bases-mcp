@@ -51,7 +51,7 @@ use bases_mcp::error::BasesError;
 use bases_mcp::value::BasesValue;
 use bases_mcp::vault::{
     FileStat, FsVaultSource, PathIndex, SourceKind, Vault, VaultSource, coerce_frontmatter,
-    content_hash, fold_key, is_indexable, match_path, points_at,
+    content_hash, fold_key, is_indexable, match_name, match_path,
 };
 use common::manifest::assert_vault_matches_manifest;
 use common::memory::{
@@ -763,136 +763,119 @@ fn fold_key_normalises_before_it_lowercases() {
     assert_eq!(fold_key(""), "");
 }
 
-/// The four keys a note is registered under, in the order the vault index
-/// registers them. Ordered because the ORDER is the tie-break: first
-/// registration wins, and the index is built from a sorted path list.
-fn register(index: &mut PathIndex, path: &str) {
-    index.insert_if_absent(path, path);
-    index.insert_if_absent(&strip_extension(path), path);
-    let base = path.rsplit('/').next().unwrap_or(path);
-    index.insert_if_absent(base, path);
-    index.insert_if_absent(&strip_extension(base), path);
+fn index_of(paths: &[&str]) -> PathIndex {
+    let mut index = PathIndex::new();
+    for path in paths {
+        index.insert(path);
+    }
+    index
 }
 
 #[test]
 fn match_path_accepts_every_spelling_obsidian_accepts() {
-    let mut index = PathIndex::new();
-    for path in ["Projects/SomeProject.md", "Root Ticket.md"] {
-        register(&mut index, path);
-    }
-
+    let index = index_of(&["Projects/SomeProject.md", "Root Ticket.md"]);
     for target in [
         "SomeProject",
         "SomeProject.md",
+        "someproject.MD",
         "Projects/SomeProject",
         "Projects/SomeProject.md",
+        "/Projects/SomeProject",
+        "./Projects/SomeProject",
+        "jects/SomeProject",
     ] {
         assert_eq!(
-            match_path(target, &index).as_deref(),
+            match_path(target, "", &index).as_deref(),
             Some("Projects/SomeProject.md"),
             "{target}"
         );
     }
-    assert_eq!(match_path("", &index), None);
-    assert_eq!(match_path("Nowhere", &index), None);
-}
-
-#[test]
-fn match_path_folds_case_and_diacritics_when_no_exact_spelling_matches() {
-    let mut index = PathIndex::new();
-    register(&mut index, "Geschäftsidee.md");
-    // No registered key is spelled this way, so this reaches the folded
-    // comparison rather than the exact one.
-    assert_eq!(
-        match_path("GESCHAFTSIDEE", &index).as_deref(),
-        Some("Geschäftsidee.md")
-    );
-}
-
-/// Two notes with the same basename: which one a bare `[[Name]]` reaches.
-///
-/// TWO RULES, and they are not the same rule. An exact spelling is answered by
-/// first registration wins, and the index is built from a sorted path list — so
-/// the answer is the FIRST in sorted order. A spelling that matches nothing
-/// exactly is answered by the folded comparison, and there the answer is the
-/// SHORTEST path, which is Obsidian's tie-break. Both are pinned, because
-/// collapsing them into one sentence is what the original's own comments do and
-/// it is not what the code does.
-#[test]
-fn an_exact_ambiguous_name_takes_the_first_registration_in_sorted_path_order() {
-    let mut index = PathIndex::new();
-    // Sorted path order: `Projects/...` sorts before `Root ...`.
-    for path in ["Projects/Root Project.md", "Root Project.md"] {
-        register(&mut index, path);
+    for target in [
+        "",
+        "Nowhere",
+        "/SomeProject",
+        "Nope/SomeProject",
+        "SomeProject/",
+    ] {
+        assert_eq!(match_path(target, "", &index), None, "{target}");
     }
-    assert_eq!(
-        match_path("Root Project", &index).as_deref(),
-        Some("Projects/Root Project.md")
-    );
-    assert_eq!(index.get("Root Project"), Some("Projects/Root Project.md"));
-    // The shorter path is still reachable by its own full spelling: it loses the
-    // ambiguous name, it does not stop existing.
-    assert_eq!(
-        match_path("Root Project.md", &index).as_deref(),
-        Some("Projects/Root Project.md")
-    );
-    assert_eq!(
-        match_path("Root Project.md/../Root Project.md", &index),
-        None
-    );
+}
+
+/// The rule of `getLinkpathDest`: below the linking note's folder first, then the
+/// shortest path. Measured on 1.16.2 with notes of one name in three folders.
+#[test]
+fn a_name_two_notes_share_leads_to_the_one_near_the_link_and_then_to_the_shortest_path() {
+    let index = index_of(&["a/Dup.md", "b/sub/Dup.md", "ccc/Dup.md"]);
+    for (target, source, wanted) in [
+        ("Dup", "", Some("a/Dup.md")),
+        ("Dup", "Root.md", Some("a/Dup.md")),
+        ("Dup", "b/Note.md", Some("b/sub/Dup.md")),
+        ("Dup", "ccc/Note.md", Some("ccc/Dup.md")),
+        ("Dup", "else/Note.md", Some("a/Dup.md")),
+        ("sub/Dup", "ccc/Note.md", Some("b/sub/Dup.md")),
+        ("./Dup", "b/sub/Note.md", Some("b/sub/Dup.md")),
+        ("../../a/Dup", "b/sub/Note.md", Some("a/Dup.md")),
+        ("/ccc/Dup", "a/Note.md", Some("ccc/Dup.md")),
+        // Relative to a folder that has none: looked for by what the path came to.
+        ("./Dup", "Root.md", Some("a/Dup.md")),
+        ("../Dup", "Root.md", Some("a/Dup.md")),
+        ("./sub/Dup", "Root.md", Some("b/sub/Dup.md")),
+        ("./Dup", "sub/Note.md", Some("b/sub/Dup.md")),
+        ("./Dup", "else/Note.md", None),
+        ("/Dup", "a/Note.md", None),
+    ] {
+        assert_eq!(
+            match_path(target, source, &index).as_deref(),
+            wanted,
+            "{target} from {source:?}"
+        );
+    }
 }
 
 #[test]
-fn a_folded_ambiguous_name_takes_the_shortest_path() {
-    let mut index = PathIndex::new();
-    // Sorted path order, which is the order the vault index registers in.
-    // `Archive/AAA` precedes `Archive/ZZ`, so the LONGER path is registered
-    // first -- which is what makes this an assertion about the length rule rather
-    // than a restatement of the insertion order.
-    for path in ["Archive/AAA/Cafe.md", "Archive/ZZ/Café.md"] {
-        register(&mut index, path);
-    }
-    // Both fold to `cafe`, so the spelling below is ambiguous -- but each path has
-    // its own exact keys, so this one has to miss every exact key and reach the
-    // folded comparison.
+fn an_accent_counts_in_a_link_and_not_in_a_name_an_agent_gives() {
+    let index = index_of(&["Archive/AAA/Cafe.md", "Archive/ZZ/Café.md", "Página.md"]);
+    assert_eq!(match_path("Pagina", "", &index), None);
+    assert_eq!(match_name("PAGINA", &index).as_deref(), Some("Página.md"));
+    // The exact name first, although the other path is shorter.
     assert_eq!(
-        match_path("CAFE", &index).as_deref(),
-        Some("Archive/ZZ/Café.md")
-    );
-    // Each path is still reachable by the exact spelling that names it.
-    assert_eq!(
-        match_path("Archive/AAA/Cafe", &index).as_deref(),
+        match_name("cafe", &index).as_deref(),
         Some("Archive/AAA/Cafe.md")
     );
     assert_eq!(
-        match_path("Archive/ZZ/Café", &index).as_deref(),
+        match_name("archive/zz/cafe", &index).as_deref(),
         Some("Archive/ZZ/Café.md")
     );
+    // The same letters in another encoding are the same letters.
+    assert_eq!(
+        match_path("Pa\u{301}gina", "", &index).as_deref(),
+        Some("Página.md")
+    );
 }
 
-/// The length the tie-break compares is UTF-16 code units, as the original's
-/// `String.length` was — not bytes and not characters. Two candidates that are
-/// the same number of characters are a TIE even when one of them is longer on
-/// disk, and a tie goes to the first registration.
+/// `String.length` counts UTF-16 code units, not bytes and not characters, and a
+/// tie goes to the first path in order.
 #[test]
-fn candidates_of_equal_character_count_are_a_tie_not_a_ranking() {
-    let mut index = PathIndex::new();
-    // `Café.md` is 7 UTF-16 units and 7 characters but 8 bytes; `Cafe.md` is 7
-    // and 7 and 7. Both paths below are 19 characters, so they tie.
-    for path in ["Archive/AAA/Café.md", "Archive/ZZZ/Cafe.md"] {
-        register(&mut index, path);
-    }
-    // First registration wins the tie, which is the path that is LONGER on disk.
+fn paths_are_ranked_by_their_length_in_utf_16() {
+    // Four characters and five units, against five characters and five units.
+    let index = index_of(&["abc😀/Dup.md", "abcde/Dup.md"]);
     assert_eq!(
-        match_path("CAFE", &index).as_deref(),
-        Some("Archive/AAA/Café.md")
+        match_path("Dup", "", &index).as_deref(),
+        Some("abc😀/Dup.md"),
+        "a tie in units, although one path has a character less and more bytes"
+    );
+    let index = index_of(&["ab😀😀/Dup.md", "abcde/Dup.md"]);
+    assert_eq!(
+        match_path("Dup", "", &index).as_deref(),
+        Some("abcde/Dup.md"),
+        "shorter in units, although longer in characters"
     );
 }
 
 #[test]
-fn an_empty_key_is_never_registered() {
+fn an_empty_path_is_never_indexed() {
     let mut index = PathIndex::new();
-    index.insert_if_absent("", "Nowhere.md");
+    index.insert("");
     assert!(index.is_empty());
 }
 
@@ -1029,13 +1012,6 @@ fn the_memory_source_presents_the_same_async_api_behind_a_trait_object() {
     assert!(!list_of(shared.as_ref()).contains(&"Note.md".to_string()));
 }
 
-fn strip_extension(path: &str) -> String {
-    match path.rfind('.') {
-        Some(cut) if cut > 0 => path[..cut].to_string(),
-        _ => path.to_string(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The vault index
 // ---------------------------------------------------------------------------
@@ -1074,8 +1050,8 @@ fn load_is_idempotent_and_reload_rebuilds() {
 }
 
 #[test]
-fn note_paths_are_in_registration_order_which_is_what_breaks_link_ties() {
-    // Every backend sorts `list()`, so the index's key order IS the registration
+fn note_paths_are_in_path_order_which_is_what_breaks_link_ties() {
+    // Every backend sorts `list()`, so the index's key order IS the path
     // order the tie-break depends on. Pinned so a change of map type that quietly
     // reorders it fails here rather than in a link assertion.
     let paths = loaded().note_paths();
@@ -1121,12 +1097,9 @@ fn a_link_resolves_through_every_spelling_obsidian_accepts() {
 
 #[test]
 fn a_link_target_that_carries_an_extension_or_a_folder_prefix_is_not_ambiguous() {
-    // The corpus has no two notes with one basename, so the ambiguity rule cannot
-    // be exercised against the oracle. It is pinned against a synthetic index in
-    // `a_folded_ambiguous_name_takes_the_shortest_path` and
-    // `an_exact_ambiguous_name_takes_the_first_registration_in_sorted_path_order`
-    // above; what is asserted here is that the two backends agree on which note
-    // each corpus link reaches.
+    // The corpus has no two notes of one name; that rule is pinned above against a
+    // synthetic index. What is asserted here is that the two backends agree on which
+    // note each corpus link reaches.
     let vault = loaded();
     let fs = fs_source();
     let memory = memory_source(&load_corpus());
@@ -1169,21 +1142,22 @@ fn file_tags_carry_their_hash_prefix_from_both_the_frontmatter_and_the_body() {
 }
 
 #[test]
-fn file_links_skip_embeds_so_a_base_region_never_links_its_own_host_note() {
-    // The host note's `![[Tickets.base]]` is an EMBED, and `file.links` excludes
-    // embeds while `file.embeds` carries them. A backend that moved between the
-    // two would give a host note a self-link from its own embed, and the
-    // shortest-path rule would then resolve it elsewhere.
+fn file_links_carry_embeds_too_and_a_base_region_is_not_a_backlink() {
+    // Measured on Obsidian 1.16.2: `file.links` on this very vault ends in
+    // `[[Tickets.base]]` for a host note, and `file.embeds` holds it as well. It
+    // used to be left out here on the TypeScript original's word.
     let vault = loaded();
+    let is_base = |link: &BasesValue| link.link_target() == Some("Tickets.base");
     let embeds = vault.embeds_for("Root Project.md");
     assert_eq!(embeds.len(), 1);
-    assert_eq!(embeds[0].link_target(), Some("Tickets.base"));
-    let links = vault.links_for("Root Project.md");
+    assert!(is_base(&embeds[0]));
+    assert!(vault.links_for("Root Project.md").iter().any(is_base));
+    // The embed names a Base, so it links no note, the host included.
     assert!(
-        !links
+        vault
+            .backlinks_for("Root Project.md")
             .iter()
-            .any(|link| link.link_target() == Some("Tickets.base")),
-        "the embed leaked into file.links: {links:?}"
+            .all(|source| source.link_target() != Some("Root Project.md"))
     );
 }
 
@@ -1208,12 +1182,12 @@ fn file_links_keeps_every_distinct_link() {
         targets,
         [
             Some("Geschäftsidee".to_string()),
-            Some("Projects".to_string())
-        ]
+            Some("Projects".to_string()),
+            Some("Tickets.base".to_string()),
+        ],
+        "`type` is written before `categories`"
     );
 
-    // A repeated link is still one link: `dedupe` is what the original reached
-    // for, and the fix is to key it on the link's own text rather than to drop it.
     assert_eq!(vault.links_for("Root Ticket.md").len(), 1);
 }
 
@@ -1226,13 +1200,11 @@ fn file_links_carry_the_resolved_target_so_link_identity_comparison_works() {
     let links = vault.links_for("Tickets/Fix login redirect.md");
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].link_target(), Some("Projects/SomeProject.md"));
-    assert_eq!(links[0].to_display_string(), "[[SomeProject]]");
+    assert_eq!(links[0].to_display_string(), "[[SomeProject|SomeProject]]");
 }
 
 #[test]
-fn file_links_includes_a_body_link_and_a_frontmatter_link_without_duplicating_them() {
-    // One link from the body and one from `project`, which is the same note, so
-    // the list has one element and the element is a LINK rather than a string.
+fn file_links_includes_a_frontmatter_link_as_a_link() {
     let vault = loaded();
     let links = vault.links_for("Root Ticket.md");
     assert_eq!(links.len(), 1);
@@ -1249,23 +1221,28 @@ fn file_backlinks_are_the_notes_that_link_here_in_both_directions() {
     // Every ticket links its project, and the project hosts their base, so the
     // vault has backlinks in both directions.
     let vault = loaded();
+    let backlink = |path: &str, title: &str| BasesValue::Link {
+        target: path.to_string(),
+        display: Some(title.to_string()),
+        resolved: Some(path.to_string()),
+    };
     assert_eq!(
         vault.backlinks_for("Root Project.md"),
-        [BasesValue::String("Root Ticket.md".to_string())]
+        [backlink("Root Ticket.md", "Root Ticket")]
     );
     let project_backlinks = vault.backlinks_for("Projects/SomeProject.md");
     assert_eq!(
         project_backlinks,
         [
-            BasesValue::String("Tickets/Add offline mode.md".to_string()),
-            BasesValue::String("Tickets/Fix login redirect.md".to_string()),
+            backlink("Tickets/Add offline mode.md", "Add offline mode"),
+            backlink("Tickets/Fix login redirect.md", "Fix login redirect"),
         ]
     );
-    // A host note is not its own backlink, even though it embeds a base.
     assert!(
         !vault
             .backlinks_for("Root Project.md")
-            .contains(&BasesValue::String("Root Project.md".to_string()))
+            .iter()
+            .any(|value| value.link_target() == Some("Root Project.md"))
     );
 }
 
@@ -1276,13 +1253,15 @@ fn file_tasks_are_the_documented_extension_with_the_clis_shape() {
     assert_eq!(tasks.len(), 3);
     let first = tasks[0].to_display_string();
     assert!(first.contains("reproduce on staging"), "{first}");
-    assert!(first.contains("completed: false"), "{first}");
-    assert!(first.contains("status:  "), "{first}");
+    assert!(first.contains(r#""completed":"false""#), "{first}");
+    assert!(first.contains(r#""status":" ""#), "{first}");
 
     let done = vault.tasks_for("Tickets/Invoice export.md");
     assert_eq!(done.len(), 1);
     assert!(
-        done[0].to_display_string().contains("completed: true"),
+        done[0]
+            .to_display_string()
+            .contains(r#""completed":"true""#),
         "{:?}",
         done[0]
     );
@@ -1357,9 +1336,8 @@ fn file_properties_are_the_coerced_frontmatter() {
         Some(&BasesValue::List(vec![BasesValue::Link {
             target: "Root Project".to_string(),
             display: None,
-            // `None` on purpose: frontmatter is coerced BEFORE the path index is
-            // built, which is the original's order. See `coerce_frontmatter`.
-            resolved: None,
+            // From this note, once the index knows every path.
+            resolved: Some("Root Project.md".to_string()),
         }]))
     );
     assert_eq!(
@@ -1409,7 +1387,6 @@ fn a_markdown_link_property_stays_a_string_and_a_url_property_becomes_a_url() {
     //
     // The `[[...]]` form is the one that becomes a Link, and that is what
     // makes `project.contains(link(this.file.name))` work at all.
-    let vault = loaded();
     let mut data = BTreeMap::new();
     data.insert(
         "relative".to_string(),
@@ -1436,7 +1413,7 @@ fn a_markdown_link_property_stays_a_string_and_a_url_property_becomes_a_url() {
         BasesValue::String("https://example.com".to_string()),
     );
 
-    let coerced = coerce_frontmatter(&data, &vault);
+    let coerced = coerce_frontmatter(&data);
     // A markdown link is NOT coerced, whichever way it is written.
     assert_eq!(
         coerced.get("relative"),
@@ -1465,16 +1442,15 @@ fn a_markdown_link_property_stays_a_string_and_a_url_property_becomes_a_url() {
             text: "https://example.com".to_string()
         })
     );
-    // The `[[...]]` form is a Link. Resolved, because the index is already
-    // built. Coercion DURING a rebuild happens before the index exists and
-    // resolves nothing -- see `file_properties_are_the_coerced_frontmatter` for
-    // that half.
+    // The `[[...]]` form is a Link, and an unresolved one: coercion never
+    // consults an index, so a property has one value on the first load and the
+    // same value after a reload.
     assert_eq!(
         coerced.get("nested"),
         Some(&BasesValue::Link {
             target: "Tickets/Fix login redirect".to_string(),
             display: Some("Fix".to_string()),
-            resolved: Some("Tickets/Fix login redirect.md".to_string()),
+            resolved: None,
         })
     );
 }
@@ -1487,35 +1463,6 @@ fn a_markdown_link_property_stays_a_string_and_a_url_property_becomes_a_url() {
 fn a_vault_rooted_at_the_filesystem_root_is_refused() {
     let error = FsVaultSource::new("/").expect_err("`/` is not a vault");
     assert!(error.message().contains("filesystem root"), "{error}");
-}
-
-/// `points_at` is the link-equality rule the docs state as "equivalent as long
-/// as they point to the same file": equal, or one is a PATH-SUFFIX of the other
-/// with a separator at the join, compared folded and without extensions.
-#[test]
-fn points_at_accepts_a_bare_name_a_path_and_either_extension() {
-    for (link, path) in [
-        ("SomeProject", "Projects/SomeProject.md"),
-        ("SomeProject.md", "Projects/SomeProject.md"),
-        ("Projects/SomeProject", "Projects/SomeProject.md"),
-        ("Projects/SomeProject.md", "SomeProject"),
-        ("SomeProject.md", "projects/someproject"),
-        ("SÓMEPROJECT", "Projects/SomeProject.md"),
-    ] {
-        assert!(points_at(link, path), "{link} should point at {path}");
-    }
-}
-
-#[test]
-fn points_at_refuses_a_name_that_is_only_a_prefix_of_the_path() {
-    // The separator is what makes it a path rather than a longer word: `Some` does
-    // not name `Projects/SomeProject.md`.
-    assert!(!points_at("Some", "Projects/SomeProject.md"));
-    assert!(!points_at(
-        "Projects/SomeProject",
-        "Projects/OtherProject.md"
-    ));
-    assert!(!points_at("SomeProjectX", "Projects/SomeProject.md"));
 }
 
 /// A symlink inside the vault must not become a write outside it.
@@ -1567,4 +1514,33 @@ fn a_write_through_a_symlinked_directory_is_refused() {
         !outside.path().join("pwned.md").exists(),
         "the write must not land outside the vault"
     );
+}
+
+/// `write_note` finds its note by this, so a near miss would overwrite another one.
+#[test]
+fn a_name_an_agent_gives_is_a_whole_path_or_a_file_name_and_never_the_end_of_a_path() {
+    let index = index_of(&["Projects/Note.md", "a/sub/Deep.md"]);
+    assert_eq!(
+        match_path("s/Note", "", &index).as_deref(),
+        Some("Projects/Note.md")
+    );
+    for name in [
+        "s/Note",
+        "s/Note.md",
+        "sub/Deep",
+        "/Note",
+        "./Note",
+        "../Note",
+        "Note/",
+        "",
+    ] {
+        assert_eq!(match_name(name, &index), None, "{name}");
+    }
+    for name in ["Note", "note.md", "Projects/Note", "PROJECTS/note.MD"] {
+        assert_eq!(
+            match_name(name, &index).as_deref(),
+            Some("Projects/Note.md"),
+            "{name}"
+        );
+    }
 }

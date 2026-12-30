@@ -104,7 +104,7 @@ varlock run -- bases-mcp          # inject the resolved values and run
 Values go in `.env.local` (gitignored); the schema carries names and examples
 only. `.guarden/.env.schema` is the deployment's credential shape — the three
 WebDAV variables the renderer injects as environment variables (podman
-`Secret=...,type=env`, because the binary reads `std::env::vars()`, not
+`Secret=...,type=env`, because the binary reads its environment, not
 `/run/secrets`) — and does not duplicate
 the transport or audit variables, which `compose.yaml` sets.
 
@@ -121,7 +121,8 @@ MCP_HTTP_PORT    bind port (default 8765)
 The endpoint is `http://HOST:PORT/mcp`, and it is Streamable HTTP with SSE
 responses: `POST` carries a request, `GET` opens the SSE stream, `DELETE` closes
 a session. Each `initialize` returns an `Mcp-Session-Id` the client echoes on
-every later request.
+every later request. A client of MCP `2026-07-28` is served as well: that version has no
+`initialize` and no sessions, and every request names its own client.
 
 `allowed_hosts` is derived from the bind address, because rmcp rejects a `Host`
 header it does not recognise with a bare `403 Forbidden` and has no way to know
@@ -130,7 +131,8 @@ which address a connection arrived on:
 | Bind | Served `Host` |
 |---|---|
 | `127.0.0.1` (default) | `localhost`, `127.0.0.1` |
-| a specific address | that address, plus `localhost` |
+| a specific address | that address, plus `localhost` and the loopback of its family |
+| a name | that name, plus the same for every address it resolves to |
 | `::1` | `localhost`, `::1` |
 | `0.0.0.0` / `::` | **any** — every interface, so no address is knowable |
 
@@ -192,6 +194,33 @@ and a non-buffered SSE response. That is a deployment pattern, not a property of
 the server — the socket is still unauthenticated, which is what this section
 records.
 
+#### Limits of the listener
+
+What the server bounds by itself, all of it fixed in `src/transport.rs`:
+
+| Limit | Value | What the client sees |
+|---|---|---|
+| Request body | 4 MiB | `413 Payload Too Large` |
+| Time to send the body | 60 seconds | `408 Request Timeout` |
+| Open sessions | 256 | `503` with `Retry-After`, for a `POST` that carries no `Mcp-Session-Id` |
+| Idle session | closed after 5 minutes without a message, an open stream or a running request | `404` on the next request; an MCP client then sends `initialize` again |
+| Shutdown | open requests get 3 seconds, then streams are closed | the stream ends |
+
+A body is read before anything else about the request is checked, so that an unfinished
+one cannot hold a session slot. An oversized request with a refused `Host` therefore gets
+the `413`, not the `403`.
+
+An open SSE stream keeps its session, so a client that only listens is not cut off. The
+server writes a keep-alive comment every 15 seconds, which is how it notices a client that
+went away. A sessionless request still being answered counts
+towards the 256, so a burst of `initialize` cannot overshoot it.
+
+What it does **not** bound: requests per second, connections, and how long a client may
+take to send its headers. There is no rate limit, and 256 sessions opened by one
+caller lock out every new one until they expire, or for as long as it holds their streams
+open. All of that belongs to the proxy in
+front of it; `docs/reverse-proxy.md` has the settings.
+
 #### The container's non-root user is a containment control, not an access control
 
 The image runs as uid 1000 with no home and no shell, and the vault is the
@@ -237,16 +266,27 @@ HTTP transport has one. The trail says who CLAIMED to call what, from where.
 `notifications/initialized` that the server answers, and it names the session
 before any tool is called. `tools/list` is not recorded — the tool list is
 fixed, public and identical for every caller, so the handshake already says
-who read it.
+who read it. MCP `2026-07-28` has no handshake: its calls are recorded with the client's
+name and peer but no session, and a client that only lists the tools leaves no record.
 
 **A line's position is its FINISH time, not its arrival.** Calls are served
 concurrently and `ts` is written when the call ends, so a slow call appears
 after a fast one that started later. Read the trail by `ts`, not by line order.
 
 **Rotation.** The file rolls over at `MCP_AUDIT_LOG_MAX_MB` and keeps ONE
-previous generation, so the disk cost is twice the threshold and never more.
+previous generation, so the disk cost is twice the threshold.
 The size is checked before each write, so the current file never grows past
-the threshold by more than the record being written.
+the threshold by more than the record being written. Several processes may share one
+file: each notices when another has rolled it.
+
+If the file cannot be rolled over — the directory is read-only, say — the records keep
+going to the current file, past the threshold, and stderr says so once. Losing the
+record would be worse than losing the cap.
+
+**It must be a regular file.** A symlink, a directory, a pipe or a device such as
+`/dev/stdout` is refused at startup: rollover renames the path, which would move the
+link and not the file, and stdout is the protocol stream on stdio. For stderr, leave the
+variable unset.
 
 **Unset goes to stderr**, and nothing rotates stderr — a journald or a
 container runtime owns that. A container whose stderr is the runtime's log
@@ -341,7 +381,7 @@ Obsidian CLI), so the placeholder satisfies the manifest and nothing else.
 ### Running it against a local vault
 
 ```bash
-podman run --rm \
+podman run --rm --userns=keep-id \
   -v /path/to/vault:/vault:rw \
   -e BASES_MCP_VAULT=/vault \
   -e MCP_HTTP_HOST=0.0.0.0 \
@@ -369,19 +409,15 @@ not its owner and cannot write it. The file's mode bits are unchanged; only the
 identity behind them moved. `--userns=keep-id` maps the host uid to the *same*
 uid inside, so the server owns the notes it is asked to modify.
 
-```bash
-podman run --rm --userns=keep-id \
-  -v /path/to/vault:/vault:rw \
-  -e BASES_MCP_VAULT=/vault \
-  -e MCP_HTTP_HOST=0.0.0.0 \
-  -p 127.0.0.1:8765:8765 \
-  localhost/bases-mcp:latest --transport http
-```
-
 The image's user is **uid 1000** (`bases-mcp`), pinned in the `Containerfile`
 rather than left to `useradd --system`, which picks 999 on Debian. With
 `--userns=keep-id` that is the host user's own uid, so the vault stays owned
-by the person who owns it — no `chown`, no group, no ACL.
+by the person who owns it — no `chown`, no group, no ACL. A host user whose uid is
+not 1000 maps itself onto the image's user instead: `--userns=keep-id:uid=1000`.
+
+Docker has no `keep-id` and needs none: without a remapped user namespace, uid 1000
+in the container is uid 1000 on the host. There, a vault owned by another uid is
+run with `--user "$(id -u):$(id -g)"`.
 
 **The failure without it is quiet, and it is worth knowing what it looks
 like.** Measured on this host, a vault the container can read but not write
@@ -445,17 +481,43 @@ image it rebuilds.
 
 ### Running it against a WebDAV vault
 
+The password goes in through a **podman secret**, never through `-e NAME=value`:
+an argument is readable in `ps` by every user of the host, and it stays in the shell's
+history.
+
 ```bash
+# Reads the password from the terminal without echoing it.
+read -rs password && printf %s "$password" | podman secret create bases-mcp-webdav-password -
+unset password
+
 podman run --rm \
-  -e BASES_MCP_WEBDAV_URL=https://dav.example/vault \
-  -e BASES_MCP_WEBDAV_USER=... \
-  -e BASES_MCP_WEBDAV_PASSWORD=... \
+  --secret bases-mcp-webdav-password,type=env,target=BASES_MCP_WEBDAV_PASSWORD \
+  -e BASES_MCP_WEBDAV_URL=https://dav.example.com/vault/ \
+  -e BASES_MCP_WEBDAV_USER=agent \
   -e MCP_HTTP_HOST=0.0.0.0 \
   -p 127.0.0.1:8765:8765 \
   localhost/bases-mcp:latest --transport http
 ```
 
-No volume is needed — the vault is remote. The credentials are read from the
+Docker has no `type=env` secret. There (and with podman too) an env file does the
+same job. It holds one `NAME=value` per line, taken literally — quotes would become
+part of the password — and it must be `chmod 600`:
+
+```bash
+docker run --rm --env-file ./webdav.env \
+  -e MCP_HTTP_HOST=0.0.0.0 -p 127.0.0.1:8765:8765 \
+  localhost/bases-mcp:latest --transport http
+```
+
+A WebDAV server with a certificate from a private CA needs that CA in the container. Mount
+it and name it; this file then replaces the image's own list, so it must hold every CA the
+server needs:
+
+```bash
+  -v ./my-ca.pem:/etc/ssl/my-ca.pem:ro -e SSL_CERT_FILE=/etc/ssl/my-ca.pem \
+```
+
+No volume is needed for the vault, which is remote. The credentials are read from the
 environment and are never logged or echoed in an error.
 
 ### Serving over stdio instead
@@ -488,7 +550,12 @@ container: containers are a shipped feature, and a full run that quietly skipped
 them would be a green suite that tested nothing. The build is also the runtime
 probe, because `podman info` answers perfectly well with a `crun` that is too old
 to start one — so a host in that state gets a retry with `/usr/bin/runc` and a
-line saying which runtime it used, rather than a skip.
+line saying which runtime it used, rather than a skip. Rootless podman also needs
+`newuidmap` and `newgidmap` (the `uidmap` or `shadow-utils` package) and an entry in
+`/etc/subuid`; without them the script stops before it builds and names what is missing.
+
+`just test-scripts` tests the scripts and the `post-checkout` hook themselves, against stub
+commands and temporary repositories. It is part of `just check`.
 
 The parity probe is a real query (`obsidian base:query ... format=json`), not
 `obsidian version` and not the exit code: the CLI answers a version with a dead
@@ -550,7 +617,9 @@ parity is *proved* on every run rather than assumed, on a developer machine and
 in CI alike.
 
 `just dev-setup` prints whether the CLI is on `PATH`, its version, the registered
-vaults, and — if the testing vault is missing — the exact path to add. The CLI
+vaults, and — if the testing vault is missing — the exact path to add. It
+exits 0 when the vault is registered, 1 without a CLI, 2 when the query failed (Obsidian
+is not running, usually) and 3 when the vault is not registered. The CLI
 cannot register a vault itself, so that last step is manual by necessity rather
 than by omission.
 
