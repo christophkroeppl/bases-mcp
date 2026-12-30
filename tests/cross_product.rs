@@ -76,11 +76,23 @@ struct DavServer {
     base_url: String,
     /// Every request the server saw, for a failure message.
     trace: Arc<Mutex<Vec<String>>>,
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl DavServer {
     /// Start a server on an ephemeral port, seeded with `files`.
     fn start(files: &[(&str, String)]) -> Self {
+        Self::start_with(files, None)
+    }
+
+    /// The same server over HTTPS, and the certificate of the private CA that vouches for it.
+    fn start_tls(files: &[(&str, String)]) -> (Self, String) {
+        let (config, ca) = private_ca_server();
+        (Self::start_with(files, Some(Arc::new(config))), ca)
+    }
+
+    fn start_with(files: &[(&str, String)], tls: Option<Arc<rustls::ServerConfig>>) -> Self {
+        let scheme = if tls.is_some() { "https" } else { "http" };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port is bindable");
         let port = listener
             .local_addr()
@@ -92,8 +104,9 @@ impl DavServer {
             dirs: Arc::new(Mutex::new(std::collections::BTreeSet::from([
                 "".to_string()
             ]))),
-            base_url: format!("http://127.0.0.1:{port}/dav/vault"),
+            base_url: format!("{scheme}://127.0.0.1:{port}/dav/vault"),
             trace: Arc::new(Mutex::new(Vec::new())),
+            tls,
         };
         for (path, content) in files {
             server
@@ -113,8 +126,13 @@ impl DavServer {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
                 let handler = handler.clone();
-                std::thread::spawn(move || {
-                    handler.serve(stream);
+                std::thread::spawn(move || match handler.tls.clone() {
+                    None => handler.serve(stream),
+                    Some(config) => {
+                        let session = rustls::ServerConnection::new(config)
+                            .expect("the TLS configuration is usable");
+                        handler.serve(rustls::StreamOwned::new(session, stream));
+                    }
                 });
             }
         });
@@ -160,8 +178,7 @@ impl DavServer {
     }
 
     /// Handle one connection: read a request, answer it.
-    fn serve(&self, mut stream: std::net::TcpStream) {
-        use std::io::{Read, Write};
+    fn serve(&self, mut stream: impl std::io::Read + std::io::Write) {
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 8192];
         // Read until the headers are complete.
@@ -321,6 +338,35 @@ impl DavServer {
             body.len()
         )
     }
+}
+
+/// A TLS configuration for `127.0.0.1` signed by a CA made for this call, and that CA's
+/// certificate as PEM.
+fn private_ca_server() -> (rustls::ServerConfig, String) {
+    let ca_key = rcgen::KeyPair::generate().expect("a key is generated");
+    let mut ca = rcgen::CertificateParams::default();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "bases-mcp test CA");
+    let ca_pem = ca.self_signed(&ca_key).expect("the CA signs itself").pem();
+
+    let key = rcgen::KeyPair::generate().expect("a key is generated");
+    let certificate = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .expect("an address is a valid name")
+        .signed_by(&key, &rcgen::Issuer::from_params(&ca, &ca_key))
+        .expect("the CA signs the server's certificate");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("the default protocol versions are supported")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der())
+                .expect("the key is PKCS#8"),
+        )
+        .expect("the key fits the certificate");
+    (config, ca_pem)
 }
 
 /// The response body for a collection member.
@@ -1372,4 +1418,87 @@ fn both_transports_serve_the_same_filesystem_vault_identically() {
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// The WebDAV server's certificate
+// ---------------------------------------------------------------------------
+
+/// A WebDAV server whose certificate comes from a private CA works once the system trusts
+/// that CA.
+#[test]
+fn a_webdav_vault_behind_a_private_ca_the_system_trusts_is_served() {
+    let (server, ca) = DavServer::start_tls(&fixture_files());
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let store = dir.path().join("ca.pem");
+    std::fs::write(&store, ca).expect("the CA is written");
+
+    let mut client = StdioClient::start(&[
+        ("BASES_MCP_WEBDAV_URL", &server.base_url),
+        ("BASES_MCP_WEBDAV_USER", "u"),
+        ("BASES_MCP_WEBDAV_PASSWORD", "p"),
+        ("SSL_CERT_FILE", store.to_str().unwrap()),
+    ]);
+    client.handshake();
+    let edited = client.tool(
+        "write_note",
+        json!({"path": "Cross Product Note.md", "content": "Edited over TLS.\n"}),
+    );
+    assert!(written_ok(&edited), "write_note over TLS failed: {edited}");
+    assert_eq!(
+        server.stored("Cross Product Note.md").as_deref(),
+        Some("Edited over TLS.\n")
+    );
+}
+
+/// The same server is refused when nothing vouches for it, and the refusal says why.
+#[test]
+fn a_webdav_certificate_nothing_vouches_for_is_refused_by_name() {
+    let (server, _) = DavServer::start_tls(&fixture_files());
+    let (_, another_ca) = private_ca_server();
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let store = dir.path().join("ca.pem");
+    std::fs::write(&store, another_ca).expect("the CA is written");
+
+    let refused = Command::new(env!("CARGO_BIN_EXE_bases-mcp"))
+        .args(["--transport", "stdio"])
+        .env("BASES_MCP_WEBDAV_URL", &server.base_url)
+        .env("BASES_MCP_WEBDAV_USER", "u")
+        .env("BASES_MCP_WEBDAV_PASSWORD", "p")
+        .env("SSL_CERT_FILE", &store)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "the server does not start");
+    assert!(
+        stderr.contains("invalid peer certificate"),
+        "the refusal names the certificate: {stderr}"
+    );
+    assert!(
+        server.trace().is_empty(),
+        "no request reached a server that was not trusted"
+    );
+}
+
+/// A vault over plain HTTP needs no certificates, so a system without any still serves it.
+#[test]
+fn a_plain_http_webdav_vault_is_served_without_a_trust_store() {
+    let server = DavServer::start(&fixture_files());
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let empty = dir.path().join("empty.pem");
+    std::fs::write(&empty, "").expect("the empty store is written");
+
+    let mut client = StdioClient::start(&[
+        ("BASES_MCP_WEBDAV_URL", &server.base_url),
+        ("BASES_MCP_WEBDAV_USER", "u"),
+        ("BASES_MCP_WEBDAV_PASSWORD", "p"),
+        ("SSL_CERT_FILE", empty.to_str().unwrap()),
+    ]);
+    client.handshake();
+    let resolved = client.tool("resolve_base", json!({"base": BASE, "view": "All"}));
+    assert!(
+        resolved.to_string().contains(NOTE),
+        "the base resolves: {resolved}"
+    );
 }

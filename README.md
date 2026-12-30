@@ -102,6 +102,9 @@ read that is not here, and no variable is here that is not read.
 - **A WebDAV URL carries no credentials.** A URL with userinfo is refused, and
   the credentials are redacted in the message that says so. A query string or a
   fragment is dropped; a missing trailing slash is added.
+- **An `https://` WebDAV server is checked against the system's trusted certificates**, so
+  a private CA works once the system trusts it. `SSL_CERT_FILE` names a PEM file to use
+  instead of the system's.
 - **The audit trail is a regular file, created 0600.** A symlink or a device is
   refused. The previous generation is kept at `<path>.1`.
 - **The HTTP transport caps a request body at 4 MiB and open sessions at 256**, and

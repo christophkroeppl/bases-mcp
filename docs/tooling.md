@@ -509,7 +509,15 @@ docker run --rm --env-file ./webdav.env \
   localhost/bases-mcp:latest --transport http
 ```
 
-No volume is needed — the vault is remote. The credentials are read from the
+A WebDAV server with a certificate from a private CA needs that CA in the container. Mount
+it and name it; this file then replaces the image's own list, so it must hold every CA the
+server needs:
+
+```bash
+  -v ./my-ca.pem:/etc/ssl/my-ca.pem:ro -e SSL_CERT_FILE=/etc/ssl/my-ca.pem \
+```
+
+No volume is needed for the vault, which is remote. The credentials are read from the
 environment and are never logged or echoed in an error.
 
 ### Serving over stdio instead

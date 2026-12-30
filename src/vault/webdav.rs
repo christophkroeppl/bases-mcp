@@ -269,20 +269,47 @@ pub struct HttpTransport {
 }
 
 impl HttpTransport {
-    pub fn new() -> Result<Self> {
+    /// A client for a vault at `url`.
+    ///
+    /// Certificates are checked against the system's trust store. A system without one
+    /// can still reach an `http://` vault.
+    pub fn new(url: &reqwest::Url) -> Result<Self> {
+        // No redirects: a 3xx must reach `dav_refusal`, not be followed.
+        // reqwest's default follows up to 10, which would move a read — or
+        // a PUT's body — to a target the configured URL never named, and
+        // the read-back hash would verify the redirected bytes.
+        let builder = || reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let client = match builder().build() {
+            Err(_) if url.scheme() == "http" => builder().tls_certs_only([]).build(),
+            built => built,
+        };
         Ok(Self {
-            // No redirects: a 3xx must reach `dav_refusal`, not be followed.
-            // reqwest's default follows up to 10, which would move a read — or
-            // a PUT's body — to a target the configured URL never named, and
-            // the read-back hash would verify the redirected bytes.
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| {
-                    BasesError::new(format!("WebDAV: could not build an HTTP client: {e}"))
-                })?,
+            client: client.map_err(|e| {
+                BasesError::new(format!(
+                    "WebDAV: could not build an HTTP client: {}",
+                    with_causes(e)
+                ))
+            })?,
         })
     }
+}
+
+/// An error with everything that caused it: reqwest's own text stops at "error sending
+/// request", which does not tell a refused certificate from a refused connection.
+///
+/// Without the URL, which `WebdavError` promises never to print.
+fn with_causes(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(error) = cause {
+        let message = error.to_string();
+        if !text.ends_with(&message) {
+            text = format!("{text}: {message}");
+        }
+        cause = error.source();
+    }
+    text
 }
 
 #[async_trait]
@@ -303,8 +330,7 @@ impl WebdavTransport for HttpTransport {
         let response = builder
             .send()
             .await
-            // Without the URL, which `WebdavError` promises never to print.
-            .map_err(|e| BasesError::new(e.without_url().to_string()))?;
+            .map_err(|e| BasesError::new(with_causes(e)))?;
         let status = response.status();
         let status_text = status.canonical_reason().unwrap_or_default().to_string();
         let date = response
@@ -319,7 +345,7 @@ impl WebdavTransport for HttpTransport {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| BasesError::new(e.without_url().to_string()))?
+            .map_err(|e| BasesError::new(with_causes(e)))?
         {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(BasesError::new(format!(
@@ -1455,7 +1481,7 @@ impl WebdavVaultSource {
         });
         let transport = match options.transport {
             Some(transport) => transport,
-            None => Box::new(HttpTransport::new()?),
+            None => Box::new(HttpTransport::new(&url)?),
         };
 
         Ok(Self {
