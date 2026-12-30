@@ -137,7 +137,8 @@ listener is reachable from the machine and not from the network.
 **`--userns=keep-id` is not optional.** It is the difference between a container
 that can modify the vault and one that only reads it. Without it every write
 fails with `Permission denied (os error 13)` — which names the file and the
-syscall and says nothing about the uid, so it reads like an immutable file.
+syscall and says nothing about the uid, so it reads like an immutable file. The image
+runs as uid 1000; if `id -u` prints anything else, use `--userns=keep-id:uid=1000`.
 
 `compose.yaml` is **not** a standalone compose file: it is the unit source for
 `.guarden/service.yml`, which is why it carries no `build:`, no `ports:` and no
