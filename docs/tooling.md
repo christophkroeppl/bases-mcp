@@ -592,20 +592,21 @@ release-please runs on every push to `main`. It keeps one pull request open that
 version in `Cargo.toml` and `Cargo.lock` and writes `CHANGELOG.md`. Merging that pull
 request creates the tag `vX.Y.Z` and the GitHub release; nothing is released before that.
 
-The commits decide the version. While it is below 1.0.0, a `feat` or a breaking change
-raises the middle number and a `fix` the last one.
+The commits on `main` decide the version. While it is below 1.0.0, a `feat` or a breaking
+change raises the middle number and a `fix` the last one. Any other type, such as `chore`,
+releases nothing. release-please does not count anything up to the `bootstrap-sha` in its
+configuration, so the first release starts from 0.1.0.
 
-`develop` reaches `main` by a merge that keeps its commits, and a release goes back the same
-way:
+`develop` reaches `main` as one squashed commit, so the type of that commit is the choice
+between a release and none. Merging `main` back afterwards keeps the history shared, and
+the next squash free of conflicts:
 
 ```bash
-wt -C develop merge main --no-squash --no-rebase --no-remove && git -C main push
-# after the release pull request is merged
-git -C main pull --ff-only && git -C develop merge main && git -C develop push
+git -C main merge --squash develop && git -C main commit && git -C main push
+git -C develop merge main && git -C develop push
 ```
 
-A squash would leave `main` with one commit to read the version from, and with a history
-`develop` does not share.
+The same second line brings a merged release back, after `git -C main pull --ff-only`.
 
 `verify` waits for approval on the release pull request, because a workflow's own token
 opened it: approve it on the pull request's page. The push to `main` that merges it is
