@@ -586,6 +586,30 @@ git diff test/vault.manifest      # what changed about the oracle, and why
 `--include-ignored` would run it, which is why `just container` scopes
 `--ignored` to `--test container_matrix` instead.
 
+## Releases
+
+release-please runs on every push to `main`. It keeps one pull request open that raises the
+version in `Cargo.toml` and `Cargo.lock` and writes `CHANGELOG.md`. Merging that pull
+request creates the tag `vX.Y.Z` and the GitHub release; nothing is released before that.
+
+The commits decide the version. While it is below 1.0.0, a `feat` or a breaking change
+raises the middle number and a `fix` the last one.
+
+`develop` reaches `main` by a merge that keeps its commits, and a release goes back the same
+way:
+
+```bash
+wt -C develop merge main --no-squash --no-rebase --no-remove && git -C main push
+# after the release pull request is merged
+git -C main pull --ff-only && git -C develop merge main && git -C develop push
+```
+
+A squash would leave `main` with one commit to read the version from, and with a history
+`develop` does not share.
+
+GitHub does not start `verify` for the release pull request, because a workflow's own token
+opened it. The push to `main` that merges it is verified in full.
+
 ## Obsidian CLI gates
 
 `just check` does not need Obsidian. `just parity`, `just parity-if-up`,
