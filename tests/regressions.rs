@@ -195,6 +195,54 @@ fn a_result_too_large_or_too_deep_is_refused_by_name() {
     );
 }
 
+/// `formula` on its own is every formula before it, so each such line doubled the one above.
+#[test]
+fn formulas_that_hold_each_other_are_refused_before_they_grow() {
+    let formulas: String = (0..22).map(|n| format!("  f{n:02}: formula\n")).collect();
+    let base = format!(
+        "formulas:\n{formulas}views:\n  - type: table\n    name: V\n    order: [formula.f21]\n"
+    );
+    let (_dir, resolver) = vault(&[("T.base", &base), ("N.md", "")]);
+    let error = query(&resolver, None)
+        .map(|result| result.total)
+        .expect_err("the formulas double 22 times");
+    assert!(
+        error.message().contains("`formulas` built"),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn the_rows_of_one_query_are_weighed_together() {
+    let base = |filter: &str| {
+        format!(
+            "filters: '{filter}'\nformulas:\n  x: '\"a\".repeat(15000000)'\nviews:\n  - type: table\n    name: V\n    order: [file.name]\n"
+        )
+    };
+    let notes: Vec<String> = (0..20).map(|n| format!("N{n}.md")).collect();
+    let open = |filter: &str| {
+        let base = base(filter);
+        let mut files = vec![("T.base", base.as_str())];
+        files.extend(notes.iter().map(|path| (path.as_str(), "")));
+        vault(&files)
+    };
+
+    let (_dir, resolver) = open(r#"file.ext == "md""#);
+    let error = query(&resolver, None)
+        .map(|result| result.total)
+        .expect_err("twenty rows of 15 MB");
+    assert!(
+        error.message().contains("`resolve_base` built"),
+        "{}",
+        error.message()
+    );
+
+    let (_dir, resolver) = open(r#"file.name == "N1""#);
+    let kept = query(&resolver, None).expect("a row that is filtered out weighs nothing");
+    assert_eq!(names(&kept), ["N1.md"]);
+}
+
 #[test]
 fn a_record_is_weighed_when_it_is_rendered() {
     // A record sits behind a pointer, so a list of thousands of references to one

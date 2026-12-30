@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
-  "bootstrap-sha": "3442b72bcc5c5512de6e558b3622a9e0fa31f4d5",
+  "bootstrap-sha": "b76bb0a7f69841fcc9146a179a351e9db3fa425f",
   "release-type": "rust",
   "include-component-in-tag": false,
   "bump-minor-pre-major": true,

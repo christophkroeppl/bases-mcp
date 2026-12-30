@@ -1659,7 +1659,10 @@ counted nested calls of the parser and not the height of the tree it built in a
 loop. An escape before a multibyte character, a date with one in it, a huge
 duration and a negative `toFixed` each panicked. The sort comparator contradicted
 itself across kinds, and the standard library panics on that once there are enough
-rows. `acc + acc` in a `reduce` grew without limit, and is now refused at 16 MiB.
+rows. `acc + acc` in a `reduce` grew without limit, and is now refused at 16 MiB. So are
+the formulas of one note taken together, because `formula` on its own holds all of them
+and a list of such lines doubled with each. The rows a query keeps are refused past
+256 MiB in total.
 
 **A write could lose data.** The Projection came from the index and `base_hash`
 from the disk, so an edit of stale text passed the check meant to stop it. Files

@@ -20,7 +20,7 @@ use crate::evaluator::{
     read_member,
 };
 use crate::parser::parse;
-use crate::stdlib::SortKey;
+use crate::stdlib::{SortKey, ValueBudget};
 use crate::value::{BasesDate, BasesValue};
 use crate::vault::Vault;
 use crate::vault::source::BASE_EXT;
@@ -132,13 +132,16 @@ pub fn query_base(
         }
     }
 
+    let mut kept = ValueBudget::for_query();
     let mut matched: Vec<EvalContext> = Vec::new();
     for note_path in vault.note_paths() {
         let mut ctx = context_for(vault, &note_path, this_value.as_ref(), &clock);
         // Every formula, once, for this note. `ctx.formula` is filled as we go so
         // a formula referencing another sees the value already computed for it.
+        let mut weight = ValueBudget::for_formulas();
         for (name, node) in &formulas {
             let value = evaluate(node, &ctx)?;
+            weight.spend(&value)?;
             Arc::make_mut(&mut ctx.formula).insert(name.clone(), value);
         }
         if let Some(filter) = &global_filter
@@ -151,6 +154,7 @@ pub fn query_base(
         {
             continue;
         }
+        kept.spend_units(weight.spent())?;
         matched.push(ctx);
     }
 
@@ -168,7 +172,9 @@ pub fn query_base(
     for ctx in matched {
         let mut values = BTreeMap::new();
         for (id, column) in &columns {
-            values.insert(id.clone(), column.resolve(&ctx)?);
+            let value = column.resolve(&ctx)?;
+            kept.spend(&value)?;
+            values.insert(id.clone(), value);
         }
         rows.push(ResolvedRow {
             path: ctx.file.path.clone(),

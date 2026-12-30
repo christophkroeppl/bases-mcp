@@ -316,10 +316,12 @@ async fn cap_sessions(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let sessionless_post = request.method() == http::Method::POST
-        && !request
-            .headers()
-            .contains_key(http::header::HeaderName::from_static("mcp-session-id"));
+    // As rmcp reads it: an id that is not text is no id, and opens a session.
+    let names_a_session = request
+        .headers()
+        .get(http::header::HeaderName::from_static("mcp-session-id"))
+        .is_some_and(|id| id.to_str().is_ok());
+    let sessionless_post = request.method() == http::Method::POST && !names_a_session;
     if !sessionless_post {
         return next.run(request).await;
     }
