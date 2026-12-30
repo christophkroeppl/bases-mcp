@@ -45,6 +45,7 @@ use crate::evaluator::{EvalContext, RESERVED, evaluate, query_clock};
 use crate::note::parse_note_with_embeds;
 use crate::parser::{parse, try_parse};
 use crate::service::Resolver;
+use crate::stdlib::ValueBudget;
 use crate::value::{BasesValue, strip_extension};
 use crate::vault::Vault;
 
@@ -744,9 +745,11 @@ fn draft_eval_context(
     // in one voice here and in `resolve_base` rather than two.
     ctx.this_value = resolve_host_note(vault, context)?;
 
+    let mut weight = ValueBudget::for_formulas();
     for name in order_formulas(&base.formulas)? {
         let expression = &base.formulas[&name];
         let value = evaluate(&parse(expression)?, &ctx)?;
+        weight.spend(&value)?;
         Arc::make_mut(&mut ctx.formula).insert(name, value);
     }
     Ok(ctx)

@@ -607,8 +607,9 @@ git -C main pull --ff-only && git -C develop merge main && git -C develop push
 A squash would leave `main` with one commit to read the version from, and with a history
 `develop` does not share.
 
-GitHub does not start `verify` for the release pull request, because a workflow's own token
-opened it. The push to `main` that merges it is verified in full.
+`verify` waits for approval on the release pull request, because a workflow's own token
+opened it: approve it on the pull request's page. The push to `main` that merges it is
+verified in full either way.
 
 ## Obsidian CLI gates
 

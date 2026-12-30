@@ -1179,6 +1179,41 @@ async fn the_session_cap_refuses_a_new_session_and_a_delete_frees_a_slot() {
     handle.abort();
 }
 
+/// rmcp reads a session id that is not text as no id at all and opens a session for it, so
+/// the cap has to count it too.
+#[tokio::test]
+async fn an_unreadable_session_id_does_not_pass_the_cap() {
+    let (url, manager, handle) = in_process_server(1).await;
+    let (status, _, _) = initialize_once(&url).await;
+    assert_eq!(status.as_u16(), 200, "the only slot is taken");
+
+    let response = client()
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &b"\xff"[..])
+        .body(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "unreadable", "version": "0" }
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("the POST is sent");
+    assert_eq!(response.status().as_u16(), 503, "the cap holds");
+    assert_eq!(manager.sessions.read().await.len(), 1);
+
+    handle.abort();
+}
+
 /// An open stream keeps its session, and so its slot; once the stream is dropped the idle limit
 /// applies again.
 #[tokio::test]

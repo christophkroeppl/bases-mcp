@@ -2818,10 +2818,15 @@ fn too_many_elements(construct: &str) -> BasesError {
 /// query.
 const MAX_VALUE_WEIGHT: usize = 16 * 1024 * 1024;
 
+/// How much the rows of one query may weigh together. A limit per value alone lets every
+/// note in the vault hold one that large.
+const MAX_QUERY_WEIGHT: usize = 256 * 1024 * 1024;
+
 /// Accumulates the weight of a value while it is being built.
 pub struct ValueBudget {
     construct: &'static str,
     spent: usize,
+    limit: usize,
 }
 
 impl ValueBudget {
@@ -2829,7 +2834,26 @@ impl ValueBudget {
         Self {
             construct,
             spent: 0,
+            limit: MAX_VALUE_WEIGHT,
         }
+    }
+
+    /// For every row a query keeps.
+    pub fn for_query() -> Self {
+        Self {
+            construct: "resolve_base",
+            spent: 0,
+            limit: MAX_QUERY_WEIGHT,
+        }
+    }
+
+    /// For the formulas of one note, weighed together: `formula` on its own is all of them.
+    pub fn for_formulas() -> Self {
+        Self::new("formulas")
+    }
+
+    pub fn spent(&self) -> usize {
+        self.spent
     }
 
     pub fn spend(&mut self, value: &BasesValue) -> Result<()> {
@@ -2869,10 +2893,10 @@ impl ValueBudget {
 
     pub fn spend_units(&mut self, units: usize) -> Result<()> {
         self.spent = self.spent.saturating_add(units);
-        if self.spent > MAX_VALUE_WEIGHT {
+        if self.spent > self.limit {
             return Err(BasesError::new(format!(
-                "`{}` built a value larger than {MAX_VALUE_WEIGHT} bytes",
-                self.construct
+                "`{}` built a value larger than {} bytes",
+                self.construct, self.limit
             ))
             .with_construct(self.construct));
         }
